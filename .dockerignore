@@ -1,0 +1,13 @@
+*.o
+*.so
+*.la
+*.lo
+.deps/
+.libs/
+/config.*
+libtool
+stamp-h
+/proxychains4
+src/*.d
+/bin
+.git/

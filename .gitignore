@@ -1,0 +1,18 @@
+*.o
+*.so
+*.la
+*.lo
+.deps/
+.libs/
+.*
+!.dockerignore
+src/*.d
+# Autoconf stuff 
+libtool
+/config.*
+stamp-h
+/proxychains4
+/bin
+!.github/
+/.task/
+/build.env

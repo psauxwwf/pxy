@@ -1,0 +1,12 @@
+#compdef proxychains4 proxychains
+
+_arguments -s -S \
+  '(-d --debug)'{-d,--debug}'[Trace network syscalls to a private /tmp log (requires strace)]' \
+  '(-q --quiet)'{-q,--quiet}'[Suppress diagnostics]' \
+  '(-f --file)'{-f,--file}'[YAML configuration file]:configuration file:_files -g "*.(yaml|yml|conf)"' \
+  '(-w --write-config)'{-w,--write-config}'[Write standard YAML configuration to a new file]:output file:_files' \
+  '(-h --help)'{-h,--help}'[Show help]' \
+  '(-v --version)'{-v,--version}'[Show version]' \
+  '(-r --resolve)'{-r,--resolve}'[Resolve IPv4 records through the proxy chain]' \
+  '1:command: _command_names -e' \
+  '*::arguments: _normal'

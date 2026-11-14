@@ -1,0 +1,168 @@
+---
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+version: "3"
+
+dotenv: ["build.env"]
+
+vars:
+  GOBIN: go
+  CC: cc
+  LDFLAGS: "-w -s -buildid="
+  BIN: "{{.ROOT_DIR}}/bin"
+  APP: proxychains4
+  APP_BIN: "{{.BIN}}/{{.APP}}"
+  VERSION: 5.0.0-dev
+  PREFIX: /usr/local
+  DESTDIR: ""
+  OS:
+    sh: uname -s
+  LIB: libproxychains.so.4
+  SMOKE_PROXY_HOST: 127.0.0.1
+  SMOKE_PROXY_PORT: "1080"
+  REPO_NAME:
+    sh: basename "{{.ROOT_DIR}}"
+  RELEASE_ARCHIVE: "{{.BIN}}/{{.REPO_NAME}}_{{OS}}_{{ARCH}}.tar.gz"
+
+env:
+  CGO_ENABLED: "0"
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  setup:
+    desc: Set up the build directory
+    internal: true
+    silent: true
+    cmds:
+      - mkdir -p "{{.BIN}}"
+
+  fmt:
+    desc: Format Go source files
+    dir: "{{.ROOT_DIR}}"
+    cmds:
+      - '{{.GOBIN}} fmt ./...'
+
+  check:
+    desc: Check Go formatting, static analysis and the C shim
+    dir: "{{.ROOT_DIR}}"
+    cmds:
+      - '{{.GOBIN}} vet ./...'
+      - test -z "$(gofmt -l cmd internal tests/integration)"
+      - "{{.CC}} -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libproxychains.c"
+
+  build:
+    desc: Build the static Go launcher/broker and native C preload library
+    dir: "{{.ROOT_DIR}}"
+    deps: [setup]
+    preconditions:
+      - sh: test "{{.OS}}" = Linux
+        msg: ProxyChains supports Linux only.
+    cmds:
+      - >
+        {{.GOBIN}} build
+        -tags netgo,osusergo
+        -ldflags="{{.LDFLAGS}} -X main.version={{.VERSION}} -X main.prefix={{.PREFIX}} -X main.libDir={{.PREFIX}}/lib"
+        -trimpath
+        -o "{{.APP_BIN}}"
+        ./cmd/proxychains4
+      - >
+        {{.CC}} -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC
+        src/libproxychains.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
+      - ln -sf "{{.APP}}" "{{.BIN}}/proxychains"
+      - ln -sf "{{.APP}}" "{{.BIN}}/proxyresolv"
+
+  test:
+    desc: Run unit and offline end-to-end tests
+    dir: "{{.ROOT_DIR}}"
+    deps: [build]
+    cmds:
+      - '{{.GOBIN}} test -count=1 ./...'
+
+  test-race:
+    desc: Run the Go race detector (requires a C compiler)
+    dir: "{{.ROOT_DIR}}"
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      - '{{.GOBIN}} test -race -count=1 ./cmd/... ./internal/...'
+
+  smoke-local:
+    desc: Check localnet/localname bypasses and negative controls against a local HTTP server
+    dir: "{{.ROOT_DIR}}"
+    silent: true
+    deps: [build]
+    env:
+      PROXYCHAINS_SMOKE_LAUNCHER: "{{.APP_BIN}}"
+      PROXYCHAINS_SMOKE_LIB: "{{.BIN}}/{{.LIB}}"
+    preconditions:
+      - sh: command -v python3
+        msg: Install Python 3 before running the local HTTP smoke tests.
+      - sh: command -v curl
+        msg: Install curl before running the local HTTP smoke tests.
+    cmds:
+      - python3 tests/smoke_local.py
+
+  smoke:
+    desc: Check local rules, then compare ident.me IPv4 directly and through SOCKS5
+    dir: "{{.ROOT_DIR}}"
+    silent: true
+    deps: [smoke-local]
+    preconditions:
+      - sh: command -v curl
+        msg: Install curl before running the live smoke test.
+    cmds:
+      - |
+        set -eu
+        config=$(mktemp "${TMPDIR:-/tmp}/proxychains-smoke.XXXXXX")
+        trap 'rm -f "$config"' EXIT
+        printf 'chain:\n  mode: strict\ndns:\n  proxy: true\nproxies:\n  - type: socks5\n    host: "%s"\n    port: %s\n' \
+          "{{.SMOKE_PROXY_HOST}}" "{{.SMOKE_PROXY_PORT}}" > "$config"
+        direct=$(env -u LD_PRELOAD curl --disable --noproxy '*' -4 --fail --silent --show-error \
+          --connect-timeout 10 --max-time 30 https://ident.me)
+        proxied=$(env -u LD_PRELOAD -u PROXYCHAINS_SOCKS5_HOST -u PROXYCHAINS_SOCKS5_PORT -u PROXYCHAINS_DNS \
+          PROXYCHAINS_LIB="{{.BIN}}/{{.LIB}}" \
+          "{{.APP_BIN}}" --quiet --file "$config" curl --disable --noproxy '*' -4 --fail --silent --show-error \
+          --connect-timeout 10 --max-time 30 https://ident.me)
+        printf 'Direct IPv4: %s\nProxied IPv4: %s\n' "$direct" "$proxied"
+        if [ -z "$direct" ] || [ -z "$proxied" ] || [ "$direct" = "$proxied" ]; then
+          printf '%s\n' 'FAIL: expected two non-empty, different IPv4 addresses.' >&2
+          exit 1
+        fi
+        printf '%s\n' 'PASS: curl used a different external IPv4 through ProxyChains.'
+
+  install:
+    desc: Install binaries, library, example config and shell completion
+    dir: "{{.ROOT_DIR}}"
+    deps: [build]
+    cmds:
+      - install -d "{{.DESTDIR}}{{.PREFIX}}/bin" "{{.DESTDIR}}{{.PREFIX}}/lib" "{{.DESTDIR}}{{.PREFIX}}/etc" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions"
+      - install -m 755 "{{.APP_BIN}}" "{{.DESTDIR}}{{.PREFIX}}/bin/{{.APP}}"
+      - ln -sf "{{.APP}}" "{{.DESTDIR}}{{.PREFIX}}/bin/proxychains"
+      - ln -sf "{{.APP}}" "{{.DESTDIR}}{{.PREFIX}}/bin/proxyresolv"
+      - install -m 644 "{{.BIN}}/{{.LIB}}" "{{.DESTDIR}}{{.PREFIX}}/lib/{{.LIB}}"
+      - test -e "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml" || install -m 644 internal/config/proxychains.yaml "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml"
+      - install -m 644 completions/zsh/_proxychains4 "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_proxychains4"
+
+  package:
+    desc: Create an archive without publishing a release
+    dir: "{{.ROOT_DIR}}"
+    deps: [build]
+    cmds:
+      - tar -czf "{{.RELEASE_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" proxychains proxyresolv "{{.LIB}}" -C "{{.ROOT_DIR}}/internal/config" proxychains.yaml -C "{{.ROOT_DIR}}" COPYING README.md
+
+  release:
+    desc: Build and publish a GitHub release (requires TAG)
+    dir: "{{.ROOT_DIR}}"
+    requires:
+      vars: [TAG]
+    cmds:
+      - task: test
+        vars:
+          VERSION: "{{.TAG}}"
+      - task: package
+        vars:
+          VERSION: "{{.TAG}}"
+      - gh release create "{{.TAG}}" "{{.RELEASE_ARCHIVE}}" --generate-notes

@@ -1,0 +1,10 @@
+services:
+  proxychains:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: proxychains:build
+    volumes:
+      - ./bin:/proxychains/bin
+    container_name: proxychains
+    network_mode: host

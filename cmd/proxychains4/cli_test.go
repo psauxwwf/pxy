@@ -1,0 +1,181 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/charmbracelet/fang"
+	"github.com/spf13/cobra"
+
+	"github.com/haad/proxychains/internal/config"
+)
+
+func TestFlagAliasesAndPassthrough(t *testing.T) {
+	for _, prefix := range [][]string{
+		{"--quiet", "--debug", "--file", "custom.yaml"},
+		{"-q", "-d", "-f", "custom.yaml"},
+	} {
+		target := []string{"curl", "--quiet", "-f", "output", "-r", "--version", "--debug", "--write-config", "output.yaml", "--", "url"}
+		cmd := rootCmd()
+		cmd.SetArgs(append(append([]string(nil), prefix...), target...))
+		called := false
+		cmd.RunE = func(cmd *cobra.Command, args []string) error {
+			called = true
+			quiet, _ := cmd.Flags().GetBool("quiet")
+			debug, _ := cmd.Flags().GetBool("debug")
+			file, _ := cmd.Flags().GetString("file")
+			if !quiet || !debug || file != "custom.yaml" || !reflect.DeepEqual(args, target) {
+				t.Fatalf("quiet=%t file=%q args=%q", quiet, file, args)
+			}
+			return nil
+		}
+		if err := cmd.Execute(); err != nil || !called {
+			t.Fatal(err, called)
+		}
+	}
+}
+
+func TestResolveAliases(t *testing.T) {
+	for _, flag := range []string{"--resolve", "-r"} {
+		cmd := rootCmd()
+		cmd.SetArgs([]string{flag, "example.com"})
+		cmd.RunE = func(cmd *cobra.Command, args []string) error {
+			resolve, _ := cmd.Flags().GetBool("resolve")
+			if !resolve || len(args) != 1 || args[0] != "example.com" {
+				t.Fatal(resolve, args)
+			}
+			return nil
+		}
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHelpAndVersionAliases(t *testing.T) {
+	for _, flag := range []string{"--help", "-h", "--version", "-v"} {
+		cmd := rootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{flag})
+		if err := fang.Execute(context.Background(), cmd,
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage()); err != nil {
+			t.Fatal(err)
+		}
+		if flag == "-h" || flag == "--help" {
+			for _, name := range []string{"--quiet", "--file", "--debug", "--write-config", "--resolve", "--help", "--version"} {
+				if !strings.Contains(out.String(), name) {
+					t.Errorf("help missing %s: %s", name, out.String())
+				}
+			}
+		} else if !strings.Contains(out.String(), version) {
+			t.Fatal(out.String())
+		}
+	}
+}
+
+func TestWriteConfigAliases(t *testing.T) {
+	t.Setenv("PROXYCHAINS_SOCKS5_PORT", "invalid")
+	t.Setenv("PROXYCHAINS_CONF_FILE", "/nonexistent/config.yaml")
+	t.Setenv("PROXYCHAINS_LIB", "/nonexistent/library.so")
+	for _, flag := range []string{"--write-config", "-w"} {
+		t.Run(flag, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "generated.yaml")
+			cmd := rootCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{flag, path})
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.Parse(bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), path) {
+				t.Fatal("missing success message:", out.String())
+			}
+		})
+	}
+}
+
+func TestWriteConfigQuiet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.yaml")
+	cmd := rootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--quiet", "-w", path})
+	if err := cmd.Execute(); err != nil || out.Len() != 0 {
+		t.Fatal(err, out.String())
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteConfigInvalidArguments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.yaml")
+	for _, args := range [][]string{
+		{"--write-config"},
+		{"--write-config="},
+		{"-w", path, "curl"},
+		{"-w", path, "--file", "existing.yaml"},
+		{"-w", path, "--resolve", "example.com"},
+		{"-w", path, "--resolve=false"},
+		{"-w", path, "--debug"},
+	} {
+		cmd := rootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("accepted invalid arguments: %q", args)
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("invalid arguments created output: %v", err)
+		}
+	}
+}
+
+func TestDebugRequiresProgram(t *testing.T) {
+	for _, args := range [][]string{
+		{"--debug"},
+		{"-d", "--resolve", "example.com"},
+	} {
+		cmd := rootCmd()
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("accepted debug mode without a target: %q", args)
+		}
+	}
+}
+
+func TestFangDoesNotReserveProgramNames(t *testing.T) {
+	for _, program := range []string{"man", "help", "completion"} {
+		cmd := rootCmd()
+		cmd.SetArgs([]string{program, "--help"})
+		called := false
+		cmd.RunE = func(_ *cobra.Command, args []string) error {
+			called = reflect.DeepEqual(args, []string{program, "--help"})
+			return nil
+		}
+		if err := fang.Execute(context.Background(), cmd,
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage()); err != nil || !called {
+			t.Fatal(program, err, called)
+		}
+	}
+}

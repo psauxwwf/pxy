@@ -1,0 +1,348 @@
+# ProxyChains — Go broker / thin C shim
+
+Run dynamically linked TCP clients through SOCKS4a, SOCKS5, HTTP CONNECT or raw
+proxy chains without modifying the application.
+
+The launcher, configuration parser, proxy protocols, chain selection and DNS
+mapping are implemented in Go. Only libc interception and socket handoff remain
+in C. The Go runtime is **not** loaded into the target application.
+
+## Build
+
+Requirements: Go 1.24.2+, a C11 compiler, and [Task](https://taskfile.dev).
+**Linux only.** Other operating systems are not supported.
+
+```sh
+task build
+task check
+task test
+task test-race
+```
+
+Outputs in `bin/`:
+
+- `proxychains4` — static Go launcher and broker.
+- `proxychains`, `proxyresolv` — symlinks to the Go executable.
+- `libproxychains.so.4` — native Linux C shim.
+
+The Taskfile follows the same structure as `pandaxng`: optional `build.env`,
+`GOBIN`/`BIN`/`APP` variables, internal `setup`, and `check`/`build`/`release` tasks.
+Go builds use `CGO_ENABLED=0`; the shim is necessarily a separate dynamic library.
+Build natively for the target architecture and libc; do not set `GOOS`/`GOARCH`
+to a different target while compiling the shim with the host C compiler.
+
+```sh
+task install                         # /usr/local; may require elevated privileges
+task install PREFIX="$HOME/.local"
+task install DESTDIR=/path/to/staging # package staging, not the runtime prefix
+task package                         # local archive, no publication
+task smoke                           # live curl / ident.me comparison; SOCKS5 at 127.0.0.1:1080
+task release TAG=v5.0.0               # explicitly publishes via gh
+```
+
+Installation preserves an existing `proxychains.yaml`. `make`, `make test` and
+`make install` are compatibility wrappers around Task. `./configure` is no
+longer needed. Docker Compose builds a glibc-based release archive into `bin/`:
+
+```sh
+docker compose run --rm --build proxychains
+```
+
+## Usage
+
+```sh
+bin/proxychains4 --write-config proxychains.yaml
+bin/proxychains4 --file proxychains.yaml curl https://example.com
+bin/proxychains4 -q -f my.yaml ssh user@example.com
+bin/proxychains4 -v
+```
+
+The CLI uses Cobra + Fang, like `pandaxng`. All user-facing flags have long and
+short forms:
+
+| Long | Short | Purpose |
+| --- | --- | --- |
+| `--file PATH` | `-f PATH` | YAML configuration file |
+| `--write-config PATH` | `-w PATH` | Save the bundled standard YAML to a new file |
+| `--quiet` | `-q` | Suppress diagnostics |
+| `--debug` | `-d` | Trace target/child syscalls to a private `/tmp` log; requires `strace` |
+| `--resolve` | `-r` | Resolve the following hostname through the chain |
+| `--help` | `-h` | Show help |
+| `--version` | `-v` | Show version |
+
+Place ProxyChains flags before the program name. All arguments after that name
+are passed unchanged to the program, including its own `--quiet`, `-f`, etc.
+
+The Go launcher replaces itself with the application using `exec`, preserving
+its PID, signals and exit status. Child processes inherit the preload settings.
+The old shell-only `on`/`off`/`show` commands are not supported; launch a shell
+with `proxychains4 -f my.yaml sh` instead.
+
+### Configuration
+
+Configuration is **YAML only**, parsed and validated entirely in Go. The legacy
+v4 text format (`[ProxyList]`, `strict_chain`, etc.) is no longer supported.
+Generate the commented standard configuration without a proxy, existing config,
+or preload library:
+
+```sh
+bin/proxychains4 --write-config ./proxychains.yaml
+bin/proxychains4 -w ./another.yaml
+```
+
+The template is embedded in the binary; no checkout is required. The parent
+directory must exist. New files are private (`0600`, subject to umask); existing
+files and symlinks are never overwritten. Use `--quiet/-q` to suppress the success
+message. `--write-config` cannot be combined with `--file`, `--resolve` or a target
+program. The template uses Tor's SOCKS4 endpoint `127.0.0.1:9050`; edit `proxies`
+to match your setup before launching a client.
+
+The single template used by the CLI, installation and archive is
+[`internal/config/proxychains.yaml`](internal/config/proxychains.yaml).
+
+```yaml
+chain:
+  mode: strict
+  length: 1
+dns:
+  proxy: true
+  remote_subnet: 224
+timeouts:
+  connect: 8s
+  read: 15s
+quiet: false
+
+proxies:
+  - type: socks5
+    host: 127.0.0.1
+    port: 1080
+    # username: user
+    # password: "secret with spaces or # characters"
+
+localnet:
+  - network: 127.0.0.0/8
+  - network: 192.168.1.0/24
+    port: 443
+localname:
+  - "*.example.internal"
+dnat:
+  - from: 1.1.1.1:443
+    to: 2.2.2.2:8443
+```
+
+| Setting | Default / allowed values |
+| --- | --- |
+| `chain.mode` | `dynamic`; also `strict` or `random` |
+| `chain.length` | `1`; positive, used by random chains |
+| `dns.proxy` | `false` |
+| `dns.remote_subnet` | `224`; integer from 0 to 255 |
+| `timeouts.connect` | `10s`; duration greater than zero, at most `1h` |
+| `timeouts.read` | `4s`; duration greater than zero, at most `1h` |
+| `quiet` | `false` |
+| `proxies` | Required non-empty list of `type`, `host`, `port`, optional `username`/`password` |
+| `localnet` | Empty; list of `network` (IPv4/CIDR or dotted netmask) and optional `port` |
+| `localname` | Empty; case-insensitive hostnames or quoted `"*.domain.com"` patterns |
+| `dnat` | Empty; list of `from`/`to` IPv4 addresses with optional `:port` |
+
+Omit optional settings to use defaults. Unknown fields, duplicate keys, null
+values, invalid values and multiple YAML documents are rejected. The maximum
+file size is 1 MiB. Durations must include units (`500ms`, `8s`, `1m`), not bare
+millisecond numbers. Quote wildcard patterns and passwords containing YAML
+special characters.
+
+`localnet.port: 0` or an omitted port matches every port. DNAT rules with a
+source port take precedence over address-only rules; omitting the destination
+port preserves the original port. Rewritten IPs still follow `localnet`.
+
+Proxy hosts must be numeric IPv4 addresses. SOCKS5 username/password and HTTP
+Basic authentication are supported. `raw` performs no handshake: the listener
+at that hop is responsible for forwarding to the next destination.
+
+Dynamic chains skip failed proxy hops and restart with a new connection. Strict
+chains require every configured proxy. Random chains choose distinct proxies up
+to `chain.length`. A rejected final destination is never retried directly.
+
+Configuration precedence:
+
+1. `PROXYCHAINS_SOCKS5_PORT` (with optional `PROXYCHAINS_SOCKS5_HOST`, default `127.0.0.1`).
+2. `--file path` / `-f path`, then `PROXYCHAINS_CONF_FILE`.
+3. Current working directory.
+4. `$HOME/.proxychains/`.
+5. `<build-time PREFIX>/etc/`.
+6. `/etc/`.
+
+In each directory, names are tried in this order: `proxychains.yaml`,
+`proxychains.yml`, `proxychains.conf`. Directory priority wins: a project-local
+`proxychains.conf` is preferred over a home-directory `proxychains.yaml`.
+All names, including `.conf`, must contain YAML. No `--file` is needed when a
+standard name is found. The first existing file is used; an invalid or unreadable
+candidate fails rather than silently trying another configuration.
+
+Legacy text configurations must be converted to the YAML structure above;
+no automatic conversion or overwrite is performed.
+
+For the environment shortcut, set `PROXYCHAINS_DNS` to enable remote DNS.
+`PROXYCHAINS_QUIET_MODE=1` or `-q` suppresses broker diagnostics. Invalid
+configuration and explicitly missing files now fail early instead of silently
+falling back. `PROXYCHAINS_LIB` can override the shim's absolute path.
+
+```sh
+PROXYCHAINS_SOCKS5_HOST=127.0.0.1 \
+PROXYCHAINS_SOCKS5_PORT=1080 \
+PROXYCHAINS_DNS=1 \
+bin/proxychains4 curl https://example.com
+```
+
+### DNS
+
+With `dns.proxy: true`, the broker assigns synthetic IPv4 addresses (default `224/8`)
+and sends the original hostname to the last proxy. DNS mappings are shared by
+all processes using that broker, including a child resolving a name before its
+parent connects. `/etc/hosts` entries and explicit `localname` exceptions are
+handled locally. Only `localname` addresses are automatically marked direct;
+other locally sourced addresses still follow `localnet` and proxy rules.
+
+`proxyresolv` returns **real** IPv4 records using DNS-over-TCP through the chain,
+without `drill` or `dig`:
+
+```sh
+PROXYCHAINS_CONF_FILE=my.yaml bin/proxyresolv example.com
+bin/proxychains4 --file my.yaml --resolve example.com
+PROXY_DNS_SERVER=8.8.8.8 bin/proxychains4 --file my.yaml --resolve example.com
+```
+
+`PROXY_DNS_SERVER` affects this helper only, not `dns.proxy`.
+
+## Architecture
+
+```text
+Go launcher ── starts broker, sets preload, execs application
+                                      │
+Application + C shim ── Unix socket ── Go broker
+                                      ├── parses configuration
+                                      ├── owns shared DNS mappings
+                                      └── establishes proxy tunnels
+
+Connected TCP descriptor ── SCM_RIGHTS ── C shim ── dup2(application fd)
+Application data ───────────────────────────────── proxy chain
+```
+
+Control messages are versioned and fixed-size. Each hook uses a separate Unix
+connection, avoiding inherited connection locks after `fork`. The socket is
+inside a private `0700` directory and has mode `0600`. A dead or unavailable
+broker causes intercepted operations to fail closed, not bypass the proxy.
+After handoff, the broker closes its socket copies; **it does not relay payload**.
+
+An inherited pipe keeps the broker alive across `fork`/`exec`; it cleans up when
+all lifetime writers close. Programs that deliberately close inherited extra
+descriptors (e.g. daemonization or `close_fds`) can break this lifetime mechanism
+once no other process holds the pipe. Their future intercepted calls fail.
+The application must retain access to the broker socket (e.g. across `chroot`).
+
+## Limitations and compatibility
+
+There is no binary compatibility preflight: linkage alone cannot prove whether
+an application uses interposable libc functions.
+
+### Diagnostic mode
+
+```sh
+proxychains4 --debug curl https://example.com
+proxychains4 -d curl https://example.com
+```
+
+Requires `strace` in `PATH` and permission to trace a child process. No `sudo` is
+normally needed; container/security policies may prohibit tracing. If tracing
+cannot start, debug mode fails instead of silently running without diagnostics.
+Normal mode has no `strace` dependency.
+
+Each run creates `/tmp/proxychains-debug-<random>.log` with mode `0600` (subject
+to umask). Its path is printed to stderr even with `--quiet`; application stdout
+is unchanged. Logs are retained for inspection; delete them when no longer
+needed. There is no automatic rotation/size limit, so long runs can fill `/tmp`.
+
+The trace follows threads and child processes, recording timestamps, syscall
+durations and socket addresses. Only the target tree is traced, not the Go
+broker. The tracer itself does not load the C shim. Exec arguments, environment
+and network payloads are not decoded; other than socket metadata, selected
+syscall arguments are printed as raw numbers/pointers. Logs still contain
+sensitive addresses, paths and process metadata.
+
+`AF_UNIX` connects to `broker.sock` show shim requests. Target `AF_INET`/`AF_INET6`
+connects are direct calls, but can be intentional `localnet`/`localname`
+exclusions, not necessarily leaks. Already-open/passed sockets, `io_uring` and
+other unobserved mechanisms need further analysis. The log does **not** give an
+automatic compatibility verdict, block connections or guarantee future behavior.
+
+Tracing adds overhead and can change timings, privilege handling and signal
+behavior. `strace -D` runs the tracer separately while the launcher process
+becomes the target, preserving its PID, parent relationship and exit status.
+Traced descendants can keep the tracer/log active after the initial target exits.
+`--debug` requires a program; it cannot be combined with `--resolve` or
+`--write-config`.
+
+### General limitations
+
+- **Not a network sandbox or a universal traffic/DNS leak prevention tool.**
+  As before, only IPv4 TCP `connect` and the intercepted libc resolver APIs are
+  covered. UDP, raw sockets, direct syscalls, unhooked resolver APIs and IPv6
+  connections are not proxied; IPv6/UDP `connect` calls pass through unchanged.
+- Statically linked applications and binaries bypassing libc networking do not
+  become proxied. The Go launcher being static does not change this restriction.
+- Setuid/secure-execution programs may ignore
+  preload variables. Do not rely on this tool for their traffic isolation.
+- As in the C implementation, proxied connects establish a new socket and
+  replace the caller's descriptor. Original bind state, socket options, duplicate
+  descriptors and pre-existing event-loop registrations are not preserved.
+  File status flags and `FD_CLOEXEC` are restored; proxied nonblocking connects
+  still perform a synchronous handshake.
+- `localname` resolution uses Go's system resolver (`/etc/hosts` and DNS), not
+  arbitrary libc NSS plugins. A matching wildcard excludes subdomains, not the
+  bare parent domain.
+- Directly setting `LD_PRELOAD` is no longer sufficient: use the Go launcher
+  so a broker exists. Configuration is snapshotted once at launch.
+- Shared-library architecture and libc must match the target application.
+  This rewrite intentionally targets Linux only.
+
+## Tests
+
+`task test` builds the production binaries and runs self-contained unit and
+integration tests. Integration tests compile their own launcher, shim and C
+client and use only loopback proxy/echo servers: no public proxies or Internet
+access required. They cover authentication, mixed chains, dead proxies, remote
+DNS, `fork`/`exec`, concurrent calls, bypass/DNAT rules, descriptor flags,
+fail-closed behavior and broker cleanup.
+
+License: GPL-2.0-or-later; see [COPYING](COPYING).
+
+### Live smoke test
+
+```sh
+task smoke
+task smoke SMOKE_PROXY_HOST=127.0.0.1 SMOKE_PROXY_PORT=1080
+task smoke-local # offline subset; no external SOCKS proxy or Internet needed
+```
+
+`task smoke` builds the current code and first runs `smoke-local`:
+
+- Starts a Python `http.server` on a random IPv4 loopback port, serving a unique
+  response token, and reserves a separate non-listening port as a dead proxy.
+- Checks `localnet` with curl `--resolve`: matching CIDR/dotted-mask rules bypass
+  the dead proxy; absent rules, wrong networks and wrong ports must fail without
+  reaching the HTTP server.
+- Checks `localname` (hostname/domain exclusions) through Python's HTTP client:
+  exact and normalized names work, while absent/unrelated rules and a wildcard
+  for the bare parent must fail. No `localnet` rule is present in these cases.
+  Modern curl handles `localhost` internally, and `--resolve` also skips libc
+  DNS, so neither would test the actual hostname rule.
+- Verifies exact response bodies and HTTP hit counts, not just exit status.
+  The local server and temporary YAML files are cleaned up on exit.
+
+The live stage creates a separate YAML config and calls `https://ident.me` with
+curl directly, then through ProxyChains and SOCKS5. Both must succeed and return
+different non-empty IPv4 addresses. The environment shortcut, curlrc and curl's
+own proxy settings are disabled so they cannot bypass the intended test path.
+
+Python 3 and curl are required for the smoke checks; the complete `task smoke`
+also requires Internet access and a running SOCKS5 proxy. `task smoke-local`
+works offline. Neither changes system DNS/hosts, uses namespaces, nor needs sudo.

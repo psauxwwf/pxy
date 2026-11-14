@@ -1,0 +1,833 @@
+//go:build linux
+
+package integration
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+var launcher, client, directClient, shim, root string
+
+func TestMain(m *testing.M) {
+	var err error
+	root, err = filepath.Abs("../..")
+	if err != nil {
+		panic(err)
+	}
+	dir, err := os.MkdirTemp("", "proxychains-test-")
+	if err != nil {
+		panic(err)
+	}
+	launcher, client = filepath.Join(dir, "proxychains4"), filepath.Join(dir, "client")
+	directClient = filepath.Join(dir, "direct-client")
+	libName := "libproxychains.so.4"
+	flags := []string{"-shared", "-ldl"}
+	shim = filepath.Join(dir, libName)
+	commands := [][]string{
+		{"go", "build", "-o", launcher, "./cmd/proxychains4"},
+		{"go", "build", "-o", directClient, "./tests/integration/testdata/direct.go"},
+		append([]string{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-pthread",
+			"src/libproxychains.c", "-o", shim}, flags...),
+		{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+			"tests/integration/testdata/client.c", "-o", client},
+	}
+	for _, args := range commands {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = root
+		cmd.Env = append(cleanEnv(), "CGO_ENABLED=0")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "%v: %v\n%s", args, err, output)
+			os.RemoveAll(dir)
+			os.Exit(1)
+		}
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func cleanEnv() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "PROXYCHAINS_") && !strings.HasPrefix(entry, "LD_PRELOAD=") &&
+			!strings.HasPrefix(entry, "CGO_ENABLED=") {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
+func listen(t *testing.T, handler func(net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(10 * time.Second))
+				handler(c)
+			}()
+		}
+	}()
+	t.Cleanup(func() { ln.Close(); <-done; wg.Wait() })
+	return ln.Addr().String()
+}
+
+func echo(t *testing.T) string {
+	return listen(t, func(c net.Conn) { io.Copy(c, c) })
+}
+
+type proxy struct {
+	address string
+	mu      sync.Mutex
+	targets []string
+}
+
+func (p *proxy) seen(target string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, got := range p.targets {
+		if got == target {
+			return true
+		}
+	}
+	return false
+}
+
+func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) *proxy {
+	t.Helper()
+	p := &proxy{}
+	p.address = listen(t, func(c net.Conn) {
+		r := bufio.NewReader(c)
+		var target string
+		switch kind {
+		case "raw":
+			target = backend
+		case "http":
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			parts := strings.Fields(line)
+			if len(parts) != 3 || parts[0] != "CONNECT" {
+				return
+			}
+			target = parts[1]
+			header := ""
+			for {
+				line, err = r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				header += line
+				if line == "\r\n" {
+					break
+				}
+			}
+			if reject || (user != "" && !strings.Contains(header, "Proxy-Authorization: Basic dXNlcjpwYXNz")) {
+				io.WriteString(c, "HTTP/1.0 407 Denied\r\n\r\n")
+				return
+			}
+			io.WriteString(c, "HTTP/1.0 200 OK\r\n\r\n")
+		case "socks4":
+			var head [8]byte
+			if _, err := io.ReadFull(r, head[:]); err != nil || head[0] != 4 || head[1] != 1 {
+				return
+			}
+			gotUser, err := r.ReadString(0)
+			if err != nil || strings.TrimSuffix(gotUser, "\x00") != user {
+				return
+			}
+			host := net.IP(head[4:8]).String()
+			if head[4] == 0 && head[5] == 0 && head[6] == 0 && head[7] != 0 {
+				host, err = r.ReadString(0)
+				if err != nil {
+					return
+				}
+				host = strings.TrimSuffix(host, "\x00")
+			}
+			target = net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(head[2:4]))))
+			status := byte(90)
+			if reject {
+				status = 91
+			}
+			c.Write([]byte{0, status, 0, 0, 0, 0, 0, 0})
+			if reject {
+				return
+			}
+		case "socks5":
+			head := make([]byte, 2)
+			if _, err := io.ReadFull(r, head); err != nil || head[0] != 5 {
+				return
+			}
+			methods := make([]byte, int(head[1]))
+			if _, err := io.ReadFull(r, methods); err != nil {
+				return
+			}
+			method := byte(0)
+			if user != "" {
+				method = 2
+			}
+			c.Write([]byte{5, method})
+			if method == 2 {
+				if _, err := io.ReadFull(r, head); err != nil || head[0] != 1 {
+					return
+				}
+				u := make([]byte, int(head[1]))
+				if _, err := io.ReadFull(r, u); err != nil {
+					return
+				}
+				length, err := r.ReadByte()
+				if err != nil {
+					return
+				}
+				pw := make([]byte, int(length))
+				if _, err := io.ReadFull(r, pw); err != nil {
+					return
+				}
+				status := byte(0)
+				if string(u) != user || string(pw) != password {
+					status = 1
+				}
+				c.Write([]byte{1, status})
+				if status != 0 {
+					return
+				}
+			}
+			header := make([]byte, 4)
+			if _, err := io.ReadFull(r, header); err != nil || header[0] != 5 || header[1] != 1 {
+				return
+			}
+			var host string
+			if header[3] == 1 {
+				ip := make([]byte, 4)
+				if _, err := io.ReadFull(r, ip); err != nil {
+					return
+				}
+				host = net.IP(ip).String()
+			} else if header[3] == 3 {
+				length, err := r.ReadByte()
+				if err != nil {
+					return
+				}
+				name := make([]byte, int(length))
+				if _, err := io.ReadFull(r, name); err != nil {
+					return
+				}
+				host = string(name)
+			} else {
+				return
+			}
+			if _, err := io.ReadFull(r, head); err != nil {
+				return
+			}
+			target = net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(head))))
+			status := byte(0)
+			if reject {
+				status = 5
+			}
+			c.Write([]byte{5, status, 0, 1, 0, 0, 0, 0, 0, 0})
+			if reject {
+				return
+			}
+		}
+		p.mu.Lock()
+		p.targets = append(p.targets, target)
+		p.mu.Unlock()
+		address := target
+		if strings.Contains(address, ".invalid:") {
+			address = backend
+		}
+		upstream, err := net.DialTimeout("tcp4", address, time.Second)
+		if err != nil {
+			return
+		}
+		defer upstream.Close()
+		done := make(chan struct{})
+		go func() {
+			io.Copy(upstream, r)
+			upstream.(*net.TCPConn).CloseWrite()
+			close(done)
+		}()
+		io.Copy(c, upstream)
+		c.(*net.TCPConn).CloseWrite()
+		<-done
+	})
+	return p
+}
+
+func proxyLine(kind string, p *proxy, credentials string) string {
+	host, port, _ := net.SplitHostPort(p.address)
+	entry := fmt.Sprintf("  - type: %s\n    host: %s\n    port: %s\n", kind, host, port)
+	if fields := strings.Fields(credentials); len(fields) == 2 {
+		entry += fmt.Sprintf("    username: %s\n    password: %s\n", strconv.Quote(fields[0]), strconv.Quote(fields[1]))
+	}
+	return entry
+}
+
+func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]byte, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "proxychains.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path, client, mode, host, port)
+	cmd.Env = append(cleanEnv(), extraEnv...)
+	out, err := cmd.CombinedOutput()
+	if err == nil && !strings.Contains(string(out), "OK") {
+		t.Fatalf("client did not complete: %s", out)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "socket=") {
+			// CombinedOutput also waits for the broker's inherited stdout/stderr
+			// to close, so cleanup must have completed by this point.
+			dir := filepath.Dir(strings.TrimPrefix(line, "socket="))
+			if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+				t.Errorf("broker directory was not removed: %s (%v)", dir, statErr)
+			}
+		}
+	}
+	return out, err
+}
+
+func TestProtocols(t *testing.T) {
+	for _, kind := range []string{"socks4", "socks5", "http", "raw"} {
+		t.Run(kind, func(t *testing.T) {
+			backend := echo(t)
+			user, pass, creds := "user", "pass", "user pass"
+			if kind == "raw" {
+				user, pass, creds = "", "", ""
+			}
+			p := mockProxy(t, kind, backend, user, pass, false)
+			conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" + proxyLine(kind, p, creds)
+			out, err := invoke(t, conf, "connect", "service.invalid", "443")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if kind != "raw" && !p.seen("service.invalid:443") {
+				t.Fatal("destination was not sent as a hostname")
+			}
+		})
+	}
+}
+
+func TestMixedChain(t *testing.T) {
+	backend := echo(t)
+	p1 := mockProxy(t, "socks5", backend, "", "", false)
+	p2 := mockProxy(t, "http", backend, "user", "pass", false)
+	p3 := mockProxy(t, "socks4", backend, "", "", false)
+	conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("socks5", p1, "") + proxyLine("http", p2, "user pass") + proxyLine("socks4", p3, "")
+	out, err := invoke(t, conf, "connect", "mixed.invalid", "80")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !p1.seen(p2.address) || !p2.seen(p3.address) || !p3.seen("mixed.invalid:80") {
+		t.Fatal("mixed chain hops were not visited")
+	}
+}
+
+func TestDNSForkExecAndThreads(t *testing.T) {
+	for _, mode := range []string{"dns", "fork", "exec", "threads"} {
+		t.Run(mode, func(t *testing.T) {
+			backend := echo(t)
+			p := mockProxy(t, "socks5", backend, "", "", false)
+			conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
+			out, err := invoke(t, conf, mode, "shared.invalid", "80")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestDynamicAndStrict(t *testing.T) {
+	for _, mode := range []string{"dynamic", "strict"} {
+		t.Run(mode, func(t *testing.T) {
+			backend := echo(t)
+			p := mockProxy(t, "socks5", backend, "", "", false)
+			// Reserve then close a port instead of assuming port 1 is unused.
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dead := &proxy{address: ln.Addr().String()}
+			ln.Close()
+			conf := "chain: {mode: " + mode + "}\ndns: {proxy: true}\ntimeouts: {connect: 100ms}\nproxies:\n" +
+				proxyLine("socks5", dead, "") + proxyLine("socks5", p, "")
+			out, err := invoke(t, conf, "connect", "dynamic.invalid", "80")
+			if (mode == "dynamic") != (err == nil) {
+				t.Fatalf("unexpected result: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestRandomChain(t *testing.T) {
+	backend := echo(t)
+	p1 := mockProxy(t, "socks5", backend, "", "", false)
+	p2 := mockProxy(t, "http", backend, "", "", false)
+	conf := "chain: {mode: random, length: 2}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("socks5", p1, "") + proxyLine("http", p2, "")
+	out, err := invoke(t, conf, "connect", "random.invalid", "80")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !p1.seen(p2.address) && !p2.seen(p1.address) {
+		t.Fatal("random chain did not include both proxies")
+	}
+}
+
+func TestDynamicSkipsUnreachableMiddleHop(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := &proxy{address: ln.Addr().String()}
+	ln.Close()
+	// This proxy rejects only the dead middle hop, but accepts the eventual
+	// destination. The broker must restart the tunnel without the failed hop.
+	address := listen(t, func(conn net.Conn) {
+		reader := bufio.NewReader(conn)
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return
+		}
+		for {
+			line, err = reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		if fields[1] == dead.address {
+			io.WriteString(conn, "HTTP/1.0 503 Unreachable\r\n\r\n")
+			return
+		}
+		io.WriteString(conn, "HTTP/1.0 200 OK\r\n\r\n")
+		// The test client exchanges exactly four bytes, avoiding a relay loop.
+		var payload [4]byte
+		if _, err := io.ReadFull(reader, payload[:]); err == nil {
+			conn.Write(payload[:])
+		}
+	})
+	first := &proxy{address: address}
+	conf := "chain: {mode: dynamic}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("http", first, "") + proxyLine("socks5", dead, "")
+	out, err := invoke(t, conf, "connect", "dynamic.invalid", "80")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestLocalRulesAndDNAT(t *testing.T) {
+	backend := echo(t)
+	_, port, _ := net.SplitHostPort(backend)
+	for _, tc := range []struct{ name, rule, host string }{
+		{"localnet", "localnet: [{network: 127.0.0.0/8}]", "127.0.0.1"},
+		{"localname", "localname: [localhost]\ndns: {proxy: true}", "localhost"},
+		{"dnat-direct", "dnat: [{from: 1.1.1.1, to: 127.0.0.1}]\nlocalnet: [{network: 127.0.0.0/8}]", "1.1.1.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := tc.rule + "\nproxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+			out, err := invoke(t, conf, "connect", tc.host, port)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+	p := mockProxy(t, "socks5", backend, "", "", false)
+	conf := "dnat: [{from: '1.1.1.1:443', to: '" + backend + "'}]\nproxies:\n" + proxyLine("socks5", p, "")
+	out, err := invoke(t, conf, "connect", "1.1.1.1", "443")
+	if err != nil || !p.seen(backend) {
+		t.Fatalf("proxied DNAT: %v\n%s", err, out)
+	}
+}
+
+func TestEnvironmentShortcut(t *testing.T) {
+	p := mockProxy(t, "socks5", echo(t), "", "", false)
+	host, port, _ := net.SplitHostPort(p.address)
+	out, err := invoke(t, "invalid ignored config", "connect", "env.invalid", "80",
+		"PROXYCHAINS_SOCKS5_HOST="+host, "PROXYCHAINS_SOCKS5_PORT="+port, "PROXYCHAINS_DNS=1")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestRejectedProxyNeverFallsBack(t *testing.T) {
+	backend := echo(t)
+	_, port, _ := net.SplitHostPort(backend)
+	for _, kind := range []string{"http", "socks4", "socks5"} {
+		t.Run(kind, func(t *testing.T) {
+			p := mockProxy(t, kind, backend, "", "", true)
+			conf := "chain: {mode: dynamic}\nproxies:\n" + proxyLine(kind, p, "")
+			out, err := invoke(t, conf, "connect", "127.0.0.1", port)
+			if err == nil {
+				t.Fatalf("rejected proxy fell back to direct connection: %s", out)
+			}
+		})
+	}
+}
+
+func TestMissingBrokerFailsClosed(t *testing.T) {
+	backend := echo(t)
+	_, port, _ := net.SplitHostPort(backend)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, client, "connect", "127.0.0.1", port)
+	cmd.Env = append(cleanEnv(), "LD_PRELOAD="+shim)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("missing broker allowed direct connect: %s", out)
+	}
+}
+
+func TestProxyResolv(t *testing.T) {
+	dns := listen(t, func(conn net.Conn) {
+		var length [2]byte
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			return
+		}
+		query := make([]byte, int(binary.BigEndian.Uint16(length[:])))
+		if _, err := io.ReadFull(conn, query); err != nil || len(query) < 12 {
+			return
+		}
+		end := 12
+		for end < len(query) && query[end] != 0 {
+			end += 1 + int(query[end])
+		}
+		end += 5 // terminating zero, QTYPE, QCLASS
+		if end > len(query) {
+			return
+		}
+		answer := append([]byte(nil), query[:end]...)
+		answer[2], answer[3] = 0x81, 0x80
+		binary.BigEndian.PutUint16(answer[6:8], 1)
+		binary.BigEndian.PutUint16(answer[8:10], 0)
+		binary.BigEndian.PutUint16(answer[10:12], 0)
+		answer = append(answer, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7)
+		binary.BigEndian.PutUint16(length[:], uint16(len(answer)))
+		conn.Write(append(length[:], answer...))
+	})
+	p := mockProxy(t, "socks5", dns, "", "", false)
+	conf := filepath.Join(t.TempDir(), "proxychains.yaml")
+	if err := os.WriteFile(conf, []byte("proxies:\n"+proxyLine("socks5", p, "")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, symlink := range []bool{false, true} {
+		executable := launcher
+		args := []string{"-q", "-f", conf, "--resolve", "lookup.invalid."}
+		if symlink {
+			executable = filepath.Join(t.TempDir(), "proxyresolv")
+			if err := os.Symlink(launcher, executable); err != nil {
+				t.Fatal(err)
+			}
+			args = []string{"lookup.invalid."}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, executable, args...)
+		cmd.Env = append(cleanEnv(), "PROXYCHAINS_CONF_FILE="+conf,
+			"PROXYCHAINS_QUIET_MODE=1", "PROXY_DNS_SERVER="+dns)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil || strings.TrimSpace(string(out)) != "192.0.2.7" {
+			t.Fatalf("DNS-over-TCP: %v\n%s", err, out)
+		}
+	}
+	if !p.seen(dns) {
+		t.Fatal("DNS lookup did not use proxy")
+	}
+}
+
+func TestExitStatusAndArguments(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "proxychains.yaml")
+	if err := os.WriteFile(conf, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"-v"}, 0},
+		{[]string{"-h"}, 0},
+		{[]string{"-f"}, 1},
+		{[]string{"-unknown"}, 1},
+		{[]string{"-f", "/nonexistent/proxychains.yaml", "true"}, 1},
+		{[]string{"-q", "-f", conf, "sh", "-c", "exit 42"}, 42},
+		{[]string{"-q", "-f", conf, "sh", "-c",
+			`test "$PROXYCHAINS_CONF_FILE" = "$1" && test "$PROXYCHAINS_QUIET_MODE" = 1`, "sh", conf}, 0},
+		{[]string{"-q", "-f", conf, "sh", "-c", "kill -TERM $$"}, -1},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, launcher, tc.args...)
+		cmd.Env = cleanEnv()
+		out, err := cmd.CombinedOutput()
+		cancel()
+		code := 0
+		if exit, ok := err.(*exec.ExitError); ok {
+			code = exit.ExitCode()
+			if tc.code == -1 {
+				status := exit.Sys().(syscall.WaitStatus)
+				if !status.Signaled() || status.Signal() != syscall.SIGTERM {
+					t.Fatalf("signal not preserved: %v", status)
+				}
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != tc.code {
+			t.Fatalf("%v: wanted exit %d, got %d: %s", tc.args, tc.code, code, out)
+		}
+	}
+}
+
+func TestStandaloneWriteConfig(t *testing.T) {
+	dir := t.TempDir()
+	standalone := filepath.Join(dir, "proxychains4")
+	executable, err := os.ReadFile(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(standalone, executable, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "generated.yaml")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, standalone, "--quiet", "--write-config", path)
+	cmd.Dir = dir
+	cmd.Env = append(cleanEnv(), "PROXYCHAINS_LIB=/nonexistent/library.so",
+		"PROXYCHAINS_CONF_FILE=/nonexistent/config.yaml", "PROXYCHAINS_SOCKS5_PORT=invalid")
+	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatalf("standalone generation: %v\n%s", err, out)
+	}
+	want, err := os.ReadFile(filepath.Join(root, "internal/config/proxychains.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(want) {
+		t.Fatal("standalone output differs from standard configuration:", err)
+	}
+	// A second invocation must not truncate a user's modified configuration.
+	sentinel := []byte("# preserve user configuration\n")
+	if err := os.WriteFile(path, sentinel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.CommandContext(ctx, standalone, "-w", path)
+	cmd.Env = cleanEnv()
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("existing file was accepted: %s", out)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != string(sentinel) {
+		t.Fatal("existing configuration was modified:", err)
+	}
+}
+
+func TestGeneratedConfigAutomaticallyDiscovered(t *testing.T) {
+	for _, name := range []string{"proxychains.yaml", "proxychains.yml", "proxychains.conf"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			generate := exec.CommandContext(ctx, launcher, "--quiet", "-w", name)
+			generate.Dir, generate.Env = dir, cleanEnv()
+			if out, err := generate.CombinedOutput(); err != nil {
+				t.Fatalf("generate %s: %v\n%s", name, err, out)
+			}
+			// No --file: the generated standard name must be discovered and
+			// exported as an absolute path for the wrapped program.
+			cmd := exec.CommandContext(ctx, launcher, "--quiet", "sh", "-c",
+				`test "$PROXYCHAINS_CONF_FILE" = "$PWD/$1"`, "sh", name)
+			cmd.Dir, cmd.Env = dir, cleanEnv()
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("discover %s: %v\n%s", name, err, out)
+			}
+		})
+	}
+}
+
+func TestNoCompatibilityPreflight(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proxychains.yaml")
+	if err := os.WriteFile(path, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Static Go is allowed to launch again; this does not make its network
+	// traffic interceptable. Version output requires no network access.
+	cmd := exec.Command(launcher, "-q", "-f", path, launcher, "--version")
+	cmd.Env = cleanEnv()
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "Proxychains4") {
+		t.Fatalf("unexpected compatibility rejection: %v\n%s", err, out)
+	}
+}
+
+func diagnosticLog(t *testing.T, stderr string) string {
+	t.Helper()
+	for _, line := range strings.Split(stderr, "\n") {
+		if path, ok := strings.CutPrefix(line, "[proxychains] diagnostic log: "); ok {
+			if filepath.Dir(path) != "/tmp" || !strings.HasPrefix(filepath.Base(path), "proxychains-debug-") {
+				t.Fatalf("unexpected log path %q", path)
+			}
+			t.Cleanup(func() { os.Remove(path) })
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm()&0077 != 0 {
+				t.Fatalf("log must be private: %v %v", info, err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
+		}
+	}
+	t.Fatalf("missing diagnostic path in stderr: %s", stderr)
+	return ""
+}
+
+func TestDebugTracing(t *testing.T) {
+	if _, err := exec.LookPath("strace"); err != nil {
+		t.Skip("optional strace dependency not installed")
+	}
+	for _, flag := range []string{"--debug", "-d"} {
+		t.Run(flag, func(t *testing.T) {
+			backend := echo(t)
+			p := mockProxy(t, "socks5", backend, "secret-user", "secret-password", false)
+			path := filepath.Join(t.TempDir(), "proxychains.yaml")
+			if err := os.WriteFile(path, []byte("dns: {proxy: true}\nproxies:\n"+
+				proxyLine("socks5", p, "secret-user secret-password")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			// The networking client runs in a descendant, not the initial shell.
+			cmd := exec.CommandContext(ctx, launcher, "-q", flag, "-f", path,
+				"sh", "-c", `"$1" connect debug.invalid 443 & wait`, "sh", client)
+			cmd.Env = cleanEnv()
+			var out, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &out, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("debug launch: %v\n%s\n%s", err, out.String(), stderr.String())
+			}
+			log := diagnosticLog(t, stderr.String())
+			if !strings.Contains(out.String(), "OK") || !p.seen("debug.invalid:443") ||
+				!strings.Contains(log, "connect(") || !strings.Contains(log, "broker.sock") ||
+				!strings.Contains(log, "recvmsg(") {
+				t.Fatalf("missing traced child/shim activity:\n%s\n%s", out.String(), log)
+			}
+			for _, secret := range []string{"secret-user", "secret-password", `"ping"`, "debug.invalid"} {
+				if strings.Contains(log, secret) {
+					t.Fatalf("diagnostic log disclosed decoded secret/payload %q:\n%s", secret, log)
+				}
+			}
+		})
+	}
+	t.Run("static-direct-syscall", func(t *testing.T) {
+		backend := echo(t)
+		_, port, _ := net.SplitHostPort(backend)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, launcher, "-q", "-d", directClient, backend)
+		cmd.Env = append(cleanEnv(), "PROXYCHAINS_SOCKS5_PORT=1", "SECRET_TOKEN=environment-secret")
+		var out, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("trace static Go: %v\n%s", err, stderr.String())
+		}
+		log := diagnosticLog(t, stderr.String())
+		if !strings.Contains(out.String(), "OK") || !strings.Contains(log, "connect(") ||
+			!strings.Contains(log, "sa_family=AF_INET") || !strings.Contains(log, "htons("+port+")") {
+			t.Fatalf("direct syscall not observed:\n%s", log)
+		}
+		for _, secret := range []string{"diagnostic-secret-payload", "environment-secret", directClient} {
+			if strings.Contains(log, secret) {
+				t.Fatalf("trace decoded payload/environment/exec path %q", secret)
+			}
+		}
+	})
+	t.Run("exit-status", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, launcher, "-q", "-d", "sh", "-c",
+			`read value; printf '%s:%s\n' "$$" "$value"; exit 17`)
+		cmd.Env = append(cleanEnv(), "PROXYCHAINS_SOCKS5_PORT=1")
+		cmd.Stdin = strings.NewReader("stdin-secret\n")
+		out, err := cmd.CombinedOutput()
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 17 {
+			t.Fatalf("target exit status lost: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), strconv.Itoa(cmd.Process.Pid)+":stdin-secret") {
+			t.Fatalf("target PID or stdin changed: %s", out)
+		}
+		if log := diagnosticLog(t, string(out)); strings.Contains(log, "stdin-secret") {
+			t.Fatal("stdin payload was logged")
+		}
+	})
+	t.Run("signal-status", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, launcher, "-q", "-d", "sh", "-c", "kill -TERM $$")
+		cmd.Env = append(cleanEnv(), "PROXYCHAINS_SOCKS5_PORT=1")
+		out, err := cmd.CombinedOutput()
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+			t.Fatalf("target signal status lost: %v\n%s", err, out)
+		}
+		diagnosticLog(t, string(out))
+	})
+}
+
+func TestDebugMissingTracer(t *testing.T) {
+	for _, debug := range []bool{false, true} {
+		args := []string{"-q"}
+		if debug {
+			args = append(args, "--debug")
+		}
+		args = append(args, "/bin/sh", "-c", "exit 0")
+		cmd := exec.Command(launcher, args...)
+		cmd.Env = append(cleanEnv(), "PATH=", "PROXYCHAINS_SOCKS5_PORT=1")
+		out, err := cmd.CombinedOutput()
+		if debug {
+			if err == nil || !strings.Contains(strings.ToLower(string(out)), "requires strace") {
+				t.Fatalf("missing strace was not reported: %v\n%s", err, out)
+			}
+		} else if err != nil {
+			t.Fatalf("normal launch must not require strace: %v\n%s", err, out)
+		}
+	}
+}
