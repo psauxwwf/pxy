@@ -46,7 +46,7 @@ _proxychains4() {
     local -a words=("${words[@]}")
     local CURRENT=$CURRENT
     local count
-    count=$("${words[1]}" --internal-completion context "${(@)words[2,CURRENT-1]}" 2>/dev/null)
+    count=$(PROXYCHAINS_INTERNAL_COMPLETION=context "${words[1]}" "${(@)words[2,CURRENT-1]}" 2>/dev/null)
     if [[ $count == <1-> ]]; then
         local first=$((CURRENT - count))
         words=("${(@)words[first,-1]}")
@@ -66,12 +66,12 @@ fi
 	return err
 }
 
-func internalCompletion(args []string, w io.Writer) error {
-	if len(args) == 1 && args[0] == "zsh" {
+func internalCompletion(mode string, args []string, w io.Writer) error {
+	if mode == "zsh" && len(args) == 0 {
 		return generateZshCompletion(w)
 	}
-	if len(args) > 0 && args[0] == "context" {
-		_, err := fmt.Fprintln(w, completionContext(args[1:]))
+	if mode == "context" {
+		_, err := fmt.Fprintln(w, completionContext(args))
 		return err
 	}
 	return fmt.Errorf("invalid internal completion request")

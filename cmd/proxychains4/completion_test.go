@@ -78,7 +78,10 @@ source "$1"
 _proxychains4_flags() { print -r -- flags; }
 _command_names() { print -r -- commands; }
 _normal() { print -r -- "target:$CURRENT:${(j:,:)words}"; }
-launcher() { print -r -- "$context"; }
+launcher() {
+    [[ $PROXYCHAINS_INTERNAL_COMPLETION == context ]] || return 1
+    print -r -- "$context"
+}
 typeset -a words
 context=-1; words=(launcher ''); CURRENT=2; _proxychains4
 context=0; words=(launcher -f ''); CURRENT=3; _proxychains4
@@ -99,7 +102,10 @@ context=1; words=(launcher 'command with spaces' ''); CURRENT=3; _proxychains4
 compdef() { :; }
 fpath=("${1:h}" $fpath)
 autoload -Uz _proxychains4
-launcher() { print -r -- 1; }
+launcher() {
+    [[ $PROXYCHAINS_INTERNAL_COMPLETION == context ]] || return 1
+    print -r -- 1
+}
 _normal() { print -r -- "target:$CURRENT:${(j:,:)words}"; }
 words=(launcher curl ''); CURRENT=3
 _proxychains4

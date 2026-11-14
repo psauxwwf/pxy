@@ -31,6 +31,11 @@ var (
 	libDir  = "/usr/local/lib"
 )
 
+const (
+	internalBrokerEnv     = "PROXYCHAINS_INTERNAL_BROKER"
+	internalCompletionEnv = "PROXYCHAINS_INTERNAL_COMPLETION"
+)
+
 func library() (string, error) {
 	if path := os.Getenv("PROXYCHAINS_LIB"); path != "" {
 		absolute, err := filepath.Abs(path)
@@ -84,7 +89,7 @@ func daemon(socket string) error {
 		return err
 	}
 	// Remove only our socket and its now-empty private directory; never
-	// recursively remove a directory provided to the internal CLI.
+	// recursively remove a directory provided through the internal environment.
 	defer os.Remove(filepath.Dir(socket))
 	defer listener.Close()
 	if err := os.Chmod(socket, 0600); err != nil {
@@ -152,15 +157,18 @@ func launch(c config.Config, args []string, debug bool) error {
 	}
 	defer configR.Close()
 	defer configW.Close()
-	cmd := exec.Command(exe, "--internal-broker", socket)
+	cmd := exec.Command(exe)
 	cmd.ExtraFiles = []*os.File{lifeR, readyW, configR}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	// A nested invocation must not inject the shim into its own Go broker.
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "LD_PRELOAD=") {
+		if !strings.HasPrefix(entry, "LD_PRELOAD=") &&
+			!strings.HasPrefix(entry, internalBrokerEnv+"=") &&
+			!strings.HasPrefix(entry, internalCompletionEnv+"=") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
+	cmd.Env = append(cmd.Env, internalBrokerEnv+"="+socket)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -207,11 +215,22 @@ func separator(value, sep string) string {
 }
 
 func run(args []string) error {
-	if len(args) > 0 && args[0] == "--internal-completion" {
-		return internalCompletion(args[1:], os.Stdout)
+	socket := os.Getenv(internalBrokerEnv)
+	completion := os.Getenv(internalCompletionEnv)
+	// Consume internal selectors before any mode can spawn or exec children.
+	os.Unsetenv(internalBrokerEnv)
+	os.Unsetenv(internalCompletionEnv)
+	if socket != "" && completion != "" {
+		return errors.New("internal broker and completion modes cannot be combined")
 	}
-	if len(args) == 2 && args[0] == "--internal-broker" {
-		if err := daemon(args[1]); err != nil {
+	if completion != "" {
+		return internalCompletion(completion, args, os.Stdout)
+	}
+	if socket != "" {
+		if len(args) != 0 {
+			return errors.New("internal broker mode does not accept arguments")
+		}
+		if err := daemon(socket); err != nil {
 			fmt.Fprintln(os.Stderr, "proxychains4:", err)
 			return err
 		}

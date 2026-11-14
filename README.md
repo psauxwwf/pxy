@@ -16,7 +16,6 @@ Requirements: Go 1.24.2+, a C11 compiler, and [Task](https://taskfile.dev).
 task build
 task check
 task test
-task test-race
 ```
 
 Outputs in `bin/`:
@@ -248,6 +247,11 @@ descriptors (e.g. daemonization or `close_fds`) can break this lifetime mechanis
 once no other process holds the pipe. Their future intercepted calls fail.
 The application must retain access to the broker socket (e.g. across `chroot`).
 
+Internal re-execution uses `PROXYCHAINS_INTERNAL_BROKER` (socket path) or
+`PROXYCHAINS_INTERNAL_COMPLETION` (`zsh` or `context`), not CLI flags. These
+selectors are consumed and removed from the environment before running a mode
+or launching children; they are not user configuration options.
+
 ## Limitations and compatibility
 
 There is no binary compatibility preflight: linkage alone cannot prove whether
@@ -316,7 +320,8 @@ Traced descendants can keep the tracer/log active after the initial target exits
 ## Tests
 
 `task test` builds the production binaries and runs self-contained unit and
-integration tests. Integration tests compile their own launcher, shim and C
+integration tests with the Go race detector (`CGO_ENABLED=1` for tests only).
+Integration tests compile their own launcher, shim and C
 client and use only loopback proxy/echo servers: no public proxies or Internet
 access required. They cover authentication, mixed chains, dead proxies, remote
 DNS, `fork`/`exec`, concurrent calls, bypass/DNAT rules, descriptor flags,

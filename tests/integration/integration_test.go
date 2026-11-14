@@ -76,6 +76,59 @@ func cleanEnv() []string {
 	return env
 }
 
+func TestInternalCompletionEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		args []string
+		want string
+	}{
+		{"zsh", nil, "#compdef proxychains4\n"},
+		{"context", nil, "-1\n"},
+		{"context", []string{"-f"}, "0\n"},
+		{"context", []string{"-q", "-f", "settings.yaml", "curl", "--output"}, "2\n"},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, launcher, tc.args...)
+		cmd.Env = append(cleanEnv(), "PROXYCHAINS_INTERNAL_COMPLETION="+tc.mode,
+			"PROXYCHAINS_CONF_FILE=/nonexistent/config.yaml")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil || !strings.HasPrefix(string(out), tc.want) {
+			t.Fatalf("completion %s %q: %v\n%s", tc.mode, tc.args, err, out)
+		}
+	}
+}
+
+func TestInternalBrokerRequiresPipes(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "broker.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher)
+	cmd.Env = append(cleanEnv(), "PROXYCHAINS_INTERNAL_BROKER="+socket)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "internal broker requires launcher pipes") {
+		t.Fatalf("broker without launcher pipes: %v\n%s", err, out)
+	}
+	if _, err := os.Lstat(socket); !os.IsNotExist(err) {
+		t.Fatalf("broker without launcher pipes created socket: %v", err)
+	}
+}
+
+func TestInternalEnvironmentNotInheritedByTarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proxychains.yaml")
+	if err := config.WriteDefault(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "-q", "-f", path, "sh", "-c",
+		`test "${PROXYCHAINS_INTERNAL_BROKER+x}" != x && test "${PROXYCHAINS_INTERNAL_COMPLETION+x}" != x`)
+	cmd.Env = append(cleanEnv(), "PROXYCHAINS_INTERNAL_BROKER=", "PROXYCHAINS_INTERNAL_COMPLETION=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("internal selectors leaked into target: %v\n%s", err, out)
+	}
+}
+
 func listen(t *testing.T, handler func(net.Conn)) string {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")

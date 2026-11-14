@@ -27,11 +27,6 @@ env:
   CGO_ENABLED: "0"
 
 tasks:
-  default:
-    desc: List available tasks
-    cmds:
-      - task --list
-
   setup:
     desc: Set up the build directory
     internal: true
@@ -41,12 +36,6 @@ tasks:
 
   fmt:
     desc: Format Go source files
-    dir: "{{.ROOT_DIR}}"
-    cmds:
-      - "{{.GOBIN}} fmt ./..."
-
-  check:
-    desc: Check Go formatting, static analysis and the C shim
     dir: "{{.ROOT_DIR}}"
     cmds:
       - "{{.GOBIN}} vet ./..."
@@ -72,22 +61,14 @@ tasks:
       - >
         {{.CC}} -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC
         src/libproxychains.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
-      - '"{{.APP_BIN}}" --internal-completion zsh > "{{.BIN}}/_proxychains4"'
+      - 'PROXYCHAINS_INTERNAL_COMPLETION=zsh "{{.APP_BIN}}" > "{{.BIN}}/_proxychains4"'
 
   test:
-    desc: Run unit and offline end-to-end tests
+    desc: Run unit and offline end-to-end tests with the race detector
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - "{{.GOBIN}} test -count=1 ./..."
-
-  test-race:
-    desc: Run the Go race detector (requires a C compiler)
-    dir: "{{.ROOT_DIR}}"
-    env:
-      CGO_ENABLED: "1"
-    cmds:
-      - "{{.GOBIN}} test -race -count=1 ./cmd/... ./internal/..."
+      - "CGO_ENABLED=1 {{.GOBIN}} test -race -count=1 ./..."
 
   smoke-local:
     desc: Check localnet/localname bypasses and negative controls against a local HTTP server
