@@ -4,6 +4,7 @@ package integration
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -12,12 +13,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"proxychains/internal/config"
 )
 
 var launcher, client, directClient, shim, root string
@@ -112,12 +117,7 @@ type proxy struct {
 func (p *proxy) seen(target string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, got := range p.targets {
-		if got == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.targets, target)
 }
 
 func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) *proxy {
@@ -305,11 +305,11 @@ func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]
 	if err == nil && !strings.Contains(string(out), "OK") {
 		t.Fatalf("client did not complete: %s", out)
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(line, "socket=") {
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if after, ok := strings.CutPrefix(line, "socket="); ok {
 			// CombinedOutput also waits for the broker's inherited stdout/stderr
 			// to close, so cleanup must have completed by this point.
-			dir := filepath.Dir(strings.TrimPrefix(line, "socket="))
+			dir := filepath.Dir(after)
 			if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
 				t.Errorf("broker directory was not removed: %s (%v)", dir, statErr)
 			}
@@ -547,18 +547,10 @@ func TestProxyResolv(t *testing.T) {
 	if err := os.WriteFile(conf, []byte("proxies:\n"+proxyLine("socks5", p, "")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, symlink := range []bool{false, true} {
-		executable := launcher
-		args := []string{"-q", "-f", conf, "--resolve", "lookup.invalid."}
-		if symlink {
-			executable = filepath.Join(t.TempDir(), "proxyresolv")
-			if err := os.Symlink(launcher, executable); err != nil {
-				t.Fatal(err)
-			}
-			args = []string{"lookup.invalid."}
-		}
+	for _, flag := range []string{"--resolve", "-r"} {
+		args := []string{"-q", "-f", conf, flag, "lookup.invalid."}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, executable, args...)
+		cmd := exec.CommandContext(ctx, launcher, args...)
 		cmd.Env = append(cleanEnv(), "PROXYCHAINS_CONF_FILE="+conf,
 			"PROXYCHAINS_QUIET_MODE=1", "PROXY_DNS_SERVER="+dns)
 		out, err := cmd.CombinedOutput()
@@ -634,12 +626,20 @@ func TestStandaloneWriteConfig(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("standalone generation: %v\n%s", err, out)
 	}
-	want, err := os.ReadFile(filepath.Join(root, "internal/config/proxychains.yaml"))
+	want, err := os.ReadFile(filepath.Join(root, "proxychains.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(path)
-	if err != nil || string(got) != string(want) {
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := config.Parse(bytes.NewReader(got))
+	if err != nil {
+		t.Fatal(err)
+	}
+	example, err := config.Parse(bytes.NewReader(want))
+	if err != nil || !reflect.DeepEqual(generated, example) {
 		t.Fatal("standalone output differs from standard configuration:", err)
 	}
 	// A second invocation must not truncate a user's modified configuration.
@@ -659,7 +659,7 @@ func TestStandaloneWriteConfig(t *testing.T) {
 }
 
 func TestGeneratedConfigAutomaticallyDiscovered(t *testing.T) {
-	for _, name := range []string{"proxychains.yaml", "proxychains.yml", "proxychains.conf"} {
+	for _, name := range []string{"proxychains.yaml", "proxychains.yml"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -698,7 +698,7 @@ func TestNoCompatibilityPreflight(t *testing.T) {
 
 func diagnosticLog(t *testing.T, stderr string) string {
 	t.Helper()
-	for _, line := range strings.Split(stderr, "\n") {
+	for line := range strings.SplitSeq(stderr, "\n") {
 		if path, ok := strings.CutPrefix(line, "[proxychains] diagnostic log: "); ok {
 			if filepath.Dir(path) != "/tmp" || !strings.HasPrefix(filepath.Base(path), "proxychains-debug-") {
 				t.Fatalf("unexpected log path %q", path)

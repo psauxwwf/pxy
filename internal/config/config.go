@@ -54,30 +54,59 @@ type Config struct {
 	DNATs                       []DNAT
 }
 
+type chainConfig struct {
+	Mode   string `yaml:"mode"`
+	Length int    `yaml:"length"`
+}
+
+type dnsConfig struct {
+	Proxy        bool `yaml:"proxy"`
+	RemoteSubnet int  `yaml:"remote_subnet"`
+}
+
+type timeoutConfig struct {
+	Connect time.Duration `yaml:"connect"`
+	Read    time.Duration `yaml:"read"`
+}
+
+type localNetConfig struct {
+	Network string `yaml:"network"`
+	Port    int    `yaml:"port,omitempty"`
+}
+
+type dnatConfig struct {
+	From string `yaml:"from"`
+	To   string `yaml:"to"`
+}
+
 type fileConfig struct {
-	Chain struct {
-		Mode   string `yaml:"mode"`
-		Length int    `yaml:"length"`
-	} `yaml:"chain"`
-	DNS struct {
-		Proxy        bool `yaml:"proxy"`
-		RemoteSubnet int  `yaml:"remote_subnet"`
-	} `yaml:"dns"`
-	Timeouts struct {
-		Connect time.Duration `yaml:"connect"`
-		Read    time.Duration `yaml:"read"`
-	} `yaml:"timeouts"`
-	Quiet    bool    `yaml:"quiet"`
-	Proxies  []Proxy `yaml:"proxies"`
-	LocalNet []struct {
-		Network string `yaml:"network"`
-		Port    int    `yaml:"port,omitempty"`
-	} `yaml:"localnet"`
-	LocalName []string `yaml:"localname"`
-	DNAT      []struct {
-		From string `yaml:"from"`
-		To   string `yaml:"to"`
-	} `yaml:"dnat"`
+	Chain     chainConfig      `yaml:"chain"`
+	DNS       dnsConfig        `yaml:"dns"`
+	Timeouts  timeoutConfig    `yaml:"timeouts"`
+	Quiet     bool             `yaml:"quiet"`
+	Proxies   []Proxy          `yaml:"proxies"`
+	LocalNet  []localNetConfig `yaml:"localnet"`
+	LocalName []string         `yaml:"localname"`
+	DNAT      []dnatConfig     `yaml:"dnat"`
+}
+
+// defaultConfig defines the standard configuration emitted by --write-config.
+// Defaults below separately defines fallback values for omitted YAML fields.
+var defaultConfig = fileConfig{
+	Chain:    chainConfig{Mode: "strict", Length: 1},
+	DNS:      dnsConfig{Proxy: true, RemoteSubnet: 224},
+	Timeouts: timeoutConfig{Connect: 8 * time.Second, Read: 15 * time.Second},
+	Quiet:    false,
+	Proxies:  []Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1080}},
+	LocalNet: []localNetConfig{
+		{Network: "10.0.0.0/8"},
+		{Network: "100.76.0.0/16"},
+		{Network: "127.0.0.0/8"},
+		{Network: "172.16.0.0/12"},
+		{Network: "192.168.0.0/16"},
+	},
+	LocalName: []string{"*.ru", "localhost"},
+	DNAT:      []dnatConfig{},
 }
 
 func Defaults() Config {
@@ -298,11 +327,11 @@ func Load(explicit, prefix string) (Config, string, error) {
 		}
 		return c, path, nil
 	}
-	return Config{}, "", fmt.Errorf("no configuration found (proxychains.yaml, proxychains.yml, proxychains.conf); use --file PATH")
+	return Config{}, "", fmt.Errorf("no YAML configuration found (proxychains.yaml, proxychains.yml); create one with --write-config PATH or select one with --file PATH")
 }
 
-// Location takes priority over spelling: a project-local .conf is preferred
-// over a home-directory .yaml. Every candidate is parsed as YAML.
+// Location takes priority over spelling: a project-local .yml is preferred
+// over a home-directory .yaml. Legacy .conf files are not discovered.
 func configPaths(home, prefix string) []string {
 	dirs := []string{"."}
 	if home != "" {
@@ -311,7 +340,7 @@ func configPaths(home, prefix string) []string {
 	dirs = append(dirs, filepath.Join(prefix, "etc"), "/etc")
 	var paths []string
 	for _, dir := range dirs {
-		for _, name := range []string{Filename, "proxychains.yml", "proxychains.conf"} {
+		for _, name := range []string{Filename, "proxychains.yml"} {
 			paths = append(paths, filepath.Join(dir, name))
 		}
 	}

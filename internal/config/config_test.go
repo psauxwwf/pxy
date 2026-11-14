@@ -221,7 +221,7 @@ func TestLoadPrecedence(t *testing.T) {
 	t.Setenv("HOME", home)
 	var paths []string
 	for _, location := range []string{dir, filepath.Join(home, ".proxychains"), filepath.Join(prefix, "etc")} {
-		for _, name := range []string{Filename, "proxychains.yml", "proxychains.conf"} {
+		for _, name := range []string{Filename, "proxychains.yml"} {
 			paths = append(paths, filepath.Join(location, name))
 		}
 	}
@@ -264,23 +264,37 @@ func TestInvalidDiscoveredConfigDoesNotFallback(t *testing.T) {
 	}
 }
 
-func TestConfExtensionRequiresYAML(t *testing.T) {
+func TestLegacyConfNotDiscovered(t *testing.T) {
 	clearShortcut(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
-	path := "proxychains.conf"
+	home := filepath.Join(dir, "home")
+	t.Setenv("HOME", home)
+	configDir := filepath.Join(home, ".proxychains")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "strict_chain\n[ProxyList]\nsocks5 127.0.0.1 1080\n"
+	for _, path := range []string{"proxychains.conf", filepath.Join(configDir, "proxychains.conf")} {
+		if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range configPaths(home, dir) {
+		if filepath.Ext(path) == ".conf" {
+			t.Fatalf("legacy candidate in discovery: %s", path)
+		}
+	}
+	path := filepath.Join(configDir, Filename)
 	if err := os.WriteFile(path, []byte(minimalYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, source, err := Load("", dir); err != nil || source != path {
-		t.Fatal("YAML in .conf was not discovered:", source, err)
+		t.Fatal("legacy files interfered with YAML discovery:", source, err)
 	}
-	if err := os.WriteFile(path, []byte("strict_chain\n[ProxyList]\nsocks5 127.0.0.1 1080\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := Load("", dir); err == nil {
-		t.Fatal("legacy text in .conf must not be accepted as YAML")
+	// Explicit paths remain extension-agnostic, but never accept legacy syntax.
+	if _, _, err := Load("proxychains.conf", dir); err == nil {
+		t.Fatal("explicit legacy text was accepted")
 	}
 }
 
@@ -308,17 +322,13 @@ func TestLoadExplicitAndEnvironment(t *testing.T) {
 	}
 }
 
-func TestExampleConfigurations(t *testing.T) {
-	for _, path := range []string{"proxychains.yaml", "../../dist/proxychains.yaml"} {
-		t.Run(path, func(t *testing.T) {
-			f, err := os.Open(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			if _, err := Parse(f); err != nil {
-				t.Fatal(err)
-			}
-		})
+func TestExampleConfiguration(t *testing.T) {
+	f, err := os.Open("../../proxychains.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := Parse(f); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/config"
 )
 
 func TestHTTPDoesNotConsumePayload(t *testing.T) {

@@ -1,4 +1,4 @@
-// Package resolve implements the standalone proxyresolv DNS-over-TCP helper.
+// Package resolve implements proxychains4 --resolve DNS-over-TCP lookups.
 package resolve
 
 import (
@@ -8,15 +8,15 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/haad/proxychains/internal/chain"
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/chain"
+	"proxychains/internal/config"
 )
 
 // Lookup returns real A records, unlike the broker's synthetic DNS addresses.
 // Every DNS transport connection goes through the configured proxy chain.
 func Lookup(ctx context.Context, c config.Config, name, server string) ([]net.IP, error) {
 	if server == "" {
-		server = "208.67.222.222"
+		server = "1.1.1.1"
 	}
 	host, port := server, 53
 	if strings.Contains(server, ":") {

@@ -18,15 +18,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/haad/proxychains/internal/broker"
-	"github.com/haad/proxychains/internal/config"
-	"github.com/haad/proxychains/internal/diagnostic"
+	"proxychains/internal/broker"
+	"proxychains/internal/config"
+	"proxychains/internal/diagnostic"
 
 	"github.com/charmbracelet/fang"
 )
 
 var (
-	version = "5.0.0-dev"
+	version = "5.0.0"
 	prefix  = "/usr/local"
 	libDir  = "/usr/local/lib"
 )
@@ -207,6 +207,9 @@ func separator(value, sep string) string {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "--internal-completion" {
+		return internalCompletion(args[1:], os.Stdout)
+	}
 	if len(args) == 2 && args[0] == "--internal-broker" {
 		if err := daemon(args[1]); err != nil {
 			fmt.Fprintln(os.Stderr, "proxychains4:", err)
@@ -219,15 +222,12 @@ func run(args []string) error {
 	// Do not inject "man" or "completion" subcommands: those may be names
 	// of real programs the user wants to launch through the proxy.
 	return fang.Execute(context.Background(), root,
-		fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage())
+		fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
+		fang.WithErrorHandler(printError))
 }
 
 func main() {
-	args := os.Args[1:]
-	if filepath.Base(os.Args[0]) == "proxyresolv" {
-		args = append([]string{"--resolve"}, args...)
-	}
-	if err := run(args); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
 }

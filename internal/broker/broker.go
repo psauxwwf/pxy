@@ -18,8 +18,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/haad/proxychains/internal/chain"
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/chain"
+	"proxychains/internal/config"
 )
 
 const (
@@ -166,11 +166,8 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 	}
 	// Chain retries are bounded by the number of proxies. An overall timeout
 	// also bounds DNS resolution and makes shutdown independent of dead peers.
-	timeout := (s.Config.ConnectTimeout + time.Duration(len(s.Config.Proxies)+1)*s.Config.ReadTimeout) *
-		time.Duration(len(s.Config.Proxies)+1)
-	if timeout > time.Hour {
-		timeout = time.Hour
-	}
+	timeout := min((s.Config.ConnectTimeout+time.Duration(len(s.Config.Proxies)+1)*s.Config.ReadTimeout)*
+		time.Duration(len(s.Config.Proxies)+1), time.Hour)
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()

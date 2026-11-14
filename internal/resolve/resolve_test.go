@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/config"
 )
 
 func TestInvalidServer(t *testing.T) {

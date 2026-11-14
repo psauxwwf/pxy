@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,8 +15,26 @@ import (
 	"github.com/charmbracelet/fang"
 	"github.com/spf13/cobra"
 
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/config"
 )
+
+func TestErrorPreservesPathCase(t *testing.T) {
+	for _, path := range []string{"/home/d6f/.proxychains/proxychains.yaml", "/home/mixedCase/Config.yaml"} {
+		cmd := rootCmd()
+		var out bytes.Buffer
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"curl"})
+		cmd.RunE = func(_ *cobra.Command, _ []string) error {
+			return fmt.Errorf("%s: YAML configuration must be a mapping", path)
+		}
+		err := fang.Execute(context.Background(), cmd,
+			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
+			fang.WithErrorHandler(printError))
+		if err == nil || !strings.Contains(out.String(), path) {
+			t.Fatalf("error changed path %q: %v\n%s", path, err, out.String())
+		}
+	}
+}
 
 func TestFlagAliasesAndPassthrough(t *testing.T) {
 	for _, prefix := range [][]string{

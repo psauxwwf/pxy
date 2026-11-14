@@ -1,4 +1,4 @@
-module github.com/haad/proxychains
+module proxychains
 
 go 1.24.2
 

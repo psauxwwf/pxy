@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/config"
 )
 
 func TestSharedDNSMap(t *testing.T) {
@@ -14,7 +14,7 @@ func TestSharedDNSMap(t *testing.T) {
 	c.ProxyDNS = true
 	s := New(c)
 	var wg sync.WaitGroup
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/haad/proxychains/internal/config"
+	"proxychains/internal/config"
 )
 
 func writeAll(w io.Writer, b []byte) error {

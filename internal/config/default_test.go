@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -17,11 +18,25 @@ func TestWriteDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != defaultYAML {
-		t.Fatal("output differs from the embedded standard template")
+	want, err := os.ReadFile("../../proxychains.yaml")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := Parse(bytes.NewReader(data)); err != nil {
+	c, err := Parse(bytes.NewReader(data))
+	if err != nil {
 		t.Fatalf("generated YAML is invalid: %v", err)
+	}
+	example, err := Parse(bytes.NewReader(want))
+	if err != nil || !reflect.DeepEqual(c, example) {
+		t.Fatalf("root example differs from standard values: %v", err)
+	}
+	if c.Mode != "strict" || !c.ProxyDNS || c.RemoteSubnet != 224 ||
+		c.ConnectTimeout.String() != "8s" || c.ReadTimeout.String() != "15s" ||
+		len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" ||
+		c.Proxies[0].Address() != "127.0.0.1:1080" ||
+		len(c.LocalNets) != 5 || len(c.LocalNames) != 2 ||
+		c.LocalNames[0] != "*.ru" || c.LocalNames[1] != "localhost" {
+		t.Fatalf("unexpected standard settings: %+v", c)
 	}
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm()&0077 != 0 {
@@ -56,6 +71,26 @@ func TestWriteDefaultNeverOverwrites(t *testing.T) {
 	}
 	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dangling symlink target was created:", err)
+	}
+}
+
+func TestWriteDefaultUsesDefaultConfig(t *testing.T) {
+	original := defaultConfig
+	t.Cleanup(func() { defaultConfig = original })
+	defaultConfig.Chain.Mode = "random"
+	defaultConfig.Proxies = []Proxy{{Type: "http", Host: "192.0.2.10", Port: 8080}}
+
+	path := filepath.Join(t.TempDir(), Filename)
+	if err := WriteDefault(path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Parse(bytes.NewReader(data))
+	if err != nil || c.Mode != "random" || len(c.Proxies) != 1 || c.Proxies[0] != defaultConfig.Proxies[0] {
+		t.Fatalf("dump did not use defaultConfig: %+v, %v", c, err)
 	}
 }
 

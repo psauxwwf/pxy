@@ -22,8 +22,8 @@ task test-race
 Outputs in `bin/`:
 
 - `proxychains4` — static Go launcher and broker.
-- `proxychains`, `proxyresolv` — symlinks to the Go executable.
 - `libproxychains.so.4` — native Linux C shim.
+- `_proxychains4` — zsh completion generated from Cobra, not maintained by hand.
 
 The Taskfile follows the same structure as `pandaxng`: optional `build.env`,
 `GOBIN`/`BIN`/`APP` variables, internal `setup`, and `check`/`build`/`release` tasks.
@@ -40,9 +40,13 @@ task smoke                           # live curl / ident.me comparison; SOCKS5 a
 task release TAG=v5.0.0               # explicitly publishes via gh
 ```
 
-Installation preserves an existing `proxychains.yaml`. `make`, `make test` and
-`make install` are compatibility wrappers around Task. `./configure` is no
-longer needed. Docker Compose builds a glibc-based release archive into `bin/`:
+Installation preserves an existing `proxychains.yaml`. Task is the supported
+build interface. `task install` installs the generated zsh completion for
+`proxychains4`; enable zsh's `compinit` to use it. Completion
+delegates program names and their arguments to zsh, without reserving a
+`completion` subcommand.
+
+Docker Compose builds a glibc-based release archive into `bin/`:
 
 ```sh
 docker compose run --rm --build proxychains
@@ -82,7 +86,7 @@ with `proxychains4 -f my.yaml sh` instead.
 
 Configuration is **YAML only**, parsed and validated entirely in Go. The legacy
 v4 text format (`[ProxyList]`, `strict_chain`, etc.) is no longer supported.
-Generate the commented standard configuration without a proxy, existing config,
+Generate the standard configuration without a proxy, existing config,
 or preload library:
 
 ```sh
@@ -90,15 +94,21 @@ bin/proxychains4 --write-config ./proxychains.yaml
 bin/proxychains4 -w ./another.yaml
 ```
 
-The template is embedded in the binary; no checkout is required. The parent
+Standard values are defined by `var defaultConfig` in
+[`internal/config/config.go`](internal/config/config.go) and serialized to YAML;
+no template file or checkout is required. The parent
 directory must exist. New files are private (`0600`, subject to umask); existing
 files and symlinks are never overwritten. Use `--quiet/-q` to suppress the success
 message. `--write-config` cannot be combined with `--file`, `--resolve` or a target
-program. The template uses Tor's SOCKS4 endpoint `127.0.0.1:9050`; edit `proxies`
+program. The generated configuration uses SOCKS5 `127.0.0.1:1080`; edit `proxies`
 to match your setup before launching a client.
 
-The single template used by the CLI, installation and archive is
-[`internal/config/proxychains.yaml`](internal/config/proxychains.yaml).
+[`proxychains.yaml`](proxychains.yaml) in the repository root is the commented
+example included in installation and archives. Its settings match the generated
+standard configuration, which includes
+direct-network exclusions for `10.0.0.0/8`, `100.76.0.0/16`, `127.0.0.0/8`,
+`172.16.0.0/12` and `192.168.0.0/16`, plus hostname exclusions for `*.ru`
+and `localhost`.
 
 ```yaml
 chain:
@@ -172,9 +182,9 @@ Configuration precedence:
 6. `/etc/`.
 
 In each directory, names are tried in this order: `proxychains.yaml`,
-`proxychains.yml`, `proxychains.conf`. Directory priority wins: a project-local
-`proxychains.conf` is preferred over a home-directory `proxychains.yaml`.
-All names, including `.conf`, must contain YAML. No `--file` is needed when a
+`proxychains.yml`. Directory priority wins: a project-local
+`proxychains.yml` is preferred over a home-directory `proxychains.yaml`.
+Legacy `proxychains.conf` files are not searched. No `--file` is needed when a
 standard name is found. The first existing file is used; an invalid or unreadable
 candidate fails rather than silently trying another configuration.
 
@@ -202,11 +212,10 @@ parent connects. `/etc/hosts` entries and explicit `localname` exceptions are
 handled locally. Only `localname` addresses are automatically marked direct;
 other locally sourced addresses still follow `localnet` and proxy rules.
 
-`proxyresolv` returns **real** IPv4 records using DNS-over-TCP through the chain,
+`proxychains4 --resolve` returns **real** IPv4 records using DNS-over-TCP through the chain,
 without `drill` or `dig`:
 
 ```sh
-PROXYCHAINS_CONF_FILE=my.yaml bin/proxyresolv example.com
 bin/proxychains4 --file my.yaml --resolve example.com
 PROXY_DNS_SERVER=8.8.8.8 bin/proxychains4 --file my.yaml --resolve example.com
 ```
@@ -313,8 +322,6 @@ access required. They cover authentication, mixed chains, dead proxies, remote
 DNS, `fork`/`exec`, concurrent calls, bypass/DNAT rules, descriptor flags,
 fail-closed behavior and broker cleanup.
 
-License: GPL-2.0-or-later; see [COPYING](COPYING).
-
 ### Live smoke test
 
 ```sh
@@ -346,3 +353,18 @@ own proxy settings are disabled so they cannot bypass the intended test path.
 Python 3 and curl are required for the smoke checks; the complete `task smoke`
 also requires Internet access and a running SOCKS5 proxy. `task smoke-local`
 works offline. Neither changes system DNS/hosts, uses namespaces, nor needs sudo.
+
+## License and upstream credits
+
+GPL-2.0-or-later; see [LICENSE](LICENSE).
+
+This rewrite builds on ProxyChains. Credits retained from the upstream project:
+
+- **N3E7CR34TUR3** — original code;
+  <http://proxychains.sourceforge.net>, netcreature@users.sourceforge.net.
+- **rofl0r** — `main.c`, remote DNS, thread safety, bug fixes, build system and
+  cleanups; <https://github.com/rofl0r/proxychains>.
+- **haad** — `localnet`, bug fixes, historical macOS/BSD support and packaging;
+  <https://github.com/haad/proxychains>.
+- **jianing yang** — `localnet` port matching and bug fixes;
+  <https://github.com/jianingy/proxychains>.

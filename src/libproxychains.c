@@ -22,249 +22,318 @@ enum { MESSAGE_SIZE = 264, OP_CONNECT = 1, OP_RESOLVE = 2, OP_REVERSE = 3 };
 enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
-static int (*real_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static int (*real_getaddrinfo)(const char *, const char *,
+                               const struct addrinfo *, struct addrinfo **);
 static void (*real_freeaddrinfo)(struct addrinfo *);
 static struct hostent *(*real_gethostbyname)(const char *);
 static struct hostent *(*real_gethostbyaddr)(const void *, socklen_t, int);
-static int (*real_getnameinfo)(const struct sockaddr *, socklen_t, char *, socklen_t, char *, socklen_t, int);
+static int (*real_getnameinfo)(const struct sockaddr *, socklen_t, char *,
+                               socklen_t, char *, socklen_t, int);
 
 static void *symbol(const char *name) {
-	void *p = dlsym(RTLD_NEXT, name);
-	if (!p) {
-		const char message[] = "[proxychains] cannot load libc symbols\n";
-		(void)!write(STDERR_FILENO, message, sizeof(message) - 1);
-		_exit(127);
-	}
-	return p;
+  void *p = dlsym(RTLD_NEXT, name);
+  if (!p) {
+    const char message[] = "[proxychains] cannot load libc symbols\n";
+    (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
+    _exit(127);
+  }
+  return p;
 }
 
 static void initialize(void) {
-	real_connect = symbol("connect");
-	real_getaddrinfo = symbol("getaddrinfo");
-	real_freeaddrinfo = symbol("freeaddrinfo");
-	real_gethostbyname = symbol("gethostbyname");
-	real_gethostbyaddr = symbol("gethostbyaddr");
-	real_getnameinfo = symbol("getnameinfo");
+  real_connect = symbol("connect");
+  real_getaddrinfo = symbol("getaddrinfo");
+  real_freeaddrinfo = symbol("freeaddrinfo");
+  real_gethostbyname = symbol("gethostbyname");
+  real_gethostbyaddr = symbol("gethostbyaddr");
+  real_getnameinfo = symbol("getnameinfo");
 }
 
-static void request(unsigned char *req, int op, const void *ip, unsigned short port) {
-	memset(req, 0, MESSAGE_SIZE);
-	req[0] = 1;
-	req[1] = (unsigned char)op;
-	memcpy(req + 2, &port, 2);
-	if (ip) memcpy(req + 4, ip, 4);
+static void request(unsigned char *req, int op, const void *ip,
+                    unsigned short port) {
+  memset(req, 0, MESSAGE_SIZE);
+  req[0] = 1;
+  req[1] = (unsigned char)op;
+  memcpy(req + 2, &port, 2);
+  if (ip)
+    memcpy(req + 4, ip, 4);
 }
 
 /* One control connection per call: no locks or inherited connection state after
  * fork. A missing/dead broker is an error, never a direct-network fallback. */
 static int rpc(const unsigned char *req, unsigned char *reply, int *received) {
-	const char *path = getenv("PROXYCHAINS_SOCKET");
-	struct sockaddr_un addr = {0};
-	int fd = -1, result = -1, saved;
-	size_t done = 0;
-	*received = -1;
-	if (!path || strlen(path) >= sizeof(addr.sun_path)) {
-		errno = ECONNREFUSED;
-		return -1;
-	}
-	fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0) return -1;
-	if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) goto out;
-	addr.sun_family = AF_UNIX;
-	memcpy(addr.sun_path, path, strlen(path) + 1);
-	if (real_connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) goto out;
-	while (done < MESSAGE_SIZE) {
-		ssize_t n = send(fd, req + done, MESSAGE_SIZE - done, MSG_NOSIGNAL);
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) goto out;
-		done += (size_t)n;
-	}
-	done = 0;
-	while (done < MESSAGE_SIZE) {
-		union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int) * 8)]; } control;
-		struct iovec iov = {reply + done, MESSAGE_SIZE - done};
-		struct msghdr msg = {0};
-		msg.msg_iov = &iov;
-		msg.msg_iovlen = 1;
-		msg.msg_control = control.bytes;
-		msg.msg_controllen = sizeof(control.bytes);
-		ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) { if (n == 0) errno = ECONNRESET; goto out; }
-		for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-			if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
-				size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-				for (size_t i = 0; i < count; i++) {
-					int got;
-					memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof(got));
-					if (*received == -1) *received = got;
-					else close(got);
-				}
-			}
-		}
-		if (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) { errno = EPROTO; goto out; }
-		done += (size_t)n;
-	}
-	reply[MESSAGE_SIZE - 1] = 0;
-	if (*received >= 0 && fcntl(*received, F_SETFD, FD_CLOEXEC) < 0) goto out;
-	result = 0;
+  const char *path = getenv("PROXYCHAINS_SOCKET");
+  struct sockaddr_un addr = {0};
+  int fd = -1, result = -1, saved;
+  size_t done = 0;
+  *received = -1;
+  if (!path || strlen(path) >= sizeof(addr.sun_path)) {
+    errno = ECONNREFUSED;
+    return -1;
+  }
+  fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0)
+    return -1;
+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+    goto out;
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, path, strlen(path) + 1);
+  if (real_connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    goto out;
+  while (done < MESSAGE_SIZE) {
+    ssize_t n = send(fd, req + done, MESSAGE_SIZE - done, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      goto out;
+    done += (size_t)n;
+  }
+  done = 0;
+  while (done < MESSAGE_SIZE) {
+    union {
+      struct cmsghdr align;
+      unsigned char bytes[CMSG_SPACE(sizeof(int) * 8)];
+    } control;
+    struct iovec iov = {reply + done, MESSAGE_SIZE - done};
+    struct msghdr msg = {0};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.bytes;
+    msg.msg_controllen = sizeof(control.bytes);
+    ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      if (n == 0)
+        errno = ECONNRESET;
+      goto out;
+    }
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+          c->cmsg_len >= CMSG_LEN(0)) {
+        size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < count; i++) {
+          int got;
+          memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof(got));
+          if (*received == -1)
+            *received = got;
+          else
+            close(got);
+        }
+      }
+    }
+    if (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) {
+      errno = EPROTO;
+      goto out;
+    }
+    done += (size_t)n;
+  }
+  reply[MESSAGE_SIZE - 1] = 0;
+  if (*received >= 0 && fcntl(*received, F_SETFD, FD_CLOEXEC) < 0)
+    goto out;
+  result = 0;
 out:
-	saved = errno;
-	if (result < 0 && *received >= 0) { close(*received); *received = -1; }
-	close(fd);
-	errno = saved;
-	return result;
+  saved = errno;
+  if (result < 0 && *received >= 0) {
+    close(*received);
+    *received = -1;
+  }
+  close(fd);
+  errno = saved;
+  return result;
 }
 
 static int status(const unsigned char *reply) {
-	uint32_t value;
-	memcpy(&value, reply, sizeof(value));
-	return (int)ntohl(value);
+  uint32_t value;
+  memcpy(&value, reply, sizeof(value));
+  return (int)ntohl(value);
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-	pthread_once(&once, initialize);
-	int type, flags, fdflags, received, result, saved;
-	socklen_t size = sizeof(type);
-	if (!addr || len < sizeof(struct sockaddr_in) || addr->sa_family != AF_INET ||
-	    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0 || type != SOCK_STREAM)
-		return real_connect(fd, addr, len);
-	flags = fcntl(fd, F_GETFL);
-	fdflags = fcntl(fd, F_GETFD);
-	if (flags < 0 || fdflags < 0) return -1;
-	struct sockaddr_in target = *(const struct sockaddr_in *)addr;
-	unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE];
-	request(req, OP_CONNECT, &target.sin_addr, target.sin_port);
-	if (rpc(req, reply, &received) < 0) return -1;
-	if (status(reply) == STATUS_DIRECT) {
-		if (received >= 0) close(received);
-		memcpy(&target.sin_addr, reply + 4, 4);
-		memcpy(&target.sin_port, reply + 8, 2);
-		return real_connect(fd, (struct sockaddr *)&target, sizeof(target));
-	}
-	if (status(reply) != STATUS_OK || received < 0) {
-		if (received >= 0) close(received);
-		errno = ECONNREFUSED;
-		return -1;
-	}
-	/* Match legacy proxychains: replace the application's descriptor only after
-	 * a complete handshake. Preserve O_NONBLOCK and FD_CLOEXEC on replacement. */
-	result = dup2(received, fd);
-	saved = errno;
-	close(received);
-	if (result < 0) { errno = saved; return -1; }
-	if (fcntl(fd, F_SETFL, flags) < 0 || fcntl(fd, F_SETFD, fdflags) < 0) return -1;
-	return 0;
+  pthread_once(&once, initialize);
+  int type, flags, fdflags, received, result, saved;
+  socklen_t size = sizeof(type);
+  if (!addr || len < sizeof(struct sockaddr_in) || addr->sa_family != AF_INET ||
+      getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) < 0 ||
+      type != SOCK_STREAM)
+    return real_connect(fd, addr, len);
+  flags = fcntl(fd, F_GETFL);
+  fdflags = fcntl(fd, F_GETFD);
+  if (flags < 0 || fdflags < 0)
+    return -1;
+  struct sockaddr_in target = *(const struct sockaddr_in *)addr;
+  unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE];
+  request(req, OP_CONNECT, &target.sin_addr, target.sin_port);
+  if (rpc(req, reply, &received) < 0)
+    return -1;
+  if (status(reply) == STATUS_DIRECT) {
+    if (received >= 0)
+      close(received);
+    memcpy(&target.sin_addr, reply + 4, 4);
+    memcpy(&target.sin_port, reply + 8, 2);
+    return real_connect(fd, (struct sockaddr *)&target, sizeof(target));
+  }
+  if (status(reply) != STATUS_OK || received < 0) {
+    if (received >= 0)
+      close(received);
+    errno = ECONNREFUSED;
+    return -1;
+  }
+  /* Match legacy proxychains: replace the application's descriptor only after
+   * a complete handshake. Preserve O_NONBLOCK and FD_CLOEXEC on replacement. */
+  result = dup2(received, fd);
+  saved = errno;
+  close(received);
+  if (result < 0) {
+    errno = saved;
+    return -1;
+  }
+  if (fcntl(fd, F_SETFL, flags) < 0 || fcntl(fd, F_SETFD, fdflags) < 0)
+    return -1;
+  return 0;
 }
 
 static int resolve(const char *name, struct in_addr *ip) {
-	unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE];
-	int received;
-	if (strlen(name) > 253) return STATUS_FAILED;
-	request(req, OP_RESOLVE, NULL, 0);
-	memcpy(req + 8, name, strlen(name) + 1);
-	if (rpc(req, reply, &received) < 0) return STATUS_FAILED;
-	if (received >= 0) close(received);
-	memcpy(ip, reply + 4, 4);
-	return status(reply);
+  unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE];
+  int received;
+  if (strlen(name) > 253)
+    return STATUS_FAILED;
+  request(req, OP_RESOLVE, NULL, 0);
+  memcpy(req + 8, name, strlen(name) + 1);
+  if (rpc(req, reply, &received) < 0)
+    return STATUS_FAILED;
+  if (received >= 0)
+    close(received);
+  memcpy(ip, reply + 4, 4);
+  return status(reply);
 }
 
-int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-	pthread_once(&once, initialize);
-	struct in_addr ip;
-	struct in6_addr ip6;
-	if (!node || (hints && (hints->ai_flags & AI_NUMERICHOST)) ||
-	    inet_aton(node, &ip) || inet_pton(AF_INET6, node, &ip6) == 1)
-		return real_getaddrinfo(node, service, hints, res);
-	int mode = resolve(node, &ip);
-	if (mode == STATUS_DIRECT) return real_getaddrinfo(node, service, hints, res);
-	if (mode != STATUS_OK) return EAI_AGAIN;
-	if (hints && hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET) return EAI_NONAME;
-	struct addrinfo numeric = {0};
-	if (hints) numeric = *hints;
-	numeric.ai_family = AF_INET;
-	numeric.ai_flags |= AI_NUMERICHOST;
-	char address[INET_ADDRSTRLEN];
-	inet_ntop(AF_INET, &ip, address, sizeof(address));
-	int ret = real_getaddrinfo(address, service, &numeric, res);
-	if (ret == 0 && (numeric.ai_flags & AI_CANONNAME)) {
-		char *name = strdup(node);
-		if (!name) { real_freeaddrinfo(*res); *res = NULL; return EAI_MEMORY; }
-		free((*res)->ai_canonname);
-		(*res)->ai_canonname = name;
-	}
-	return ret;
+int getaddrinfo(const char *node, const char *service,
+                const struct addrinfo *hints, struct addrinfo **res) {
+  pthread_once(&once, initialize);
+  struct in_addr ip;
+  struct in6_addr ip6;
+  if (!node || (hints && (hints->ai_flags & AI_NUMERICHOST)) ||
+      inet_aton(node, &ip) || inet_pton(AF_INET6, node, &ip6) == 1)
+    return real_getaddrinfo(node, service, hints, res);
+  int mode = resolve(node, &ip);
+  if (mode == STATUS_DIRECT)
+    return real_getaddrinfo(node, service, hints, res);
+  if (mode != STATUS_OK)
+    return EAI_AGAIN;
+  if (hints && hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET)
+    return EAI_NONAME;
+  struct addrinfo numeric = {0};
+  if (hints)
+    numeric = *hints;
+  numeric.ai_family = AF_INET;
+  numeric.ai_flags |= AI_NUMERICHOST;
+  char address[INET_ADDRSTRLEN];
+  inet_ntop(AF_INET, &ip, address, sizeof(address));
+  int ret = real_getaddrinfo(address, service, &numeric, res);
+  if (ret == 0 && (numeric.ai_flags & AI_CANONNAME)) {
+    char *name = strdup(node);
+    if (!name) {
+      real_freeaddrinfo(*res);
+      *res = NULL;
+      return EAI_MEMORY;
+    }
+    free((*res)->ai_canonname);
+    (*res)->ai_canonname = name;
+  }
+  return ret;
 }
 
 void freeaddrinfo(struct addrinfo *res) {
-	pthread_once(&once, initialize);
-	real_freeaddrinfo(res);
+  pthread_once(&once, initialize);
+  real_freeaddrinfo(res);
 }
 
 static _Thread_local struct {
-	struct hostent entry;
-	struct in_addr ip;
-	char name[256];
-	char *addresses[2], *aliases[1];
+  struct hostent entry;
+  struct in_addr ip;
+  char name[256];
+  char *addresses[2], *aliases[1];
 } hostbuf;
 
 static struct hostent *hostent_result(const char *name, struct in_addr ip) {
-	hostbuf.ip = ip;
-	snprintf(hostbuf.name, sizeof(hostbuf.name), "%s", name);
-	hostbuf.addresses[0] = (char *)&hostbuf.ip;
-	hostbuf.addresses[1] = NULL;
-	hostbuf.aliases[0] = NULL;
-	hostbuf.entry = (struct hostent){hostbuf.name, hostbuf.aliases, AF_INET, 4, hostbuf.addresses};
-	return &hostbuf.entry;
+  hostbuf.ip = ip;
+  snprintf(hostbuf.name, sizeof(hostbuf.name), "%s", name);
+  hostbuf.addresses[0] = (char *)&hostbuf.ip;
+  hostbuf.addresses[1] = NULL;
+  hostbuf.aliases[0] = NULL;
+  hostbuf.entry = (struct hostent){hostbuf.name, hostbuf.aliases, AF_INET, 4,
+                                   hostbuf.addresses};
+  return &hostbuf.entry;
 }
 
 struct hostent *gethostbyname(const char *name) {
-	pthread_once(&once, initialize);
-	struct in_addr ip;
-	if (!name) { h_errno = HOST_NOT_FOUND; return NULL; }
-	if (inet_aton(name, &ip)) return real_gethostbyname(name);
-	int mode = resolve(name, &ip);
-	if (mode == STATUS_DIRECT) return real_gethostbyname(name);
-	if (mode != STATUS_OK) { h_errno = TRY_AGAIN; return NULL; }
-	return hostent_result(name, ip);
+  pthread_once(&once, initialize);
+  struct in_addr ip;
+  if (!name) {
+    h_errno = HOST_NOT_FOUND;
+    return NULL;
+  }
+  if (inet_aton(name, &ip))
+    return real_gethostbyname(name);
+  int mode = resolve(name, &ip);
+  if (mode == STATUS_DIRECT)
+    return real_gethostbyname(name);
+  if (mode != STATUS_OK) {
+    h_errno = TRY_AGAIN;
+    return NULL;
+  }
+  return hostent_result(name, ip);
 }
 
 static int reverse(const void *ip, char *name) {
-	unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE];
-	int received;
-	request(req, OP_REVERSE, ip, 0);
-	if (rpc(req, reply, &received) < 0) return STATUS_FAILED;
-	if (received >= 0) close(received);
-	memcpy(name, reply + 8, 256);
-	name[255] = 0;
-	return status(reply);
+  unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE];
+  int received;
+  request(req, OP_REVERSE, ip, 0);
+  if (rpc(req, reply, &received) < 0)
+    return STATUS_FAILED;
+  if (received >= 0)
+    close(received);
+  memcpy(name, reply + 8, 256);
+  name[255] = 0;
+  return status(reply);
 }
 
-int getnameinfo(const struct sockaddr *addr, socklen_t len, char *host, socklen_t hostlen,
-                char *serv, socklen_t servlen, int flags) {
-	pthread_once(&once, initialize);
-	if (!addr || addr->sa_family != AF_INET || len < sizeof(struct sockaddr_in) ||
-	    !host || !hostlen || (flags & NI_NUMERICHOST))
-		return real_getnameinfo(addr, len, host, hostlen, serv, servlen, flags);
-	char name[256];
-	int mode = reverse(&((const struct sockaddr_in *)addr)->sin_addr, name);
-	if (mode == STATUS_DIRECT) return real_getnameinfo(addr, len, host, hostlen, serv, servlen, flags);
-	if (mode != STATUS_OK) return EAI_AGAIN;
-	int ret = real_getnameinfo(addr, len, NULL, 0, serv, servlen, flags | NI_NUMERICHOST);
-	if (ret != 0) return ret;
-	if (strlen(name) >= hostlen) return EAI_OVERFLOW;
-	memcpy(host, name, strlen(name) + 1);
-	return 0;
+int getnameinfo(const struct sockaddr *addr, socklen_t len, char *host,
+                socklen_t hostlen, char *serv, socklen_t servlen, int flags) {
+  pthread_once(&once, initialize);
+  if (!addr || addr->sa_family != AF_INET || len < sizeof(struct sockaddr_in) ||
+      !host || !hostlen || (flags & NI_NUMERICHOST))
+    return real_getnameinfo(addr, len, host, hostlen, serv, servlen, flags);
+  char name[256];
+  int mode = reverse(&((const struct sockaddr_in *)addr)->sin_addr, name);
+  if (mode == STATUS_DIRECT)
+    return real_getnameinfo(addr, len, host, hostlen, serv, servlen, flags);
+  if (mode != STATUS_OK)
+    return EAI_AGAIN;
+  int ret = real_getnameinfo(addr, len, NULL, 0, serv, servlen,
+                             flags | NI_NUMERICHOST);
+  if (ret != 0)
+    return ret;
+  if (strlen(name) >= hostlen)
+    return EAI_OVERFLOW;
+  memcpy(host, name, strlen(name) + 1);
+  return 0;
 }
 
 struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type) {
-	pthread_once(&once, initialize);
-	if (type != AF_INET || len != 4) return real_gethostbyaddr(addr, len, type);
-	char name[256];
-	int mode = reverse(addr, name);
-	if (mode == STATUS_DIRECT) return real_gethostbyaddr(addr, len, type);
-	if (mode != STATUS_OK) { h_errno = TRY_AGAIN; return NULL; }
-	struct in_addr ip;
-	memcpy(&ip, addr, 4);
-	return hostent_result(name, ip);
+  pthread_once(&once, initialize);
+  if (type != AF_INET || len != 4)
+    return real_gethostbyaddr(addr, len, type);
+  char name[256];
+  int mode = reverse(addr, name);
+  if (mode == STATUS_DIRECT)
+    return real_gethostbyaddr(addr, len, type);
+  if (mode != STATUS_OK) {
+    h_errno = TRY_AGAIN;
+    return NULL;
+  }
+  struct in_addr ip;
+  memcpy(&ip, addr, 4);
+  return hostent_result(name, ip);
 }

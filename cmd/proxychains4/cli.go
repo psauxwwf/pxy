@@ -5,15 +5,23 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/charmbracelet/fang"
 	"github.com/spf13/cobra"
 
-	"github.com/haad/proxychains/internal/config"
-	"github.com/haad/proxychains/internal/resolve"
+	"proxychains/internal/config"
+	"proxychains/internal/resolve"
 )
+
+func printError(w io.Writer, styles fang.Styles, err error) {
+	// Fang title-cases the first word, which may be a case-sensitive path.
+	styles.ErrorText = styles.ErrorText.UnsetTransform()
+	fang.DefaultErrorHandler(w, styles, err)
+}
 
 func rootCmd() *cobra.Command {
 	var file, writeConfig string
@@ -104,6 +112,7 @@ func rootCmd() *cobra.Command {
 	// The wrapped program owns every argument after its name, including flags
 	// that happen to also be recognized by ProxyChains.
 	root.Flags().SetInterspersed(false)
+	configureCompletion(root)
 	root.SetVersionTemplate("Proxychains4 {{.Version}} (Go broker / C shim)\n")
 	return root
 }

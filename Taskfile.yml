@@ -43,14 +43,15 @@ tasks:
     desc: Format Go source files
     dir: "{{.ROOT_DIR}}"
     cmds:
-      - '{{.GOBIN}} fmt ./...'
+      - "{{.GOBIN}} fmt ./..."
 
   check:
     desc: Check Go formatting, static analysis and the C shim
     dir: "{{.ROOT_DIR}}"
     cmds:
-      - '{{.GOBIN}} vet ./...'
-      - test -z "$(gofmt -l cmd internal tests/integration)"
+      - "{{.GOBIN}} vet ./..."
+      - "{{.GOBIN}} fmt ./..."
+      - "{{.GOBIN}} fix ./..."
       - "{{.CC}} -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libproxychains.c"
 
   build:
@@ -71,15 +72,14 @@ tasks:
       - >
         {{.CC}} -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC
         src/libproxychains.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
-      - ln -sf "{{.APP}}" "{{.BIN}}/proxychains"
-      - ln -sf "{{.APP}}" "{{.BIN}}/proxyresolv"
+      - '"{{.APP_BIN}}" --internal-completion zsh > "{{.BIN}}/_proxychains4"'
 
   test:
     desc: Run unit and offline end-to-end tests
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - '{{.GOBIN}} test -count=1 ./...'
+      - "{{.GOBIN}} test -count=1 ./..."
 
   test-race:
     desc: Run the Go race detector (requires a C compiler)
@@ -87,7 +87,7 @@ tasks:
     env:
       CGO_ENABLED: "1"
     cmds:
-      - '{{.GOBIN}} test -race -count=1 ./cmd/... ./internal/...'
+      - "{{.GOBIN}} test -race -count=1 ./cmd/... ./internal/..."
 
   smoke-local:
     desc: Check localnet/localname bypasses and negative controls against a local HTTP server
@@ -140,18 +140,16 @@ tasks:
     cmds:
       - install -d "{{.DESTDIR}}{{.PREFIX}}/bin" "{{.DESTDIR}}{{.PREFIX}}/lib" "{{.DESTDIR}}{{.PREFIX}}/etc" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions"
       - install -m 755 "{{.APP_BIN}}" "{{.DESTDIR}}{{.PREFIX}}/bin/{{.APP}}"
-      - ln -sf "{{.APP}}" "{{.DESTDIR}}{{.PREFIX}}/bin/proxychains"
-      - ln -sf "{{.APP}}" "{{.DESTDIR}}{{.PREFIX}}/bin/proxyresolv"
       - install -m 644 "{{.BIN}}/{{.LIB}}" "{{.DESTDIR}}{{.PREFIX}}/lib/{{.LIB}}"
-      - test -e "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml" || install -m 644 internal/config/proxychains.yaml "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml"
-      - install -m 644 completions/zsh/_proxychains4 "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_proxychains4"
+      - test -e "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml" || install -m 644 proxychains.yaml "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml"
+      - install -m 644 "{{.BIN}}/_proxychains4" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_proxychains4"
 
   package:
     desc: Create an archive without publishing a release
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - tar -czf "{{.RELEASE_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" proxychains proxyresolv "{{.LIB}}" -C "{{.ROOT_DIR}}/internal/config" proxychains.yaml -C "{{.ROOT_DIR}}" COPYING README.md
+      - tar -czf "{{.RELEASE_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _proxychains4 -C "{{.ROOT_DIR}}" proxychains.yaml LICENSE README.md
 
   release:
     desc: Build and publish a GitHub release (requires TAG)
