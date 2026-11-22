@@ -130,7 +130,7 @@ tasks:
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - tar -czf "{{.RELEASE_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _proxychains4 -C "{{.ROOT_DIR}}" proxychains.yaml LICENSE README.md
+      - tar -czf "{{.RELEASE_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _proxychains4 -C "{{.ROOT_DIR}}" proxychains.yaml
 
   release:
     desc: Build and publish a GitHub release (requires TAG)
