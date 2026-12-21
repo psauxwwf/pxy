@@ -9,10 +9,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// completionCommand returns the command tree with version metadata applied.
+// Fang normally sets Version during Execute, which completion generation does
+// not run, so the metadata is needed here to include the version flag.
+func completionCommand() *cobra.Command {
+	cmd := rootCmd()
+	cmd.Version = version
+	return cmd
+}
+
 // completionContext parses only completed words, never executing the target.
 // Positive values count target words, -1 expects a program, 0 expects a flag/value.
 func completionContext(args []string) int {
-	cmd := rootCmd()
+	cmd := completionCommand()
 	cmd.InitDefaultHelpFlag()
 	cmd.InitDefaultVersionFlag()
 	if err := cmd.Flags().Parse(args); err != nil {
@@ -32,7 +41,7 @@ func generateZshCompletion(w io.Writer) error {
 	if _, err := io.WriteString(w, "#compdef proxychains4\n_proxychains4_setup() {\n"); err != nil {
 		return err
 	}
-	if err := rootCmd().GenZshCompletion(w); err != nil {
+	if err := completionCommand().GenZshCompletion(w); err != nil {
 		return err
 	}
 	_, err := io.WriteString(w, `

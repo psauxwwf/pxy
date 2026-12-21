@@ -9,24 +9,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
+	"charm.land/fang/v2"
+
 	"proxychains/internal/broker"
 	"proxychains/internal/config"
 	"proxychains/internal/diagnostic"
-
-	"github.com/charmbracelet/fang"
 )
 
 var (
-	version = "5.0.0"
+	version = "dev"
+	commit  = "none"
 	prefix  = "/usr/local"
 	libDir  = "/usr/local/lib"
 )
@@ -69,7 +72,7 @@ func library() (string, error) {
 	return "", fmt.Errorf("%s not found; run task build or set PROXYCHAINS_LIB", name)
 }
 
-func daemon(socket string) error {
+func daemon(parent context.Context, socket string) error {
 	lifetime := os.NewFile(3, "lifetime")
 	ready := os.NewFile(4, "ready")
 	settings := os.NewFile(5, "config")
@@ -95,7 +98,7 @@ func daemon(socket string) error {
 	if err := os.Chmod(socket, 0600); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go func() {
 		io.Copy(io.Discard, lifetime)
@@ -105,7 +108,8 @@ func daemon(socket string) error {
 		return err
 	}
 	ready.Close()
-	return broker.New(c).Serve(ctx, listener)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	return broker.New(c, logger).Serve(ctx, listener)
 }
 
 func launch(c config.Config, args []string, debug bool) error {
@@ -183,8 +187,11 @@ func launch(c config.Config, args []string, debug bool) error {
 	configW.Close()
 	readyR.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var ready [1]byte
-	if _, err := io.ReadFull(readyR, ready[:]); err != nil || ready[0] != 1 {
-		return fmt.Errorf("broker failed to start: %v", err)
+	if _, err := io.ReadFull(readyR, ready[:]); err != nil {
+		return fmt.Errorf("broker failed to start: %w", err)
+	}
+	if ready[0] != 1 {
+		return errors.New("broker failed to start")
 	}
 	os.Setenv("PROXYCHAINS_SOCKET", socket)
 	os.Setenv("LD_PRELOAD", lib+separator(os.Getenv("LD_PRELOAD"), " "))
@@ -214,7 +221,7 @@ func separator(value, sep string) string {
 	return sep + value
 }
 
-func run(args []string) error {
+func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	socket := os.Getenv(internalBrokerEnv)
 	completion := os.Getenv(internalCompletionEnv)
 	// Consume internal selectors before any mode can spawn or exec children.
@@ -224,29 +231,31 @@ func run(args []string) error {
 		return errors.New("internal broker and completion modes cannot be combined")
 	}
 	if completion != "" {
-		return internalCompletion(completion, args, os.Stdout)
+		return internalCompletion(completion, args, stdout)
 	}
 	if socket != "" {
 		if len(args) != 0 {
 			return errors.New("internal broker mode does not accept arguments")
 		}
-		if err := daemon(socket); err != nil {
-			fmt.Fprintln(os.Stderr, "proxychains4:", err)
+		if err := daemon(ctx, socket); err != nil {
+			fmt.Fprintln(stderr, "proxychains4:", err)
 			return err
 		}
 		return nil
 	}
 	root := rootCmd()
 	root.SetArgs(args)
+	root.SetOut(stdout)
+	root.SetErr(stderr)
 	// Do not inject "man" or "completion" subcommands: those may be names
 	// of real programs the user wants to launch through the proxy.
-	return fang.Execute(context.Background(), root,
-		fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
-		fang.WithErrorHandler(printError))
+	return fang.Execute(ctx, root, executeOptions()...)
 }
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := execute(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		os.Exit(1)
 	}
 }

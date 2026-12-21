@@ -9,13 +9,14 @@ in C. The Go runtime is **not** loaded into the target application.
 
 ## Build
 
-Requirements: Go 1.24.2+, a C11 compiler, and [Task](https://taskfile.dev).
-**Linux only.** Other operating systems are not supported.
+Requirements: Go 1.27+, a C11 compiler, binutils (`strip`, `objcopy`), and
+[Task](https://taskfile.dev). **Linux only.** Other operating systems are not
+supported.
 
 ```sh
-task build
 task check
 task test
+task build
 ```
 
 Outputs in `bin/`:
@@ -25,10 +26,17 @@ Outputs in `bin/`:
 - `_proxychains4` — zsh completion generated from Cobra, not maintained by hand.
 
 The Taskfile follows the same structure as `pandaxng`: optional `build.env`,
-`GOBIN`/`BIN`/`APP` variables, internal `setup`, and `check`/`build`/`release` tasks.
-Go builds use `CGO_ENABLED=0`; the shim is necessarily a separate dynamic library.
-Build natively for the target architecture and libc; do not set `GOOS`/`GOARCH`
-to a different target while compiling the shim with the host C compiler.
+`GOBIN`/`GO_PACKAGES`/`BIN`/`APP` variables, internal `setup`, and
+`check`/`test`/`build`/`package`/`release` tasks. `task check` runs `go vet`,
+`go fmt`, `go fix`, and the C syntax check; `task test` depends on `build`, which
+runs `setup` and `check`. The Go binary is static, stripped and built with
+`CGO_ENABLED=0`, `-tags netgo`, `-trimpath`, `-extldflags '-static' -w -s
+-buildid=`, and `-gcflags "all=-dwarf=false -l"`, followed by `strip` and
+`objcopy --strip-unneeded`. Version and commit are injected through `main.version`
+and `main.commit` only when `VERSION` is supplied. The shim is necessarily a
+separate dynamic library. Build natively for the target architecture and libc; do
+not set `GOOS`/`GOARCH` to a different target while compiling the shim with the
+host C compiler.
 
 ```sh
 task install                         # /usr/local; may require elevated privileges
@@ -36,7 +44,7 @@ task install PREFIX="$HOME/.local"
 task install DESTDIR=/path/to/staging # package staging, not the runtime prefix
 task package                         # local archive, no publication
 task smoke                           # live curl / ident.me comparison; SOCKS5 at 127.0.0.1:1080
-task release TAG=v5.0.0               # explicitly publishes via gh
+task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
 Installation preserves an existing `proxychains.yaml`. Task is the supported
@@ -45,9 +53,11 @@ build interface. `task install` installs the generated zsh completion for
 delegates program names and their arguments to zsh, without reserving a
 `completion` subcommand.
 
-Docker Compose builds a glibc-based release archive into `bin/`:
+Docker Compose builds a glibc-based release archive into `bin/` with the same
+Task tasks, running the container as a non-root user:
 
 ```sh
+mkdir -p bin
 docker compose run --rm --build proxychains
 ```
 
@@ -60,8 +70,9 @@ bin/proxychains4 -q -f my.yaml ssh user@example.com
 bin/proxychains4 -v
 ```
 
-The CLI uses Cobra + Fang, like `pandaxng`. All user-facing flags have long and
-short forms:
+The CLI uses Cobra + Fang v2 (`charm.land/fang/v2`). All user-facing flags have
+long and short forms; `--version` is provided by Fang from the injected
+`main.version`/`main.commit` values:
 
 | Long | Short | Purpose |
 | --- | --- | --- |
@@ -319,8 +330,9 @@ Traced descendants can keep the tracer/log active after the initial target exits
 
 ## Tests
 
-`task test` builds the production binaries and runs self-contained unit and
-integration tests with the Go race detector (`CGO_ENABLED=1` for tests only).
+`task test` runs `task check`, builds the production binaries (which also runs
+`strip` and `objcopy`), and runs self-contained unit and integration tests, both
+normally and with the Go race detector (`CGO_ENABLED=1` for race tests only).
 Integration tests compile their own launcher, shim and C
 client and use only loopback proxy/echo servers: no public proxies or Internet
 access required. They cover authentication, mixed chains, dead proxies, remote

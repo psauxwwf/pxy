@@ -16,10 +16,12 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// Filename is the default YAML configuration filename.
 const Filename = "proxychains.yaml"
 
 const maxConfigSize = 1 << 20 // 1 MiB, including YAML comments.
 
+// Proxy is one proxy hop in a chain.
 type Proxy struct {
 	Type     string `yaml:"type"`
 	Host     string `yaml:"host"`
@@ -28,13 +30,17 @@ type Proxy struct {
 	Password string `yaml:"password,omitempty"`
 }
 
+// Address returns the proxy endpoint as host:port.
 func (p Proxy) Address() string { return net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) }
 
+// LocalNet is a direct-connection rule. Port zero matches every port.
 type LocalNet struct {
 	IP, Mask net.IP
 	Port     int
 }
 
+// DNAT rewrites a destination address, optionally only for a source port.
+// Zero ports preserve the original port or match every port.
 type DNAT struct {
 	From, To         string
 	FromPort, ToPort int
@@ -109,6 +115,8 @@ var defaultConfig = fileConfig{
 	DNAT:      []dnatConfig{},
 }
 
+// Defaults returns the normalized fallback configuration used when fields are
+// omitted from a YAML document.
 func Defaults() Config {
 	return Config{Mode: "dynamic", ChainLen: 1, RemoteSubnet: 224,
 		ReadTimeout: 4 * time.Second, ConnectTimeout: 10 * time.Second}
@@ -134,6 +142,8 @@ func endpoint(s string) (string, int, error) {
 	return host, p, err
 }
 
+// Parse reads, validates and normalizes one YAML configuration document.
+// Input is limited to 1 MiB; unknown fields and null values are rejected.
 func Parse(r io.Reader) (Config, error) {
 	c := Defaults()
 	data, err := io.ReadAll(io.LimitReader(r, maxConfigSize+1))
@@ -347,6 +357,7 @@ func configPaths(home, prefix string) []string {
 	return paths
 }
 
+// LocalName reports whether name matches a configured localname rule.
 func (c Config) LocalName(name string) bool {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	for _, pattern := range c.LocalNames {
@@ -358,6 +369,7 @@ func (c Config) LocalName(name string) bool {
 	return false
 }
 
+// LocalIP reports whether ip and port match a configured localnet rule.
 func (c Config) LocalIP(ip net.IP, port int) bool {
 	ip = ip.To4()
 	if ip == nil {
@@ -385,6 +397,8 @@ func (c Config) LocalIP(ip net.IP, port int) bool {
 	return false
 }
 
+// Rewrite applies the first matching DNAT rule. Port-specific rules take
+// precedence over address-only rules.
 func (c Config) Rewrite(host string, port int) (string, int) {
 	// Port-specific rules take precedence regardless of declaration order.
 	for _, specific := range []bool{true, false} {

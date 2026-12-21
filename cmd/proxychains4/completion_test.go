@@ -38,7 +38,7 @@ func TestCompletionContext(t *testing.T) {
 }
 
 func TestCobraCompletionFlags(t *testing.T) {
-	cmd := rootCmd()
+	cmd := completionCommand()
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)

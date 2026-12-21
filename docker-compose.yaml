@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     image: proxychains:build
+    user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - ./bin:/proxychains/bin
     container_name: proxychains

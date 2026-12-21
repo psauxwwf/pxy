@@ -2,7 +2,7 @@ name: Go and C shim
 
 on:
   push:
-    branches: [master, feat/go]
+    branches: [master]
   pull_request:
     branches: [master]
 
@@ -17,5 +17,8 @@ jobs:
           cache: true
       - uses: arduino/setup-task@v2
         with:
-          version: 3.x
+          version: 3.54.0
+      - name: Install binutils
+        run: sudo apt-get update && sudo apt-get install -y binutils
+      - run: task test
       - run: task package

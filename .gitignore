@@ -1,7 +1,11 @@
 *.o
 *.so
 *.so.*
+*.tar.gz
 /bin/
+/certs/
+/data/
+/.env
 /.task/
 /build.env
 __pycache__/

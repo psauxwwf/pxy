@@ -1,9 +1,13 @@
 *.o
 *.so
 *.so.*
+*.tar.gz
 /bin/
-.git/
-.task/
+/certs/
+/data/
+/.env
+/.git/
+/.task/
 build.env
 __pycache__/
 *.pyc

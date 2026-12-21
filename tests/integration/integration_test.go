@@ -1,5 +1,7 @@
 //go:build linux
 
+// Package integration contains offline end-to-end tests for the launcher, shim
+// and broker using loopback servers.
 package integration
 
 import (
@@ -144,13 +146,11 @@ func listen(t *testing.T, handler func(net.Conn)) string {
 			if err != nil {
 				return
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer c.Close()
 				c.SetDeadline(time.Now().Add(10 * time.Second))
 				handler(c)
-			}()
+			})
 		}
 	}()
 	t.Cleanup(func() { ln.Close(); <-done; wg.Wait() })

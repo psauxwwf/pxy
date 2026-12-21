@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/fang"
+	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 
 	"proxychains/internal/config"
@@ -27,9 +28,7 @@ func TestErrorPreservesPathCase(t *testing.T) {
 		cmd.RunE = func(_ *cobra.Command, _ []string) error {
 			return fmt.Errorf("%s: YAML configuration must be a mapping", path)
 		}
-		err := fang.Execute(context.Background(), cmd,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage(),
-			fang.WithErrorHandler(printError))
+		err := fang.Execute(context.Background(), cmd, executeOptions()...)
 		if err == nil || !strings.Contains(out.String(), path) {
 			t.Fatalf("error changed path %q: %v\n%s", path, err, out.String())
 		}
@@ -85,8 +84,7 @@ func TestHelpAndVersionAliases(t *testing.T) {
 		cmd.SetOut(&out)
 		cmd.SetErr(&out)
 		cmd.SetArgs([]string{flag})
-		if err := fang.Execute(context.Background(), cmd,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage()); err != nil {
+		if err := fang.Execute(context.Background(), cmd, executeOptions()...); err != nil {
 			t.Fatal(err)
 		}
 		if flag == "-h" || flag == "--help" {
@@ -192,9 +190,40 @@ func TestFangDoesNotReserveProgramNames(t *testing.T) {
 			called = reflect.DeepEqual(args, []string{program, "--help"})
 			return nil
 		}
-		if err := fang.Execute(context.Background(), cmd,
-			fang.WithoutVersion(), fang.WithoutCompletions(), fang.WithoutManpage()); err != nil || !called {
+		if err := fang.Execute(context.Background(), cmd, executeOptions()...); err != nil || !called {
 			t.Fatal(program, err, called)
 		}
+	}
+}
+
+func TestUnknownFlagAndMissingProgram(t *testing.T) {
+	for _, args := range [][]string{
+		{"--definitely-unknown"},
+		{"-f"},
+		{},
+	} {
+		cmd := rootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("accepted invalid arguments: %q", args)
+		}
+	}
+}
+
+func TestContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	path := filepath.Join(t.TempDir(), "generated.yaml")
+	cmd := rootCmd()
+	cmd.SetContext(ctx)
+	cmd.SetArgs([]string{"--write-config", path})
+	if err := cmd.Execute(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("canceled run created output: %v", err)
 	}
 }

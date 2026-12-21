@@ -13,11 +13,13 @@ import (
 	"strings"
 )
 
+// Trace describes the strace command and private log file for one debug run.
 type Trace struct {
 	Tracer string
 	Path   string
 }
 
+// New locates strace and creates a private diagnostic log in /tmp.
 func New() (*Trace, error) {
 	tracer, err := exec.LookPath("strace")
 	if err != nil {

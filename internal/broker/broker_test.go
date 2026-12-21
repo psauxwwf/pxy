@@ -12,12 +12,10 @@ import (
 func TestSharedDNSMap(t *testing.T) {
 	c := config.Defaults()
 	c.ProxyDNS = true
-	s := New(c)
+	s := New(c, nil)
 	var wg sync.WaitGroup
 	for range 100 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ip, status, err := s.Lookup(context.Background(), "FOO.invalid.")
 			if err != nil || status != OK || ip != [4]byte{224, 0, 0, 1} {
 				t.Errorf("lookup: %v %d %v", ip, status, err)
@@ -26,7 +24,7 @@ func TestSharedDNSMap(t *testing.T) {
 			if err != nil || host != "foo.invalid" || port != 443 || direct {
 				t.Errorf("destination: %s %d %t %v", host, port, direct, err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if _, _, _, err := s.destination([4]byte{224, 0, 1, 1}, 443); err == nil {
@@ -40,7 +38,7 @@ func TestLocalAndRewrite(t *testing.T) {
 	c.LocalNames = []string{"localhost"}
 	c.DNATs = []config.DNAT{{From: "1.1.1.1", To: "127.0.0.1", ToPort: 80}}
 	c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 0).To4(), Mask: net.IP{255, 0, 0, 0}}}
-	s := New(c)
+	s := New(c, nil)
 	ip, status, err := s.Lookup(context.Background(), "localhost")
 	if err != nil || status != OK || ip[0] != 127 {
 		t.Fatal(ip, status, err)
@@ -56,7 +54,7 @@ func TestLocalAndRewrite(t *testing.T) {
 }
 
 func TestDNSDisabled(t *testing.T) {
-	s := New(config.Defaults())
+	s := New(config.Defaults(), nil)
 	_, status, err := s.Lookup(context.Background(), "foo.invalid")
 	if status != Direct || err != nil {
 		t.Fatal(status, err)

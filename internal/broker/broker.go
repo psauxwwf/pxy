@@ -10,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
@@ -23,17 +23,24 @@ import (
 )
 
 const (
+	// MessageSize is the fixed size of protocol v1 requests and replies in bytes.
 	MessageSize = 264
-	Connect     = 1
-	Resolve     = 2
-	Reverse     = 3
-	OK          = 0
-	Direct      = 1
-	Failed      = 2
+
+	// Request opcodes.
+	Connect = 1
+	Resolve = 2
+	Reverse = 3
+
+	// Reply status values.
+	OK     = 0
+	Direct = 1
+	Failed = 2
 )
 
+// Server owns shared DNS mappings and broker state for one launcher process.
 type Server struct {
-	Config config.Config
+	config config.Config
+	logger *slog.Logger
 	mu     sync.Mutex
 	names  map[string][4]byte
 	ips    map[[4]byte]string
@@ -41,8 +48,13 @@ type Server struct {
 	hosts  map[string][4]byte
 }
 
-func New(c config.Config) *Server {
-	s := &Server{Config: c, names: make(map[string][4]byte), ips: make(map[[4]byte]string),
+// New creates a broker server for c. logger receives request diagnostics;
+// nil discards them.
+func New(c config.Config, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	s := &Server{config: c, logger: logger, names: make(map[string][4]byte), ips: make(map[[4]byte]string),
 		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte)}
 	if f, err := os.Open("/etc/hosts"); err == nil {
 		defer f.Close()
@@ -64,15 +76,21 @@ func New(c config.Config) *Server {
 	return s
 }
 
+// Lookup resolves name according to the configured DNS rules. It returns OK
+// with a synthetic or /etc/hosts address, Direct when proxied DNS is disabled,
+// or Failed for invalid input and localname resolution failures.
 func (s *Server) Lookup(ctx context.Context, name string) ([4]byte, uint32, error) {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	if name == "" || len(name) > 253 || strings.ContainsAny(name, "\x00\r\n /\\") {
-		return [4]byte{}, Failed, fmt.Errorf("invalid hostname")
+		return [4]byte{}, Failed, errors.New("invalid hostname")
 	}
-	if s.Config.LocalName(name) {
+	if s.config.LocalName(name) {
 		ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", name)
-		if err != nil || len(ips) == 0 {
-			return [4]byte{}, Failed, fmt.Errorf("localname resolution failed: %v", err)
+		if err != nil {
+			return [4]byte{}, Failed, fmt.Errorf("localname resolution failed: %w", err)
+		}
+		if len(ips) == 0 {
+			return [4]byte{}, Failed, errors.New("localname resolution returned no IPv4 addresses")
 		}
 		s.mu.Lock()
 		for _, ip := range ips {
@@ -81,7 +99,7 @@ func (s *Server) Lookup(ctx context.Context, name string) ([4]byte, uint32, erro
 		s.mu.Unlock()
 		return [4]byte(ips[0].To4()), OK, nil
 	}
-	if !s.Config.ProxyDNS {
+	if !s.config.ProxyDNS {
 		return [4]byte{}, Direct, nil
 	}
 	if ip, ok := s.hosts[name]; ok {
@@ -94,9 +112,9 @@ func (s *Server) Lookup(ctx context.Context, name string) ([4]byte, uint32, erro
 	}
 	n := len(s.names) + 1
 	if n > 0xffffff {
-		return [4]byte{}, Failed, fmt.Errorf("DNS mapping exhausted")
+		return [4]byte{}, Failed, errors.New("DNS mapping exhausted")
 	}
-	ip := [4]byte{s.Config.RemoteSubnet, byte(n >> 16), byte(n >> 8), byte(n)}
+	ip := [4]byte{s.config.RemoteSubnet, byte(n >> 16), byte(n >> 8), byte(n)}
 	s.names[name], s.ips[ip] = ip, name
 	return ip, OK, nil
 }
@@ -109,20 +127,20 @@ func (s *Server) destination(ip [4]byte, port int) (host string, newPort int, di
 	if mapped {
 		return name, port, false, nil
 	}
-	if s.Config.ProxyDNS && ip[0] == s.Config.RemoteSubnet {
-		return "", port, false, fmt.Errorf("unknown synthetic DNS address")
+	if s.config.ProxyDNS && ip[0] == s.config.RemoteSubnet {
+		return "", port, false, errors.New("unknown synthetic DNS address")
 	}
 	host = net.IP(ip[:]).String()
 	if local {
 		return host, port, true, nil
 	}
-	host, port = s.Config.Rewrite(host, port)
-	return host, port, s.Config.LocalIP(net.ParseIP(host), port), nil
+	host, port = s.config.Rewrite(host, port)
+	return host, port, s.config.LocalIP(net.ParseIP(host), port), nil
 }
 
 func (s *Server) log(err error) {
-	if err != nil && !s.Config.Quiet {
-		log.Printf("[proxychains] %v", err)
+	if err != nil && !s.config.Quiet {
+		s.logger.Warn("[proxychains] request failed", "error", err)
 	}
 }
 
@@ -141,14 +159,12 @@ func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
 			}
 			return err
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer conn.Close()
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stop()
 			s.handle(ctx, conn)
-		}()
+		})
 	}
 }
 
@@ -166,8 +182,8 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 	}
 	// Chain retries are bounded by the number of proxies. An overall timeout
 	// also bounds DNS resolution and makes shutdown independent of dead peers.
-	timeout := min((s.Config.ConnectTimeout+time.Duration(len(s.Config.Proxies)+1)*s.Config.ReadTimeout)*
-		time.Duration(len(s.Config.Proxies)+1), time.Hour)
+	timeout := min((s.config.ConnectTimeout+time.Duration(len(s.config.Proxies)+1)*s.config.ReadTimeout)*
+		time.Duration(len(s.config.Proxies)+1), time.Hour)
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -191,7 +207,7 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 		name = s.ips[ip]
 		s.mu.Unlock()
 		if name == "" {
-			if !s.Config.ProxyDNS {
+			if !s.config.ProxyDNS {
 				reply[3] = Direct
 			} else {
 				name = net.IP(ip[:]).String()
@@ -215,7 +231,7 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 			break
 		}
 		var target net.Conn
-		target, err = chain.Dial(ctx, s.Config, host, port)
+		target, err = chain.Dial(ctx, s.config, host, port)
 		if err == nil {
 			// File duplicates the connected socket. Closing both broker copies
 			// after sendmsg leaves the caller as the sole socket owner.

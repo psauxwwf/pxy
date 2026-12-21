@@ -6,22 +6,28 @@ dotenv: ["build.env"]
 
 vars:
   GOBIN: go
+  GO_PACKAGES: "./..."
   CC: cc
-  LDFLAGS: "-w -s -buildid="
   BIN: "{{.ROOT_DIR}}/bin"
   APP: proxychains4
   APP_BIN: "{{.BIN}}/{{.APP}}"
-  VERSION: 5.0.0-dev
+  VERSION: ""
+  COMMIT:
+    sh: git rev-parse --short HEAD 2>/dev/null || echo none
   PREFIX: /usr/local
   DESTDIR: ""
   OS:
     sh: uname -s
+  GOARCH:
+    sh: go env GOARCH
   LIB: libproxychains.so.4
   SMOKE_PROXY_HOST: 127.0.0.1
   SMOKE_PROXY_PORT: "1080"
   REPO_NAME:
     sh: basename "{{.ROOT_DIR}}"
-  RELEASE_ARCHIVE: "{{.BIN}}/{{.REPO_NAME}}_{{OS}}_{{ARCH}}.tar.gz"
+  RELEASE_LINUX_ARCHIVE: "{{.BIN}}/{{.REPO_NAME}}_linux_{{.GOARCH}}.tar.gz"
+  LDFLAGS: "-extldflags '-static' -w -s -buildid="
+  GCFLAGS: "all=-dwarf=false -l"
 
 env:
   CGO_ENABLED: "0"
@@ -34,41 +40,45 @@ tasks:
     cmds:
       - mkdir -p "{{.BIN}}"
 
-  fmt:
-    desc: Format Go source files
+  check:
+    desc: Run Go static analysis and C syntax checks
     dir: "{{.ROOT_DIR}}"
     cmds:
-      - "{{.GOBIN}} vet ./..."
-      - "{{.GOBIN}} fmt ./..."
-      - "{{.GOBIN}} fix ./..."
+      - "{{.GOBIN}} vet {{.GO_PACKAGES}}"
+      - "{{.GOBIN}} fmt {{.GO_PACKAGES}}"
+      - "{{.GOBIN}} fix {{.GO_PACKAGES}}"
       - "{{.CC}} -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libproxychains.c"
+
+  test:
+    desc: Run Go tests and race tests
+    dir: "{{.ROOT_DIR}}"
+    deps: [build]
+    cmds:
+      - "{{.GOBIN}} test -count=1 {{.GO_PACKAGES}}"
+      - "CGO_ENABLED=1 {{.GOBIN}} test -race -count=1 {{.GO_PACKAGES}}"
 
   build:
     desc: Build the static Go launcher/broker and native C preload library
     dir: "{{.ROOT_DIR}}"
-    deps: [setup]
+    deps: [setup, check]
     preconditions:
       - sh: test "{{.OS}}" = Linux
         msg: ProxyChains supports Linux only.
     cmds:
       - >
         {{.GOBIN}} build
-        -tags netgo,osusergo
-        -ldflags="{{.LDFLAGS}} -X main.version={{.VERSION}} -X main.prefix={{.PREFIX}} -X main.libDir={{.PREFIX}}/lib"
+        -tags netgo
+        -ldflags="{{.LDFLAGS}}{{if .VERSION}} -X main.version={{.VERSION}} -X main.commit={{.COMMIT}}{{end}} -X main.prefix={{.PREFIX}} -X main.libDir={{.PREFIX}}/lib"
         -trimpath
+        -gcflags="{{.GCFLAGS}}"
         -o "{{.APP_BIN}}"
-        ./cmd/proxychains4
+        ./cmd/{{.APP}}
+      - strip "{{.APP_BIN}}"
+      - objcopy --strip-unneeded "{{.APP_BIN}}"
       - >
         {{.CC}} -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC
         src/libproxychains.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
       - 'PROXYCHAINS_INTERNAL_COMPLETION=zsh "{{.APP_BIN}}" > "{{.BIN}}/_proxychains4"'
-
-  test:
-    desc: Run unit and offline end-to-end tests with the race detector
-    dir: "{{.ROOT_DIR}}"
-    deps: [build]
-    cmds:
-      - "CGO_ENABLED=1 {{.GOBIN}} test -race -count=1 ./..."
 
   smoke-local:
     desc: Check localnet/localname bypasses and negative controls against a local HTTP server
@@ -130,18 +140,16 @@ tasks:
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - tar -czf "{{.RELEASE_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _proxychains4 -C "{{.ROOT_DIR}}" proxychains.yaml
+      - tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _proxychains4 -C "{{.ROOT_DIR}}" proxychains.yaml
 
   release:
-    desc: Build and publish a GitHub release (requires TAG)
+    desc: Build and publish a GitHub release (requires VERSION)
     dir: "{{.ROOT_DIR}}"
     requires:
-      vars: [TAG]
+      vars: [VERSION]
+    preconditions:
+      - sh: test -n "{{.VERSION}}"
+        msg: Set VERSION to the release tag, for example VERSION=v5.0.0
+    deps: [package]
     cmds:
-      - task: test
-        vars:
-          VERSION: "{{.TAG}}"
-      - task: package
-        vars:
-          VERSION: "{{.TAG}}"
-      - gh release create "{{.TAG}}" "{{.RELEASE_ARCHIVE}}" --generate-notes
+      - gh release create "{{.VERSION}}" "{{.RELEASE_LINUX_ARCHIVE}}" --target "$(git rev-parse HEAD)" --generate-notes
