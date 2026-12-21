@@ -47,6 +47,16 @@ task smoke                           # live curl / ident.me comparison; SOCKS5 a
 task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
+`task package` and `task release` create an archive with a top-level `pxy/`
+directory containing the installed prefix layout (`/usr/local/bin/pxy`,
+`/usr/local/lib/libpxy.so.4`, `/usr/local/etc/pxy.yaml`, and the zsh completion).
+Extract it into `/` with `--strip-components=1`:
+
+```sh
+sudo tar -xzf bin/pxy_linux_amd64.tar.gz -C / --strip-components=1 \
+  --no-same-owner --no-overwrite-dir
+```
+
 Installation preserves an existing `pxy.yaml`. Task is the supported
 build interface. `task install` installs the generated zsh completion for
 `pxy`; enable zsh's `compinit` to use it. Completion

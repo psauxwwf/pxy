@@ -25,6 +25,7 @@ vars:
   SMOKE_PROXY_PORT: "1080"
   REPO_NAME:
     sh: basename "{{.ROOT_DIR}}"
+  STAGE: "{{.BIN}}/stage"
   RELEASE_LINUX_ARCHIVE: "{{.BIN}}/{{.REPO_NAME}}_linux_{{.GOARCH}}.tar.gz"
   LDFLAGS: "-extldflags '-static' -w -s -buildid="
   GCFLAGS: "all=-dwarf=false -l"
@@ -136,11 +137,21 @@ tasks:
       - install -m 644 "{{.BIN}}/_pxy" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_pxy"
 
   package:
-    desc: Create an archive without publishing a release
+    desc: Create a release archive with a pxy/ prefix for extraction into /
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _pxy -C "{{.ROOT_DIR}}" pxy.yaml
+      - |
+        set -eu
+        stage="{{.STAGE}}/{{.APP}}"
+        rm -rf "{{.STAGE}}"
+        trap 'rm -rf "{{.STAGE}}"' EXIT
+        install -d "$stage{{.PREFIX}}/bin" "$stage{{.PREFIX}}/lib" "$stage{{.PREFIX}}/etc" "$stage{{.PREFIX}}/share/zsh/site-functions"
+        install -m 755 "{{.APP_BIN}}" "$stage{{.PREFIX}}/bin/{{.APP}}"
+        install -m 644 "{{.BIN}}/{{.LIB}}" "$stage{{.PREFIX}}/lib/{{.LIB}}"
+        install -m 644 pxy.yaml "$stage{{.PREFIX}}/etc/pxy.yaml"
+        install -m 644 "{{.BIN}}/_pxy" "$stage{{.PREFIX}}/share/zsh/site-functions/_pxy"
+        tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.STAGE}}" "{{.APP}}"
 
   release:
     desc: Build and publish a GitHub release (requires VERSION)
