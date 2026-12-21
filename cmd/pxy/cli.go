@@ -13,8 +13,8 @@ import (
 	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 
-	"proxychains/internal/config"
-	"proxychains/internal/resolve"
+	"pxy/internal/config"
+	"pxy/internal/resolve"
 )
 
 type options struct {
@@ -41,15 +41,15 @@ func executeOptions() []fang.Option {
 func rootCmd() *cobra.Command {
 	var opts options
 	root := &cobra.Command{
-		Use:   "proxychains4 [flags] program [arguments...]",
+		Use:   "pxy [flags] program [arguments...]",
 		Short: "Run a Linux TCP client through a chain of proxies",
 		Long: "Run a Linux TCP client through a chain of proxies.\n\n" +
-			"ProxyChains flags must come BEFORE the program name. All arguments after\n" +
+			"pxy flags must come BEFORE the program name. All arguments after\n" +
 			"the program name are passed to that program unchanged.",
-		Example: "  proxychains4 --write-config proxychains.yaml\n" +
-			"  proxychains4 --file proxychains.yaml curl --silent https://ident.me\n" +
-			"  proxychains4 -q -f proxychains.yaml ssh user@example.com\n" +
-			"  proxychains4 --file proxychains.yaml --resolve example.com",
+		Example: "  pxy --write-config pxy.yaml\n" +
+			"  pxy --file pxy.yaml curl --silent https://ident.me\n" +
+			"  pxy -q -f pxy.yaml ssh user@example.com\n" +
+			"  pxy --file pxy.yaml --resolve example.com",
 		SilenceUsage:          true,
 		SilenceErrors:         true,
 		DisableFlagsInUseLine: true,
@@ -82,10 +82,10 @@ func rootCmd() *cobra.Command {
 	root.Flags().BoolVarP(&opts.debug, "debug", "d", false, "Trace target and child network syscalls to a private /tmp log (requires strace)")
 	root.Flags().BoolVarP(&opts.resolving, "resolve", "r", false, "Resolve a hostname to real IPv4 addresses through the chain")
 	// The wrapped program owns every argument after its name, including flags
-	// that happen to also be recognized by ProxyChains.
+	// that happen to also be recognized by pxy.
 	root.Flags().SetInterspersed(false)
 	configureCompletion(root)
-	root.SetVersionTemplate("Proxychains4 {{.Version}} (Go broker / C shim)\n")
+	root.SetVersionTemplate("Pxy {{.Version}} (Go broker / C shim)\n")
 	return root
 }
 
@@ -114,18 +114,18 @@ func run(ctx context.Context, opts options, args []string, stdout, stderr io.Wri
 		if err != nil {
 			return err
 		}
-		os.Setenv("PROXYCHAINS_CONF_FILE", absolute)
+		os.Setenv("PXY_CONF_FILE", absolute)
 	}
 	if c.Quiet {
-		os.Setenv("PROXYCHAINS_QUIET_MODE", "1")
+		os.Setenv("PXY_QUIET_MODE", "1")
 	}
 	if !c.Quiet {
-		fmt.Fprintln(stderr, "[proxychains] config:", source)
+		fmt.Fprintln(stderr, "[pxy] config:", source)
 	}
 	if opts.resolving {
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		ips, err := resolve.Lookup(ctx, c, args[0], os.Getenv("PROXY_DNS_SERVER"))
+		ips, err := resolve.Lookup(ctx, c, args[0], os.Getenv("PXY_DNS_SERVER"))
 		if err != nil {
 			return err
 		}

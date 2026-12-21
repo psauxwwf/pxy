@@ -17,7 +17,7 @@ import (
 )
 
 // Filename is the default YAML configuration filename.
-const Filename = "proxychains.yaml"
+const Filename = "pxy.yaml"
 
 const maxConfigSize = 1 << 20 // 1 MiB, including YAML comments.
 
@@ -293,26 +293,26 @@ func rejectNulls(node *yaml.Node, seen map[*yaml.Node]bool) error {
 // Load honors the SOCKS5 environment shortcut before searching YAML files.
 // An explicitly specified missing file is an error, never a silent fallback.
 func Load(explicit, prefix string) (Config, string, error) {
-	if ps, ok := os.LookupEnv("PROXYCHAINS_SOCKS5_PORT"); ok {
+	if ps, ok := os.LookupEnv("PXY_SOCKS5_PORT"); ok {
 		c := Defaults()
 		p, err := port(ps)
 		if err != nil {
 			return c, "", err
 		}
-		host := os.Getenv("PROXYCHAINS_SOCKS5_HOST")
+		host := os.Getenv("PXY_SOCKS5_HOST")
 		if host == "" {
 			host = "127.0.0.1"
 		}
 		if net.ParseIP(host).To4() == nil {
-			return c, "", fmt.Errorf("PROXYCHAINS_SOCKS5_HOST must be numeric IPv4")
+			return c, "", fmt.Errorf("PXY_SOCKS5_HOST must be numeric IPv4")
 		}
 		c.Proxies = []Proxy{{Type: "socks5", Host: host, Port: p}}
-		_, c.ProxyDNS = os.LookupEnv("PROXYCHAINS_DNS")
-		c.Quiet = os.Getenv("PROXYCHAINS_QUIET_MODE") == "1"
+		_, c.ProxyDNS = os.LookupEnv("PXY_DNS")
+		c.Quiet = os.Getenv("PXY_QUIET_MODE") == "1"
 		return c, "environment", nil
 	}
 	if explicit == "" {
-		explicit = os.Getenv("PROXYCHAINS_CONF_FILE")
+		explicit = os.Getenv("PXY_CONF_FILE")
 	}
 	paths := []string{explicit}
 	if explicit == "" {
@@ -332,12 +332,12 @@ func Load(explicit, prefix string) (Config, string, error) {
 		if err != nil {
 			return Config{}, "", fmt.Errorf("%s: %w", path, err)
 		}
-		if os.Getenv("PROXYCHAINS_QUIET_MODE") == "1" {
+		if os.Getenv("PXY_QUIET_MODE") == "1" {
 			c.Quiet = true
 		}
 		return c, path, nil
 	}
-	return Config{}, "", fmt.Errorf("no YAML configuration found (proxychains.yaml, proxychains.yml); create one with --write-config PATH or select one with --file PATH")
+	return Config{}, "", fmt.Errorf("no YAML configuration found (pxy.yaml, pxy.yml); create one with --write-config PATH or select one with --file PATH")
 }
 
 // Location takes priority over spelling: a project-local .yml is preferred
@@ -345,12 +345,12 @@ func Load(explicit, prefix string) (Config, string, error) {
 func configPaths(home, prefix string) []string {
 	dirs := []string{"."}
 	if home != "" {
-		dirs = append(dirs, filepath.Join(home, ".proxychains"))
+		dirs = append(dirs, filepath.Join(home, ".pxy"))
 	}
 	dirs = append(dirs, filepath.Join(prefix, "etc"), "/etc")
 	var paths []string
 	for _, dir := range dirs {
-		for _, name := range []string{Filename, "proxychains.yml"} {
+		for _, name := range []string{Filename, "pxy.yml"} {
 			paths = append(paths, filepath.Join(dir, name))
 		}
 	}

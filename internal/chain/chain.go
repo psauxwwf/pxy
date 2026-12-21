@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"proxychains/internal/config"
+	"pxy/internal/config"
 )
 
 func writeAll(w io.Writer, b []byte) error {

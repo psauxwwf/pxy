@@ -1,7 +1,7 @@
 FROM golang:1.27-bookworm
 
 ENV CGO_ENABLED=0 HOME=/tmp
-WORKDIR /proxychains
+WORKDIR /pxy
 
 # The Go executable is static; the small preload library must match the target
 # application's libc. Build in Debian for glibc applications.
@@ -17,9 +17,9 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY tests/ ./tests/
 COPY src/ ./src/
-COPY proxychains.yaml ./
+COPY pxy.yaml ./
 
-RUN chmod 0777 /proxychains
+RUN chmod 0777 /pxy
 USER 65532:65532
 
 CMD ["task", "package"]

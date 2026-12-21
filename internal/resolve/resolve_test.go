@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"proxychains/internal/config"
+	"pxy/internal/config"
 )
 
 func TestInvalidServer(t *testing.T) {

@@ -1,6 +1,6 @@
 //go:build linux
 
-// proxychains4 launches an application with a minimal libc interposition shim.
+// pxy launches an application with a minimal libc interposition shim.
 package main
 
 import (
@@ -22,9 +22,9 @@ import (
 
 	"charm.land/fang/v2"
 
-	"proxychains/internal/broker"
-	"proxychains/internal/config"
-	"proxychains/internal/diagnostic"
+	"pxy/internal/broker"
+	"pxy/internal/config"
+	"pxy/internal/diagnostic"
 )
 
 var (
@@ -35,12 +35,12 @@ var (
 )
 
 const (
-	internalBrokerEnv     = "PROXYCHAINS_INTERNAL_BROKER"
-	internalCompletionEnv = "PROXYCHAINS_INTERNAL_COMPLETION"
+	internalBrokerEnv     = "PXY_INTERNAL_BROKER"
+	internalCompletionEnv = "PXY_INTERNAL_COMPLETION"
 )
 
 func library() (string, error) {
-	if path := os.Getenv("PROXYCHAINS_LIB"); path != "" {
+	if path := os.Getenv("PXY_LIB"); path != "" {
 		absolute, err := filepath.Abs(path)
 		if err != nil {
 			return "", err
@@ -50,11 +50,11 @@ func library() (string, error) {
 			return "", err
 		}
 		if !info.Mode().IsRegular() {
-			return "", errors.New("PROXYCHAINS_LIB must name a regular shared library file")
+			return "", errors.New("PXY_LIB must name a regular shared library file")
 		}
 		return absolute, nil
 	}
-	name := "libproxychains.so.4"
+	name := "libpxy.so.4"
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -69,7 +69,7 @@ func library() (string, error) {
 			return path, nil
 		}
 	}
-	return "", fmt.Errorf("%s not found; run task build or set PROXYCHAINS_LIB", name)
+	return "", fmt.Errorf("%s not found; run task build or set PXY_LIB", name)
 }
 
 func daemon(parent context.Context, socket string) error {
@@ -127,13 +127,13 @@ func launch(c config.Config, args []string, debug bool) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "[proxychains] diagnostic log:", trace.Path)
+		fmt.Fprintln(os.Stderr, "[pxy] diagnostic log:", trace.Path)
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "proxychains-")
+	dir, err := os.MkdirTemp("", "pxy-")
 	if err != nil {
 		return err
 	}
@@ -193,7 +193,7 @@ func launch(c config.Config, args []string, debug bool) error {
 	if ready[0] != 1 {
 		return errors.New("broker failed to start")
 	}
-	os.Setenv("PROXYCHAINS_SOCKET", socket)
+	os.Setenv("PXY_SOCKET", socket)
 	os.Setenv("LD_PRELOAD", lib+separator(os.Getenv("LD_PRELOAD"), " "))
 	// Keep the broker alive across exec and fork without putting Go in the
 	// application. CLOEXEC remains set on every other launcher descriptor.
@@ -238,7 +238,7 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			return errors.New("internal broker mode does not accept arguments")
 		}
 		if err := daemon(ctx, socket); err != nil {
-			fmt.Fprintln(stderr, "proxychains4:", err)
+			fmt.Fprintln(stderr, "pxy:", err)
 			return err
 		}
 		return nil

@@ -18,7 +18,7 @@ func TestWriteDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.ReadFile("../../proxychains.yaml")
+	want, err := os.ReadFile("../../pxy.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

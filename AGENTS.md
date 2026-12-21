@@ -11,12 +11,11 @@ single entry point for build/check/test.
   architecture. Do not cross-compile `GOOS`/`GOARCH` away from the host compiler.
 - **CLI completion:** Fang's generated `completion` and `man` commands are
   disabled deliberately because those names can be real programs launched
-  through the proxy. `_proxychains4` is generated separately from Cobra metadata.
-- **Module name:** `proxychains` is the historical module path for the
-  `proxychains4` binary.
+  through the proxy. `_pxy` is generated separately from Cobra metadata.
+- **Module name:** `pxy` matches the app, binary and repository name.
 - **Build tools:** `task build` requires binutils (`strip`, `objcopy`) and a C11
   compiler in addition to Go. Docker builds use the same tasks and run non-root.
-- **Environment:** user configuration uses `PROXYCHAINS_*` and `PROXY_DNS_SERVER`;
+- **Environment:** user configuration uses `PXY_*` and `PXY_DNS_SERVER`;
   `.env.example` only lists example values and is not loaded by the binary.
 
 ## Workflow

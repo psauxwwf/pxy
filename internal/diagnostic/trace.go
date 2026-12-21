@@ -26,11 +26,11 @@ func New() (*Trace, error) {
 		return nil, fmt.Errorf("--debug requires strace in PATH: %w", err)
 	}
 	// /tmp is intentionally fixed by the public debug-mode contract, not TMPDIR.
-	f, err := os.CreateTemp("/tmp", "proxychains-debug-*.log")
+	f, err := os.CreateTemp("/tmp", "pxy-debug-*.log")
 	if err != nil {
 		return nil, fmt.Errorf("create diagnostic log: %w", err)
 	}
-	_, writeErr := io.WriteString(f, "# ProxyChains target/child syscall trace (broker is not traced).\n"+
+	_, writeErr := io.WriteString(f, "# pxy target/child syscall trace (broker is not traced).\n"+
 		"# AF_UNIX connections to broker.sock are shim control requests.\n"+
 		"# Target AF_INET/AF_INET6 connects are direct, including intentional localnet/localname bypasses.\n"+
 		"# No automatic leak verdict: inherited/passed sockets and io_uring require further analysis.\n"+

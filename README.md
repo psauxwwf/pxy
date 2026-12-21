@@ -1,4 +1,4 @@
-# ProxyChains — Go broker / thin C shim
+# pxy — Go broker / thin C shim
 
 Run dynamically linked TCP clients through SOCKS4a, SOCKS5, HTTP CONNECT or raw
 proxy chains without modifying the application.
@@ -21,9 +21,9 @@ task build
 
 Outputs in `bin/`:
 
-- `proxychains4` — static Go launcher and broker.
-- `libproxychains.so.4` — native Linux C shim.
-- `_proxychains4` — zsh completion generated from Cobra, not maintained by hand.
+- `pxy` — static Go launcher and broker.
+- `libpxy.so.4` — native Linux C shim.
+- `_pxy` — zsh completion generated from Cobra, not maintained by hand.
 
 The Taskfile follows the same structure as `pandaxng`: optional `build.env`,
 `GOBIN`/`GO_PACKAGES`/`BIN`/`APP` variables, internal `setup`, and
@@ -47,9 +47,9 @@ task smoke                           # live curl / ident.me comparison; SOCKS5 a
 task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
-Installation preserves an existing `proxychains.yaml`. Task is the supported
+Installation preserves an existing `pxy.yaml`. Task is the supported
 build interface. `task install` installs the generated zsh completion for
-`proxychains4`; enable zsh's `compinit` to use it. Completion
+`pxy`; enable zsh's `compinit` to use it. Completion
 delegates program names and their arguments to zsh, without reserving a
 `completion` subcommand.
 
@@ -58,16 +58,16 @@ Task tasks, running the container as a non-root user:
 
 ```sh
 mkdir -p bin
-docker compose run --rm --build proxychains
+docker compose run --rm --build pxy
 ```
 
 ## Usage
 
 ```sh
-bin/proxychains4 --write-config proxychains.yaml
-bin/proxychains4 --file proxychains.yaml curl https://example.com
-bin/proxychains4 -q -f my.yaml ssh user@example.com
-bin/proxychains4 -v
+bin/pxy --write-config pxy.yaml
+bin/pxy --file pxy.yaml curl https://example.com
+bin/pxy -q -f my.yaml ssh user@example.com
+bin/pxy -v
 ```
 
 The CLI uses Cobra + Fang v2 (`charm.land/fang/v2`). All user-facing flags have
@@ -84,13 +84,13 @@ long and short forms; `--version` is provided by Fang from the injected
 | `--help` | `-h` | Show help |
 | `--version` | `-v` | Show version |
 
-Place ProxyChains flags before the program name. All arguments after that name
+Place pxy flags before the program name. All arguments after that name
 are passed unchanged to the program, including its own `--quiet`, `-f`, etc.
 
 The Go launcher replaces itself with the application using `exec`, preserving
 its PID, signals and exit status. Child processes inherit the preload settings.
 The old shell-only `on`/`off`/`show` commands are not supported; launch a shell
-with `proxychains4 -f my.yaml sh` instead.
+with `pxy -f my.yaml sh` instead.
 
 ### Configuration
 
@@ -100,8 +100,8 @@ Generate the standard configuration without a proxy, existing config,
 or preload library:
 
 ```sh
-bin/proxychains4 --write-config ./proxychains.yaml
-bin/proxychains4 -w ./another.yaml
+bin/pxy --write-config ./pxy.yaml
+bin/pxy -w ./another.yaml
 ```
 
 Standard values are defined by `var defaultConfig` in
@@ -113,7 +113,7 @@ message. `--write-config` cannot be combined with `--file`, `--resolve` or a tar
 program. The generated configuration uses SOCKS5 `127.0.0.1:1080`; edit `proxies`
 to match your setup before launching a client.
 
-[`proxychains.yaml`](proxychains.yaml) in the repository root is the commented
+[`pxy.yaml`](pxy.yaml) in the repository root is the commented
 example included in installation and archives. Its settings match the generated
 standard configuration, which includes
 direct-network exclusions for `10.0.0.0/8`, `100.76.0.0/16`, `127.0.0.0/8`,
@@ -184,33 +184,33 @@ to `chain.length`. A rejected final destination is never retried directly.
 
 Configuration precedence:
 
-1. `PROXYCHAINS_SOCKS5_PORT` (with optional `PROXYCHAINS_SOCKS5_HOST`, default `127.0.0.1`).
-2. `--file path` / `-f path`, then `PROXYCHAINS_CONF_FILE`.
+1. `PXY_SOCKS5_PORT` (with optional `PXY_SOCKS5_HOST`, default `127.0.0.1`).
+2. `--file path` / `-f path`, then `PXY_CONF_FILE`.
 3. Current working directory.
-4. `$HOME/.proxychains/`.
+4. `$HOME/.pxy/`.
 5. `<build-time PREFIX>/etc/`.
 6. `/etc/`.
 
-In each directory, names are tried in this order: `proxychains.yaml`,
-`proxychains.yml`. Directory priority wins: a project-local
-`proxychains.yml` is preferred over a home-directory `proxychains.yaml`.
-Legacy `proxychains.conf` files are not searched. No `--file` is needed when a
+In each directory, names are tried in this order: `pxy.yaml`,
+`pxy.yml`. Directory priority wins: a project-local
+`pxy.yml` is preferred over a home-directory `pxy.yaml`.
+Legacy `pxy.conf` files are not searched. No `--file` is needed when a
 standard name is found. The first existing file is used; an invalid or unreadable
 candidate fails rather than silently trying another configuration.
 
 Legacy text configurations must be converted to the YAML structure above;
 no automatic conversion or overwrite is performed.
 
-For the environment shortcut, set `PROXYCHAINS_DNS` to enable remote DNS.
-`PROXYCHAINS_QUIET_MODE=1` or `-q` suppresses broker diagnostics. Invalid
+For the environment shortcut, set `PXY_DNS` to enable remote DNS.
+`PXY_QUIET_MODE=1` or `-q` suppresses broker diagnostics. Invalid
 configuration and explicitly missing files now fail early instead of silently
-falling back. `PROXYCHAINS_LIB` can override the shim's absolute path.
+falling back. `PXY_LIB` can override the shim's absolute path.
 
 ```sh
-PROXYCHAINS_SOCKS5_HOST=127.0.0.1 \
-PROXYCHAINS_SOCKS5_PORT=1080 \
-PROXYCHAINS_DNS=1 \
-bin/proxychains4 curl https://example.com
+PXY_SOCKS5_HOST=127.0.0.1 \
+PXY_SOCKS5_PORT=1080 \
+PXY_DNS=1 \
+bin/pxy curl https://example.com
 ```
 
 ### DNS
@@ -222,15 +222,15 @@ parent connects. `/etc/hosts` entries and explicit `localname` exceptions are
 handled locally. Only `localname` addresses are automatically marked direct;
 other locally sourced addresses still follow `localnet` and proxy rules.
 
-`proxychains4 --resolve` returns **real** IPv4 records using DNS-over-TCP through the chain,
+`pxy --resolve` returns **real** IPv4 records using DNS-over-TCP through the chain,
 without `drill` or `dig`:
 
 ```sh
-bin/proxychains4 --file my.yaml --resolve example.com
-PROXY_DNS_SERVER=8.8.8.8 bin/proxychains4 --file my.yaml --resolve example.com
+bin/pxy --file my.yaml --resolve example.com
+PXY_DNS_SERVER=8.8.8.8 bin/pxy --file my.yaml --resolve example.com
 ```
 
-`PROXY_DNS_SERVER` affects this helper only, not `dns.proxy`.
+`PXY_DNS_SERVER` affects this helper only, not `dns.proxy`.
 
 ## Architecture
 
@@ -258,8 +258,8 @@ descriptors (e.g. daemonization or `close_fds`) can break this lifetime mechanis
 once no other process holds the pipe. Their future intercepted calls fail.
 The application must retain access to the broker socket (e.g. across `chroot`).
 
-Internal re-execution uses `PROXYCHAINS_INTERNAL_BROKER` (socket path) or
-`PROXYCHAINS_INTERNAL_COMPLETION` (`zsh` or `context`), not CLI flags. These
+Internal re-execution uses `PXY_INTERNAL_BROKER` (socket path) or
+`PXY_INTERNAL_COMPLETION` (`zsh` or `context`), not CLI flags. These
 selectors are consumed and removed from the environment before running a mode
 or launching children; they are not user configuration options.
 
@@ -271,8 +271,8 @@ an application uses interposable libc functions.
 ### Diagnostic mode
 
 ```sh
-proxychains4 --debug curl https://example.com
-proxychains4 -d curl https://example.com
+pxy --debug curl https://example.com
+pxy -d curl https://example.com
 ```
 
 Requires `strace` in `PATH` and permission to trace a child process. No `sudo` is
@@ -280,7 +280,7 @@ normally needed; container/security policies may prohibit tracing. If tracing
 cannot start, debug mode fails instead of silently running without diagnostics.
 Normal mode has no `strace` dependency.
 
-Each run creates `/tmp/proxychains-debug-<random>.log` with mode `0600` (subject
+Each run creates `/tmp/pxy-debug-<random>.log` with mode `0600` (subject
 to umask). Its path is printed to stderr even with `--quiet`; application stdout
 is unchanged. Logs are retained for inspection; delete them when no longer
 needed. There is no automatic rotation/size limit, so long runs can fill `/tmp`.
@@ -363,7 +363,7 @@ task smoke-local # offline subset; no external SOCKS proxy or Internet needed
   The local server and temporary YAML files are cleaned up on exit.
 
 The live stage creates a separate YAML config and calls `https://ident.me` with
-curl directly, then through ProxyChains and SOCKS5. Both must succeed and return
+curl directly, then through pxy and SOCKS5. Both must succeed and return
 different non-empty IPv4 addresses. The environment shortcut, curlrc and curl's
 own proxy settings are disabled so they cannot bypass the intended test path.
 
@@ -371,17 +371,6 @@ Python 3 and curl are required for the smoke checks; the complete `task smoke`
 also requires Internet access and a running SOCKS5 proxy. `task smoke-local`
 works offline. Neither changes system DNS/hosts, uses namespaces, nor needs sudo.
 
-## License and upstream credits
+## License
 
 GPL-2.0-or-later; see [LICENSE](LICENSE).
-
-This rewrite builds on ProxyChains. Credits retained from the upstream project:
-
-- **N3E7CR34TUR3** — original code;
-  <http://proxychains.sourceforge.net>, netcreature@users.sourceforge.net.
-- **rofl0r** — `main.c`, remote DNS, thread safety, bug fixes, build system and
-  cleanups; <https://github.com/rofl0r/proxychains>.
-- **haad** — `localnet`, bug fixes, historical macOS/BSD support and packaging;
-  <https://github.com/haad/proxychains>.
-- **jianing yang** — `localnet` port matching and bug fixes;
-  <https://github.com/jianingy/proxychains>.

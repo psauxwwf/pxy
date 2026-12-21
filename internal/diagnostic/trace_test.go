@@ -43,8 +43,8 @@ func TestTrace(t *testing.T) {
 		t.Fatalf("log must be private: %v %v", info, err)
 	}
 	args, env := trace.Command("/bin/example", []string{"--token", "sensitive"},
-		[]string{"PATH=/usr/bin", "LD_PRELOAD=/lib/shim.so /lib/other.so", "PROXYCHAINS_SOCKET=/tmp/broker.sock"})
-	if !reflect.DeepEqual(env, []string{"PATH=/usr/bin", "PROXYCHAINS_SOCKET=/tmp/broker.sock"}) {
+		[]string{"PATH=/usr/bin", "LD_PRELOAD=/lib/shim.so /lib/other.so", "PXY_SOCKET=/tmp/broker.sock"})
+	if !reflect.DeepEqual(env, []string{"PATH=/usr/bin", "PXY_SOCKET=/tmp/broker.sock"}) {
 		t.Fatalf("tracer must not inherit LD_PRELOAD: %q", env)
 	}
 	if !reflect.DeepEqual(args[len(args)-4:], []string{"--", "/bin/example", "--token", "sensitive"}) {

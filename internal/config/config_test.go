@@ -183,14 +183,14 @@ func TestYAMLAliases(t *testing.T) {
 }
 
 func TestEnvironment(t *testing.T) {
-	t.Setenv("PROXYCHAINS_SOCKS5_PORT", "1088")
-	t.Setenv("PROXYCHAINS_SOCKS5_HOST", "127.0.0.2")
-	t.Setenv("PROXYCHAINS_DNS", "1")
+	t.Setenv("PXY_SOCKS5_PORT", "1088")
+	t.Setenv("PXY_SOCKS5_HOST", "127.0.0.2")
+	t.Setenv("PXY_DNS", "1")
 	c, source, err := Load("missing.yaml", "/nonexistent")
 	if err != nil || source != "environment" || !c.ProxyDNS || c.Proxies[0].Port != 1088 {
 		t.Fatal(c, source, err)
 	}
-	t.Setenv("PROXYCHAINS_SOCKS5_PORT", "0")
+	t.Setenv("PXY_SOCKS5_PORT", "0")
 	if _, _, err := Load("", ""); err == nil {
 		t.Fatal("accepted port zero")
 	}
@@ -198,17 +198,17 @@ func TestEnvironment(t *testing.T) {
 
 func clearShortcut(t *testing.T) {
 	t.Helper()
-	t.Setenv("PROXYCHAINS_SOCKS5_PORT", "")
-	if err := os.Unsetenv("PROXYCHAINS_SOCKS5_PORT"); err != nil {
+	t.Setenv("PXY_SOCKS5_PORT", "")
+	if err := os.Unsetenv("PXY_SOCKS5_PORT"); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PROXYCHAINS_CONF_FILE", "")
-	t.Setenv("PROXYCHAINS_QUIET_MODE", "")
+	t.Setenv("PXY_CONF_FILE", "")
+	t.Setenv("PXY_QUIET_MODE", "")
 }
 
 func TestMissingExplicitConfig(t *testing.T) {
 	clearShortcut(t)
-	if _, _, err := Load("/nonexistent/proxychains.yaml", "/usr/local"); err == nil {
+	if _, _, err := Load("/nonexistent/pxy.yaml", "/usr/local"); err == nil {
 		t.Fatal("missing explicit config was silently ignored")
 	}
 }
@@ -220,8 +220,8 @@ func TestLoadPrecedence(t *testing.T) {
 	home, prefix := filepath.Join(dir, "home"), filepath.Join(dir, "prefix")
 	t.Setenv("HOME", home)
 	var paths []string
-	for _, location := range []string{dir, filepath.Join(home, ".proxychains"), filepath.Join(prefix, "etc")} {
-		for _, name := range []string{Filename, "proxychains.yml"} {
+	for _, location := range []string{dir, filepath.Join(home, ".pxy"), filepath.Join(prefix, "etc")} {
+		for _, name := range []string{Filename, "pxy.yml"} {
 			paths = append(paths, filepath.Join(location, name))
 		}
 	}
@@ -256,7 +256,7 @@ func TestInvalidDiscoveredConfigDoesNotFallback(t *testing.T) {
 	if err := os.WriteFile(Filename, []byte("unknown: true\n"+minimalYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("proxychains.yml", []byte(minimalYAML), 0600); err != nil {
+	if err := os.WriteFile("pxy.yml", []byte(minimalYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := Load("", dir); err == nil || !strings.Contains(err.Error(), Filename) {
@@ -270,12 +270,12 @@ func TestLegacyConfNotDiscovered(t *testing.T) {
 	t.Chdir(dir)
 	home := filepath.Join(dir, "home")
 	t.Setenv("HOME", home)
-	configDir := filepath.Join(home, ".proxychains")
+	configDir := filepath.Join(home, ".pxy")
 	if err := os.MkdirAll(configDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	legacy := "strict_chain\n[ProxyList]\nsocks5 127.0.0.1 1080\n"
-	for _, path := range []string{"proxychains.conf", filepath.Join(configDir, "proxychains.conf")} {
+	for _, path := range []string{"pxy.conf", filepath.Join(configDir, "pxy.conf")} {
 		if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -293,7 +293,7 @@ func TestLegacyConfNotDiscovered(t *testing.T) {
 		t.Fatal("legacy files interfered with YAML discovery:", source, err)
 	}
 	// Explicit paths remain extension-agnostic, but never accept legacy syntax.
-	if _, _, err := Load("proxychains.conf", dir); err == nil {
+	if _, _, err := Load("pxy.conf", dir); err == nil {
 		t.Fatal("explicit legacy text was accepted")
 	}
 }
@@ -305,8 +305,8 @@ func TestLoadExplicitAndEnvironment(t *testing.T) {
 	if err := os.WriteFile(path, []byte(minimalYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PROXYCHAINS_CONF_FILE", path)
-	t.Setenv("PROXYCHAINS_QUIET_MODE", "1")
+	t.Setenv("PXY_CONF_FILE", path)
+	t.Setenv("PXY_QUIET_MODE", "1")
 	c, source, err := Load("", dir)
 	if err != nil || source != path || !c.Quiet {
 		t.Fatal(c, source, err)
@@ -323,7 +323,7 @@ func TestLoadExplicitAndEnvironment(t *testing.T) {
 }
 
 func TestExampleConfiguration(t *testing.T) {
-	f, err := os.Open("../../proxychains.yaml")
+	f, err := os.Open("../../pxy.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

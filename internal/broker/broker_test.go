@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"proxychains/internal/config"
+	"pxy/internal/config"
 )
 
 func TestSharedDNSMap(t *testing.T) {

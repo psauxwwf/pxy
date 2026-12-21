@@ -1,11 +1,11 @@
 services:
-  proxychains:
+  pxy:
     build:
       context: .
       dockerfile: Dockerfile
-    image: proxychains:build
+    image: pxy:build
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
-      - ./bin:/proxychains/bin
-    container_name: proxychains
+      - ./bin:/pxy/bin
+    container_name: pxy
     network_mode: host

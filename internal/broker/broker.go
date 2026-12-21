@@ -18,8 +18,8 @@ import (
 	"syscall"
 	"time"
 
-	"proxychains/internal/chain"
-	"proxychains/internal/config"
+	"pxy/internal/chain"
+	"pxy/internal/config"
 )
 
 const (
@@ -140,7 +140,7 @@ func (s *Server) destination(ip [4]byte, port int) (host string, newPort int, di
 
 func (s *Server) log(err error) {
 	if err != nil && !s.config.Quiet {
-		s.logger.Warn("[proxychains] request failed", "error", err)
+		s.logger.Warn("[pxy] request failed", "error", err)
 	}
 }
 

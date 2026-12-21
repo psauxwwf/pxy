@@ -38,7 +38,7 @@ func completionContext(args []string) int {
 
 func generateZshCompletion(w io.Writer) error {
 	// Isolate Cobra's auto-invocation footer while loading its functions.
-	if _, err := io.WriteString(w, "#compdef proxychains4\n_proxychains4_setup() {\n"); err != nil {
+	if _, err := io.WriteString(w, "#compdef pxy\n_pxy_setup() {\n"); err != nil {
 		return err
 	}
 	if err := completionCommand().GenZshCompletion(w); err != nil {
@@ -46,16 +46,16 @@ func generateZshCompletion(w io.Writer) error {
 	}
 	_, err := io.WriteString(w, `
 }
-_proxychains4_setup
-unfunction _proxychains4_setup
-functions[_proxychains4_flags]=$functions[_proxychains4]
+_pxy_setup
+unfunction _pxy_setup
+functions[_pxy_flags]=$functions[_pxy]
 
 # Cobra owns the flags; zsh owns completion of the wrapped command.
-_proxychains4() {
+_pxy() {
     local -a words=("${words[@]}")
     local CURRENT=$CURRENT
     local count
-    count=$(PROXYCHAINS_INTERNAL_COMPLETION=context "${words[1]}" "${(@)words[2,CURRENT-1]}" 2>/dev/null)
+    count=$(PXY_INTERNAL_COMPLETION=context "${words[1]}" "${(@)words[2,CURRENT-1]}" 2>/dev/null)
     if [[ $count == <1-> ]]; then
         local first=$((CURRENT - count))
         words=("${(@)words[first,-1]}")
@@ -64,12 +64,12 @@ _proxychains4() {
     elif [[ $count == -1 && ${words[CURRENT]} != -* ]]; then
         _command_names -e
     else
-        _proxychains4_flags "$@"
+        _pxy_flags "$@"
     fi
 }
-compdef _proxychains4 proxychains4
-if [[ $funcstack[1] == _proxychains4 ]]; then
-    _proxychains4 "$@"
+compdef _pxy pxy
+if [[ $funcstack[1] == _pxy ]]; then
+    _pxy "$@"
 fi
 `)
 	return err

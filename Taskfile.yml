@@ -9,7 +9,7 @@ vars:
   GO_PACKAGES: "./..."
   CC: cc
   BIN: "{{.ROOT_DIR}}/bin"
-  APP: proxychains4
+  APP: pxy
   APP_BIN: "{{.BIN}}/{{.APP}}"
   VERSION: ""
   COMMIT:
@@ -20,7 +20,7 @@ vars:
     sh: uname -s
   GOARCH:
     sh: go env GOARCH
-  LIB: libproxychains.so.4
+  LIB: libpxy.so.4
   SMOKE_PROXY_HOST: 127.0.0.1
   SMOKE_PROXY_PORT: "1080"
   REPO_NAME:
@@ -47,7 +47,7 @@ tasks:
       - "{{.GOBIN}} vet {{.GO_PACKAGES}}"
       - "{{.GOBIN}} fmt {{.GO_PACKAGES}}"
       - "{{.GOBIN}} fix {{.GO_PACKAGES}}"
-      - "{{.CC}} -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libproxychains.c"
+      - "{{.CC}} -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c"
 
   test:
     desc: Run Go tests and race tests
@@ -63,7 +63,7 @@ tasks:
     deps: [setup, check]
     preconditions:
       - sh: test "{{.OS}}" = Linux
-        msg: ProxyChains supports Linux only.
+        msg: pxy supports Linux only.
     cmds:
       - >
         {{.GOBIN}} build
@@ -77,8 +77,8 @@ tasks:
       - objcopy --strip-unneeded "{{.APP_BIN}}"
       - >
         {{.CC}} -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC
-        src/libproxychains.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
-      - 'PROXYCHAINS_INTERNAL_COMPLETION=zsh "{{.APP_BIN}}" > "{{.BIN}}/_proxychains4"'
+        src/libpxy.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
+      - 'PXY_INTERNAL_COMPLETION=zsh "{{.APP_BIN}}" > "{{.BIN}}/_pxy"'
 
   smoke-local:
     desc: Check localnet/localname bypasses and negative controls against a local HTTP server
@@ -86,8 +86,8 @@ tasks:
     silent: true
     deps: [build]
     env:
-      PROXYCHAINS_SMOKE_LAUNCHER: "{{.APP_BIN}}"
-      PROXYCHAINS_SMOKE_LIB: "{{.BIN}}/{{.LIB}}"
+      PXY_SMOKE_LAUNCHER: "{{.APP_BIN}}"
+      PXY_SMOKE_LIB: "{{.BIN}}/{{.LIB}}"
     preconditions:
       - sh: command -v python3
         msg: Install Python 3 before running the local HTTP smoke tests.
@@ -107,14 +107,14 @@ tasks:
     cmds:
       - |
         set -eu
-        config=$(mktemp "${TMPDIR:-/tmp}/proxychains-smoke.XXXXXX")
+        config=$(mktemp "${TMPDIR:-/tmp}/pxy-smoke.XXXXXX")
         trap 'rm -f "$config"' EXIT
         printf 'chain:\n  mode: strict\ndns:\n  proxy: true\nproxies:\n  - type: socks5\n    host: "%s"\n    port: %s\n' \
           "{{.SMOKE_PROXY_HOST}}" "{{.SMOKE_PROXY_PORT}}" > "$config"
         direct=$(env -u LD_PRELOAD curl --disable --noproxy '*' -4 --fail --silent --show-error \
           --connect-timeout 10 --max-time 30 https://ident.me)
-        proxied=$(env -u LD_PRELOAD -u PROXYCHAINS_SOCKS5_HOST -u PROXYCHAINS_SOCKS5_PORT -u PROXYCHAINS_DNS \
-          PROXYCHAINS_LIB="{{.BIN}}/{{.LIB}}" \
+        proxied=$(env -u LD_PRELOAD -u PXY_SOCKS5_HOST -u PXY_SOCKS5_PORT -u PXY_DNS \
+          PXY_LIB="{{.BIN}}/{{.LIB}}" \
           "{{.APP_BIN}}" --quiet --file "$config" curl --disable --noproxy '*' -4 --fail --silent --show-error \
           --connect-timeout 10 --max-time 30 https://ident.me)
         printf 'Direct IPv4: %s\nProxied IPv4: %s\n' "$direct" "$proxied"
@@ -122,7 +122,7 @@ tasks:
           printf '%s\n' 'FAIL: expected two non-empty, different IPv4 addresses.' >&2
           exit 1
         fi
-        printf '%s\n' 'PASS: curl used a different external IPv4 through ProxyChains.'
+        printf '%s\n' 'PASS: curl used a different external IPv4 through pxy.'
 
   install:
     desc: Install binaries, library, example config and shell completion
@@ -132,15 +132,15 @@ tasks:
       - install -d "{{.DESTDIR}}{{.PREFIX}}/bin" "{{.DESTDIR}}{{.PREFIX}}/lib" "{{.DESTDIR}}{{.PREFIX}}/etc" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions"
       - install -m 755 "{{.APP_BIN}}" "{{.DESTDIR}}{{.PREFIX}}/bin/{{.APP}}"
       - install -m 644 "{{.BIN}}/{{.LIB}}" "{{.DESTDIR}}{{.PREFIX}}/lib/{{.LIB}}"
-      - test -e "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml" || install -m 644 proxychains.yaml "{{.DESTDIR}}{{.PREFIX}}/etc/proxychains.yaml"
-      - install -m 644 "{{.BIN}}/_proxychains4" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_proxychains4"
+      - test -e "{{.DESTDIR}}{{.PREFIX}}/etc/pxy.yaml" || install -m 644 pxy.yaml "{{.DESTDIR}}{{.PREFIX}}/etc/pxy.yaml"
+      - install -m 644 "{{.BIN}}/_pxy" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_pxy"
 
   package:
     desc: Create an archive without publishing a release
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
-      - tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _proxychains4 -C "{{.ROOT_DIR}}" proxychains.yaml
+      - tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}" "{{.LIB}}" _pxy -C "{{.ROOT_DIR}}" pxy.yaml
 
   release:
     desc: Build and publish a GitHub release (requires VERSION)

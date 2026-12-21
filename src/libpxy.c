@@ -33,7 +33,7 @@ static int (*real_getnameinfo)(const struct sockaddr *, socklen_t, char *,
 static void *symbol(const char *name) {
   void *p = dlsym(RTLD_NEXT, name);
   if (!p) {
-    const char message[] = "[proxychains] cannot load libc symbols\n";
+    const char message[] = "[pxy] cannot load libc symbols\n";
     (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
     _exit(127);
   }
@@ -62,7 +62,7 @@ static void request(unsigned char *req, int op, const void *ip,
 /* One control connection per call: no locks or inherited connection state after
  * fork. A missing/dead broker is an error, never a direct-network fallback. */
 static int rpc(const unsigned char *req, unsigned char *reply, int *received) {
-  const char *path = getenv("PROXYCHAINS_SOCKET");
+  const char *path = getenv("PXY_SOCKET");
   struct sockaddr_un addr = {0};
   int fd = -1, result = -1, saved;
   size_t done = 0;
@@ -179,8 +179,8 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
     errno = ECONNREFUSED;
     return -1;
   }
-  /* Match legacy proxychains: replace the application's descriptor only after
-   * a complete handshake. Preserve O_NONBLOCK and FD_CLOEXEC on replacement. */
+  /* Replace the application's descriptor only after a complete handshake.
+   * Preserve O_NONBLOCK and FD_CLOEXEC on replacement. */
   result = dup2(received, fd);
   saved = errno;
   close(received);

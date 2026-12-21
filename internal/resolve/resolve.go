@@ -1,4 +1,4 @@
-// Package resolve implements proxychains4 --resolve DNS-over-TCP lookups.
+// Package resolve implements pxy --resolve DNS-over-TCP lookups.
 package resolve
 
 import (
@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"proxychains/internal/chain"
-	"proxychains/internal/config"
+	"pxy/internal/chain"
+	"pxy/internal/config"
 )
 
 // Lookup returns real A records, unlike the broker's synthetic DNS addresses.
@@ -32,7 +32,7 @@ func Lookup(ctx context.Context, c config.Config, name, server string) ([]net.IP
 		}
 	}
 	if net.ParseIP(host).To4() == nil {
-		return nil, fmt.Errorf("PROXY_DNS_SERVER must be numeric IPv4, optionally with :port")
+		return nil, fmt.Errorf("PXY_DNS_SERVER must be numeric IPv4, optionally with :port")
 	}
 	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return chain.Dial(ctx, c, host, port)

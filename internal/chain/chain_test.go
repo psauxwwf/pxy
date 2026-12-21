@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"proxychains/internal/config"
+	"pxy/internal/config"
 )
 
 func TestHTTPDoesNotConsumePayload(t *testing.T) {

@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"proxychains/internal/config"
+	"pxy/internal/config"
 )
 
 var launcher, client, directClient, shim, root string
@@ -35,20 +35,20 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	dir, err := os.MkdirTemp("", "proxychains-test-")
+	dir, err := os.MkdirTemp("", "pxy-test-")
 	if err != nil {
 		panic(err)
 	}
-	launcher, client = filepath.Join(dir, "proxychains4"), filepath.Join(dir, "client")
+	launcher, client = filepath.Join(dir, "pxy"), filepath.Join(dir, "client")
 	directClient = filepath.Join(dir, "direct-client")
-	libName := "libproxychains.so.4"
+	libName := "libpxy.so.4"
 	flags := []string{"-shared", "-ldl"}
 	shim = filepath.Join(dir, libName)
 	commands := [][]string{
-		{"go", "build", "-o", launcher, "./cmd/proxychains4"},
+		{"go", "build", "-o", launcher, "./cmd/pxy"},
 		{"go", "build", "-o", directClient, "./tests/integration/testdata/direct.go"},
 		append([]string{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-pthread",
-			"src/libproxychains.c", "-o", shim}, flags...),
+			"src/libpxy.c", "-o", shim}, flags...),
 		{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
 			"tests/integration/testdata/client.c", "-o", client},
 	}
@@ -70,7 +70,7 @@ func TestMain(m *testing.M) {
 func cleanEnv() []string {
 	var env []string
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "PROXYCHAINS_") && !strings.HasPrefix(entry, "LD_PRELOAD=") &&
+		if !strings.HasPrefix(entry, "PXY_") && !strings.HasPrefix(entry, "LD_PRELOAD=") &&
 			!strings.HasPrefix(entry, "CGO_ENABLED=") {
 			env = append(env, entry)
 		}
@@ -84,15 +84,15 @@ func TestInternalCompletionEnvironment(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"zsh", nil, "#compdef proxychains4\n"},
+		{"zsh", nil, "#compdef pxy\n"},
 		{"context", nil, "-1\n"},
 		{"context", []string{"-f"}, "0\n"},
 		{"context", []string{"-q", "-f", "settings.yaml", "curl", "--output"}, "2\n"},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cmd := exec.CommandContext(ctx, launcher, tc.args...)
-		cmd.Env = append(cleanEnv(), "PROXYCHAINS_INTERNAL_COMPLETION="+tc.mode,
-			"PROXYCHAINS_CONF_FILE=/nonexistent/config.yaml")
+		cmd.Env = append(cleanEnv(), "PXY_INTERNAL_COMPLETION="+tc.mode,
+			"PXY_CONF_FILE=/nonexistent/config.yaml")
 		out, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil || !strings.HasPrefix(string(out), tc.want) {
@@ -106,7 +106,7 @@ func TestInternalBrokerRequiresPipes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, launcher)
-	cmd.Env = append(cleanEnv(), "PROXYCHAINS_INTERNAL_BROKER="+socket)
+	cmd.Env = append(cleanEnv(), "PXY_INTERNAL_BROKER="+socket)
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "internal broker requires launcher pipes") {
 		t.Fatalf("broker without launcher pipes: %v\n%s", err, out)
@@ -117,15 +117,15 @@ func TestInternalBrokerRequiresPipes(t *testing.T) {
 }
 
 func TestInternalEnvironmentNotInheritedByTarget(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "proxychains.yaml")
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
 	if err := config.WriteDefault(path); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, launcher, "-q", "-f", path, "sh", "-c",
-		`test "${PROXYCHAINS_INTERNAL_BROKER+x}" != x && test "${PROXYCHAINS_INTERNAL_COMPLETION+x}" != x`)
-	cmd.Env = append(cleanEnv(), "PROXYCHAINS_INTERNAL_BROKER=", "PROXYCHAINS_INTERNAL_COMPLETION=")
+		`test "${PXY_INTERNAL_BROKER+x}" != x && test "${PXY_INTERNAL_COMPLETION+x}" != x`)
+	cmd.Env = append(cleanEnv(), "PXY_INTERNAL_BROKER=", "PXY_INTERNAL_COMPLETION=")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("internal selectors leaked into target: %v\n%s", err, out)
 	}
@@ -346,7 +346,7 @@ func proxyLine(kind string, p *proxy, credentials string) string {
 
 func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]byte, error) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "proxychains.yaml")
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
 	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +535,7 @@ func TestEnvironmentShortcut(t *testing.T) {
 	p := mockProxy(t, "socks5", echo(t), "", "", false)
 	host, port, _ := net.SplitHostPort(p.address)
 	out, err := invoke(t, "invalid ignored config", "connect", "env.invalid", "80",
-		"PROXYCHAINS_SOCKS5_HOST="+host, "PROXYCHAINS_SOCKS5_PORT="+port, "PROXYCHAINS_DNS=1")
+		"PXY_SOCKS5_HOST="+host, "PXY_SOCKS5_PORT="+port, "PXY_DNS=1")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -596,7 +596,7 @@ func TestProxyResolv(t *testing.T) {
 		conn.Write(append(length[:], answer...))
 	})
 	p := mockProxy(t, "socks5", dns, "", "", false)
-	conf := filepath.Join(t.TempDir(), "proxychains.yaml")
+	conf := filepath.Join(t.TempDir(), "pxy.yaml")
 	if err := os.WriteFile(conf, []byte("proxies:\n"+proxyLine("socks5", p, "")), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -604,8 +604,8 @@ func TestProxyResolv(t *testing.T) {
 		args := []string{"-q", "-f", conf, flag, "lookup.invalid."}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cmd := exec.CommandContext(ctx, launcher, args...)
-		cmd.Env = append(cleanEnv(), "PROXYCHAINS_CONF_FILE="+conf,
-			"PROXYCHAINS_QUIET_MODE=1", "PROXY_DNS_SERVER="+dns)
+		cmd.Env = append(cleanEnv(), "PXY_CONF_FILE="+conf,
+			"PXY_QUIET_MODE=1", "PXY_DNS_SERVER="+dns)
 		out, err := cmd.CombinedOutput()
 		cancel()
 		if err != nil || strings.TrimSpace(string(out)) != "192.0.2.7" {
@@ -618,7 +618,7 @@ func TestProxyResolv(t *testing.T) {
 }
 
 func TestExitStatusAndArguments(t *testing.T) {
-	conf := filepath.Join(t.TempDir(), "proxychains.yaml")
+	conf := filepath.Join(t.TempDir(), "pxy.yaml")
 	if err := os.WriteFile(conf, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -630,10 +630,10 @@ func TestExitStatusAndArguments(t *testing.T) {
 		{[]string{"-h"}, 0},
 		{[]string{"-f"}, 1},
 		{[]string{"-unknown"}, 1},
-		{[]string{"-f", "/nonexistent/proxychains.yaml", "true"}, 1},
+		{[]string{"-f", "/nonexistent/pxy.yaml", "true"}, 1},
 		{[]string{"-q", "-f", conf, "sh", "-c", "exit 42"}, 42},
 		{[]string{"-q", "-f", conf, "sh", "-c",
-			`test "$PROXYCHAINS_CONF_FILE" = "$1" && test "$PROXYCHAINS_QUIET_MODE" = 1`, "sh", conf}, 0},
+			`test "$PXY_CONF_FILE" = "$1" && test "$PXY_QUIET_MODE" = 1`, "sh", conf}, 0},
 		{[]string{"-q", "-f", conf, "sh", "-c", "kill -TERM $$"}, -1},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -661,7 +661,7 @@ func TestExitStatusAndArguments(t *testing.T) {
 
 func TestStandaloneWriteConfig(t *testing.T) {
 	dir := t.TempDir()
-	standalone := filepath.Join(dir, "proxychains4")
+	standalone := filepath.Join(dir, "pxy")
 	executable, err := os.ReadFile(launcher)
 	if err != nil {
 		t.Fatal(err)
@@ -674,12 +674,12 @@ func TestStandaloneWriteConfig(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, standalone, "--quiet", "--write-config", path)
 	cmd.Dir = dir
-	cmd.Env = append(cleanEnv(), "PROXYCHAINS_LIB=/nonexistent/library.so",
-		"PROXYCHAINS_CONF_FILE=/nonexistent/config.yaml", "PROXYCHAINS_SOCKS5_PORT=invalid")
+	cmd.Env = append(cleanEnv(), "PXY_LIB=/nonexistent/library.so",
+		"PXY_CONF_FILE=/nonexistent/config.yaml", "PXY_SOCKS5_PORT=invalid")
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("standalone generation: %v\n%s", err, out)
 	}
-	want, err := os.ReadFile(filepath.Join(root, "proxychains.yaml"))
+	want, err := os.ReadFile(filepath.Join(root, "pxy.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +712,7 @@ func TestStandaloneWriteConfig(t *testing.T) {
 }
 
 func TestGeneratedConfigAutomaticallyDiscovered(t *testing.T) {
-	for _, name := range []string{"proxychains.yaml", "proxychains.yml"} {
+	for _, name := range []string{"pxy.yaml", "pxy.yml"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -725,7 +725,7 @@ func TestGeneratedConfigAutomaticallyDiscovered(t *testing.T) {
 			// No --file: the generated standard name must be discovered and
 			// exported as an absolute path for the wrapped program.
 			cmd := exec.CommandContext(ctx, launcher, "--quiet", "sh", "-c",
-				`test "$PROXYCHAINS_CONF_FILE" = "$PWD/$1"`, "sh", name)
+				`test "$PXY_CONF_FILE" = "$PWD/$1"`, "sh", name)
 			cmd.Dir, cmd.Env = dir, cleanEnv()
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("discover %s: %v\n%s", name, err, out)
@@ -736,7 +736,7 @@ func TestGeneratedConfigAutomaticallyDiscovered(t *testing.T) {
 
 func TestNoCompatibilityPreflight(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "proxychains.yaml")
+	path := filepath.Join(dir, "pxy.yaml")
 	if err := os.WriteFile(path, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -744,7 +744,7 @@ func TestNoCompatibilityPreflight(t *testing.T) {
 	// traffic interceptable. Version output requires no network access.
 	cmd := exec.Command(launcher, "-q", "-f", path, launcher, "--version")
 	cmd.Env = cleanEnv()
-	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "Proxychains4") {
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "Pxy") {
 		t.Fatalf("unexpected compatibility rejection: %v\n%s", err, out)
 	}
 }
@@ -752,8 +752,8 @@ func TestNoCompatibilityPreflight(t *testing.T) {
 func diagnosticLog(t *testing.T, stderr string) string {
 	t.Helper()
 	for line := range strings.SplitSeq(stderr, "\n") {
-		if path, ok := strings.CutPrefix(line, "[proxychains] diagnostic log: "); ok {
-			if filepath.Dir(path) != "/tmp" || !strings.HasPrefix(filepath.Base(path), "proxychains-debug-") {
+		if path, ok := strings.CutPrefix(line, "[pxy] diagnostic log: "); ok {
+			if filepath.Dir(path) != "/tmp" || !strings.HasPrefix(filepath.Base(path), "pxy-debug-") {
 				t.Fatalf("unexpected log path %q", path)
 			}
 			t.Cleanup(func() { os.Remove(path) })
@@ -780,7 +780,7 @@ func TestDebugTracing(t *testing.T) {
 		t.Run(flag, func(t *testing.T) {
 			backend := echo(t)
 			p := mockProxy(t, "socks5", backend, "secret-user", "secret-password", false)
-			path := filepath.Join(t.TempDir(), "proxychains.yaml")
+			path := filepath.Join(t.TempDir(), "pxy.yaml")
 			if err := os.WriteFile(path, []byte("dns: {proxy: true}\nproxies:\n"+
 				proxyLine("socks5", p, "secret-user secret-password")), 0600); err != nil {
 				t.Fatal(err)
@@ -815,7 +815,7 @@ func TestDebugTracing(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, launcher, "-q", "-d", directClient, backend)
-		cmd.Env = append(cleanEnv(), "PROXYCHAINS_SOCKS5_PORT=1", "SECRET_TOKEN=environment-secret")
+		cmd.Env = append(cleanEnv(), "PXY_SOCKS5_PORT=1", "SECRET_TOKEN=environment-secret")
 		var out, stderr strings.Builder
 		cmd.Stdout, cmd.Stderr = &out, &stderr
 		if err := cmd.Run(); err != nil {
@@ -837,7 +837,7 @@ func TestDebugTracing(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, launcher, "-q", "-d", "sh", "-c",
 			`read value; printf '%s:%s\n' "$$" "$value"; exit 17`)
-		cmd.Env = append(cleanEnv(), "PROXYCHAINS_SOCKS5_PORT=1")
+		cmd.Env = append(cleanEnv(), "PXY_SOCKS5_PORT=1")
 		cmd.Stdin = strings.NewReader("stdin-secret\n")
 		out, err := cmd.CombinedOutput()
 		exit, ok := err.(*exec.ExitError)
@@ -855,7 +855,7 @@ func TestDebugTracing(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, launcher, "-q", "-d", "sh", "-c", "kill -TERM $$")
-		cmd.Env = append(cleanEnv(), "PROXYCHAINS_SOCKS5_PORT=1")
+		cmd.Env = append(cleanEnv(), "PXY_SOCKS5_PORT=1")
 		out, err := cmd.CombinedOutput()
 		exit, ok := err.(*exec.ExitError)
 		if !ok || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
@@ -873,7 +873,7 @@ func TestDebugMissingTracer(t *testing.T) {
 		}
 		args = append(args, "/bin/sh", "-c", "exit 0")
 		cmd := exec.Command(launcher, args...)
-		cmd.Env = append(cleanEnv(), "PATH=", "PROXYCHAINS_SOCKS5_PORT=1")
+		cmd.Env = append(cleanEnv(), "PATH=", "PXY_SOCKS5_PORT=1")
 		out, err := cmd.CombinedOutput()
 		if debug {
 			if err == nil || !strings.Contains(strings.ToLower(string(out)), "requires strace") {

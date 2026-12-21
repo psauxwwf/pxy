@@ -16,11 +16,11 @@ import (
 	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 
-	"proxychains/internal/config"
+	"pxy/internal/config"
 )
 
 func TestErrorPreservesPathCase(t *testing.T) {
-	for _, path := range []string{"/home/d6f/.proxychains/proxychains.yaml", "/home/mixedCase/Config.yaml"} {
+	for _, path := range []string{"/home/d6f/.pxy/pxy.yaml", "/home/mixedCase/Config.yaml"} {
 		cmd := rootCmd()
 		var out bytes.Buffer
 		cmd.SetErr(&out)
@@ -100,9 +100,9 @@ func TestHelpAndVersionAliases(t *testing.T) {
 }
 
 func TestWriteConfigAliases(t *testing.T) {
-	t.Setenv("PROXYCHAINS_SOCKS5_PORT", "invalid")
-	t.Setenv("PROXYCHAINS_CONF_FILE", "/nonexistent/config.yaml")
-	t.Setenv("PROXYCHAINS_LIB", "/nonexistent/library.so")
+	t.Setenv("PXY_SOCKS5_PORT", "invalid")
+	t.Setenv("PXY_CONF_FILE", "/nonexistent/config.yaml")
+	t.Setenv("PXY_LIB", "/nonexistent/library.so")
 	for _, flag := range []string{"--write-config", "-w"} {
 		t.Run(flag, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "generated.yaml")

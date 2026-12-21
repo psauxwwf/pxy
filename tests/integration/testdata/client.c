@@ -64,7 +64,7 @@ static void *worker(void *arg) {
 int main(int argc, char **argv) {
 	CHECK(argc == 4);
 	const char *mode = argv[1], *host = argv[2], *port = argv[3];
-	const char *control_socket = getenv("PROXYCHAINS_SOCKET");
+	const char *control_socket = getenv("PXY_SOCKET");
 	printf("socket=%s\n", control_socket ? control_socket : "");
 	fflush(stdout);
 	if (!strcmp(mode, "dns")) {

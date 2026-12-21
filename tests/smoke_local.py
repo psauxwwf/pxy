@@ -35,17 +35,17 @@ sys.stdout.buffer.write(body)
 
 
 def main():
-    launcher = os.environ["PROXYCHAINS_SMOKE_LAUNCHER"]
-    library = os.environ["PROXYCHAINS_SMOKE_LIB"]
+    launcher = os.environ["PXY_SMOKE_LAUNCHER"]
+    library = os.environ["PXY_SMOKE_LIB"]
     curl = shutil.which("curl")
     if not curl:
         raise RuntimeError("curl is required")
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("PROXYCHAINS_") and key != "LD_PRELOAD"
+        if not key.startswith("PXY_") and key != "LD_PRELOAD"
     }
-    env["PROXYCHAINS_LIB"] = library
+    env["PXY_LIB"] = library
     token = secrets.token_hex(24).encode("ascii")
     path = "/" + token.decode("ascii")
     hits = []
@@ -70,7 +70,7 @@ def main():
     with contextlib.ExitStack() as stack:
         temp = Path(
             stack.enter_context(
-                tempfile.TemporaryDirectory(prefix="proxychains-smoke-")
+                tempfile.TemporaryDirectory(prefix="pxy-smoke-")
             )
         )
         dead_proxy = stack.enter_context(
@@ -86,7 +86,7 @@ def main():
         thread.start()
         stack.callback(thread.join)
         stack.callback(server.shutdown)
-        config = temp / "proxychains.yaml"
+        config = temp / "pxy.yaml"
         base = (
             "chain: {mode: strict}\n"
             "dns: {proxy: true}\n"

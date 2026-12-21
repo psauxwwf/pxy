@@ -1,4 +1,4 @@
-module proxychains
+module pxy
 
 go 1.27.0
 
