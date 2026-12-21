@@ -1,0 +1,21 @@
+ARG BASE=debian:13-slim
+FROM ${BASE}
+
+RUN if [ -f /etc/apt/sources.list ] && grep -Eq 'buster|bullseye' /etc/apt/sources.list; then \
+        sed -i \
+            -e 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+            -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
+            -e '/buster-updates/d' \
+            /etc/apt/sources.list \
+        && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99archive; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY src/libpxy.c /src/libpxy.c
+
+RUN install -d /out \
+    && cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -s \
+       -Wl,-soname,libpxy.so.4 -Wl,--build-id=none \
+       /src/libpxy.c -shared -ldl -o /out/libpxy.so.4

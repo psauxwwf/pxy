@@ -11,7 +11,7 @@ in C. The Go runtime is **not** loaded into the target application.
 
 Requirements: Go 1.27+, a C11 compiler, binutils (`strip`, `objcopy`), and
 [Task](https://taskfile.dev). **Linux only.** Other operating systems are not
-supported.
+supported. Docker is required only for `task libs`.
 
 ```sh
 task check
@@ -21,9 +21,18 @@ task build
 
 Outputs in `bin/`:
 
-- `pxy` — static Go launcher and broker.
-- `libpxy.so.4` — native Linux C shim.
+- `pxy` — static Go launcher and broker with all embedded preload shims.
+- `libpxy.so.4` — native Linux C shim for the build host (used by local tests,
+  `task install` and smoke checks).
 - `_pxy` — zsh completion generated from Cobra, not maintained by hand.
+
+The launcher embeds five shims in `internal/shim/libs/debian10` through
+`debian14`, built by `task libs` in matching Debian Docker images (glibc 2.28,
+2.31, 2.36, 2.41 and 2.43 respectively). Debian 14 currently uses
+`debian:forky-slim`; override `DEBIAN14_IMAGE` if a different image is needed.
+The embedded libraries are tracked in the repository, so normal builds do not
+need Docker. Rerun `task libs` after changing `src/libpxy.c` or the image
+versions.
 
 The Taskfile follows the same structure as `pandaxng`: optional `build.env`,
 `GOBIN`/`GO_PACKAGES`/`BIN`/`APP` variables, internal `setup`, and
@@ -39,6 +48,7 @@ not set `GOOS`/`GOARCH` to a different target while compiling the shim with the
 host C compiler.
 
 ```sh
+task libs                            # rebuild embedded Debian 10–14 shims; needs Docker
 task install                         # /usr/local; may require elevated privileges
 task install PREFIX="$HOME/.local"
 task install DESTDIR=/path/to/staging # package staging, not the runtime prefix
@@ -48,20 +58,26 @@ task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
 `task package` and `task release` create an archive with a top-level `pxy/`
-directory containing the installed prefix layout (`/usr/local/bin/pxy`,
-`/usr/local/lib/libpxy.so.4`, `/usr/local/etc/pxy.yaml`, and the zsh completion).
-Extract it into `/` with `--strip-components=1`:
+directory containing `/usr/local/bin/pxy`. Extract it into `/` with
+`--strip-components=1`, then run `pxy setup` once to select and install the
+matching embedded shim:
 
 ```sh
 sudo tar -xzf bin/pxy_linux_amd64.tar.gz -C / --strip-components=1 \
   --no-same-owner --no-overwrite-dir
+sudo pxy setup
 ```
 
-Installation preserves an existing `pxy.yaml`. Task is the supported
-build interface. `task install` installs the generated zsh completion for
-`pxy`; enable zsh's `compinit` to use it. Completion
+`pxy setup` detects the host glibc, writes the newest compatible shim to
+`/usr/local/lib/libpxy.so.4`, creates the standard configuration at
+`/usr/local/etc/pxy.yaml` (mode `0644`, preserving an existing file), and
+installs the zsh completion at `/usr/local/share/zsh/site-functions/_pxy`.
+`task install` still installs the build-host shim and commented example config
+directly; both paths preserve an existing `pxy.yaml`. Task is the supported
+build interface. `task install` and `pxy setup` install the generated zsh
+completion for `pxy`; enable zsh's `compinit` to use it. Completion
 delegates program names and their arguments to zsh, without reserving a
-`completion` subcommand.
+`completion` subcommand; `setup` is the one reserved subcommand name.
 
 Docker Compose builds a glibc-based release archive into `bin/` with the same
 Task tasks, running the container as a non-root user:
@@ -74,6 +90,7 @@ docker compose run --rm --build pxy
 ## Usage
 
 ```sh
+sudo pxy setup
 bin/pxy --write-config pxy.yaml
 bin/pxy --file pxy.yaml curl https://example.com
 bin/pxy -q -f my.yaml ssh user@example.com
@@ -124,8 +141,8 @@ program. The generated configuration uses SOCKS5 `127.0.0.1:1080`; edit `proxies
 to match your setup before launching a client.
 
 [`pxy.yaml`](pxy.yaml) in the repository root is the commented
-example included in installation and archives. Its settings match the generated
-standard configuration, which includes
+example included by `task install`. Its settings match the generated standard
+configuration written by `--write-config` and `pxy setup`, which includes
 direct-network exclusions for `10.0.0.0/8`, `100.76.0.0/16`, `127.0.0.0/8`,
 `172.16.0.0/12` and `192.168.0.0/16`, plus hostname exclusions for `*.ru`
 and `localhost`.
@@ -336,6 +353,9 @@ Traced descendants can keep the tracer/log active after the initial target exits
 - Directly setting `LD_PRELOAD` is no longer sufficient: use the Go launcher
   so a broker exists. Configuration is snapshotted once at launch.
 - Shared-library architecture and libc must match the target application.
+  `pxy setup` selects the embedded shim for the host's glibc (2.28 or newer;
+  Debian 10–14 baselines), but a shim built for a newer glibc will not load on
+  an older one. Non-glibc systems such as musl are not supported by `setup`.
   This rewrite intentionally targets Linux only.
 
 ## Tests

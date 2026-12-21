@@ -69,7 +69,7 @@ func library() (string, error) {
 			return path, nil
 		}
 	}
-	return "", fmt.Errorf("%s not found; run task build or set PXY_LIB", name)
+	return "", fmt.Errorf("%s not found; run pxy setup or set PXY_LIB", name)
 }
 
 func daemon(parent context.Context, socket string) error {

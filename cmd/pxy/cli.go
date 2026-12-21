@@ -85,6 +85,10 @@ func rootCmd() *cobra.Command {
 	// that happen to also be recognized by pxy.
 	root.Flags().SetInterspersed(false)
 	configureCompletion(root)
+	root.AddCommand(setupCmd())
+	// A real subcommand makes Cobra install its default "help" command,
+	// which would shadow a wrapped program named help.
+	root.SetHelpCommand(&cobra.Command{Use: "__pxy_help", Hidden: true, Run: func(*cobra.Command, []string) {}})
 	root.SetVersionTemplate("Pxy {{.Version}} (Go broker / C shim)\n")
 	return root
 }

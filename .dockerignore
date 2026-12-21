@@ -1,6 +1,7 @@
 *.o
 *.so
 *.so.*
+!internal/shim/libs/*/libpxy.so.4
 *.tar.gz
 /bin/
 /certs/

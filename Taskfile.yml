@@ -27,6 +27,13 @@ vars:
     sh: basename "{{.ROOT_DIR}}"
   STAGE: "{{.BIN}}/stage"
   RELEASE_LINUX_ARCHIVE: "{{.BIN}}/{{.REPO_NAME}}_linux_{{.GOARCH}}.tar.gz"
+  SHIM_LIBS_DIR: "{{.ROOT_DIR}}/internal/shim/libs"
+  DEBIAN10_IMAGE: debian:10-slim
+  DEBIAN11_IMAGE: debian:11-slim
+  DEBIAN12_IMAGE: debian:12-slim
+  DEBIAN13_IMAGE: debian:13-slim
+  # Debian 14 (forky) has no debian:14 tag yet.
+  DEBIAN14_IMAGE: debian:forky-slim
   LDFLAGS: "-extldflags '-static' -w -s -buildid="
   GCFLAGS: "all=-dwarf=false -l"
 
@@ -49,6 +56,28 @@ tasks:
       - "{{.GOBIN}} fmt {{.GO_PACKAGES}}"
       - "{{.GOBIN}} fix {{.GO_PACKAGES}}"
       - "{{.CC}} -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c"
+
+  libs:
+    desc: Build embedded C shims for Debian 10 through 14 with Docker
+    dir: "{{.ROOT_DIR}}"
+    preconditions:
+      - sh: command -v docker
+        msg: Docker is required to build the embedded Debian shims.
+    cmds:
+      - |
+        set -eu
+        build_shim() {
+          name=$1
+          image=$2
+          docker build -f Dockerfile.shim --build-arg BASE="$image" -t "pxy-shim:$name" .
+          mkdir -p "{{.SHIM_LIBS_DIR}}/$name"
+          docker run --rm "pxy-shim:$name" cat /out/libpxy.so.4 > "{{.SHIM_LIBS_DIR}}/$name/libpxy.so.4"
+        }
+        build_shim debian10 "{{.DEBIAN10_IMAGE}}"
+        build_shim debian11 "{{.DEBIAN11_IMAGE}}"
+        build_shim debian12 "{{.DEBIAN12_IMAGE}}"
+        build_shim debian13 "{{.DEBIAN13_IMAGE}}"
+        build_shim debian14 "{{.DEBIAN14_IMAGE}}"
 
   test:
     desc: Run Go tests and race tests
@@ -137,7 +166,7 @@ tasks:
       - install -m 644 "{{.BIN}}/_pxy" "{{.DESTDIR}}{{.PREFIX}}/share/zsh/site-functions/_pxy"
 
   package:
-    desc: Create a release archive with a pxy/ prefix for extraction into /
+    desc: Create a release archive with pxy/usr/local/bin/pxy for extraction into /
     dir: "{{.ROOT_DIR}}"
     deps: [build]
     cmds:
@@ -146,11 +175,8 @@ tasks:
         stage="{{.STAGE}}/{{.APP}}"
         rm -rf "{{.STAGE}}"
         trap 'rm -rf "{{.STAGE}}"' EXIT
-        install -d "$stage{{.PREFIX}}/bin" "$stage{{.PREFIX}}/lib" "$stage{{.PREFIX}}/etc" "$stage{{.PREFIX}}/share/zsh/site-functions"
+        install -d "$stage{{.PREFIX}}/bin"
         install -m 755 "{{.APP_BIN}}" "$stage{{.PREFIX}}/bin/{{.APP}}"
-        install -m 644 "{{.BIN}}/{{.LIB}}" "$stage{{.PREFIX}}/lib/{{.LIB}}"
-        install -m 644 pxy.yaml "$stage{{.PREFIX}}/etc/pxy.yaml"
-        install -m 644 "{{.BIN}}/_pxy" "$stage{{.PREFIX}}/share/zsh/site-functions/_pxy"
         tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.STAGE}}" "{{.APP}}"
 
   release:
@@ -161,6 +187,9 @@ tasks:
     preconditions:
       - sh: test -n "{{.VERSION}}"
         msg: Set VERSION to the release tag, for example VERSION=v5.0.0
-    deps: [package]
     cmds:
+      - task: libs
+      - task: package
+        vars:
+          VERSION: "{{.VERSION}}"
       - gh release create "{{.VERSION}}" "{{.RELEASE_LINUX_ARCHIVE}}" --target "$(git rev-parse HEAD)" --generate-notes
