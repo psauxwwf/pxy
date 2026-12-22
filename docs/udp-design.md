@@ -115,7 +115,9 @@ MVP unless separately evaluated:
 This section fixes the state model for a covered IPv4 `SOCK_DGRAM` socket. It
 is a contract for the shim and does not choose the activation moment: early
 activation (at socket creation) and lazy activation (at `connect()`, `bind()`
-or first send) are both valid, decided in Stage 3.
+or first send) are both valid, decided in Stage 3. However, an IPv4 `connect()`
+always exposes validation at the `connect()` call as fixed in 2.2, regardless
+of whether the association was created earlier or is created by that call.
 
 The requested states are two layers:
 
@@ -136,7 +138,7 @@ previous logical state unchanged; it never causes a direct send fallback.
 | --- | --- | --- |
 | Shim state (process memory) | Per-fd entry pointing to a shared socket object: logical state, shadow `bind` address (IP/port), default peer, `O_NONBLOCK`/`FD_CLOEXEC` flags, activation lock, reference count, original-vs-Unix fd identity. | `dup`/`dup2`/`dup3`/`F_DUPFD*` share the object; the entry and object are per-process and are not automatically shared across `fork`. Reused fd numbers get a fresh entry (never match a stale entry). |
 | Kernel fd | Original `AF_INET` `SOCK_DGRAM` fd before activation; after activation the application fd is the Unix `SOCK_SEQPACKET` endpoint obtained from the broker. | Descriptor table and open-file description semantics are kernel-owned and shared across `dup` and `fork`; closing one duplicate does not destroy the object while another reference lives. |
-| Broker association | Broker-side `SOCK_SEQPACKET` peer, association id, optional default destination, SOCKS5 control connection and relay UDP socket, optional direct UDP socket. | Created only on activation. Its lifetime ends on EOF/close of the last application-side endpoint fd (including kernel copies inherited by `fork`) or on broker shutdown; shim memory is never authoritative for broker resources. |
+| Broker association | Broker-side `SOCK_SEQPACKET` peer, association id, mutable optional default destination, SOCKS5 control connection and relay UDP socket, optional direct UDP socket. | Created only on activation. Its lifetime ends on EOF/close of the last application-side endpoint fd (including kernel copies inherited by `fork`) or on broker shutdown; shim memory is never authoritative for broker resources. |
 
 ### State table
 
@@ -144,7 +146,7 @@ previous logical state unchanged; it never causes a direct send fallback.
 | --- | --- | --- | --- | --- |
 | `created` | `socket(AF_INET, SOCK_DGRAM, 0)` | `setsockopt`/`getsockopt`, `fcntl`, `getsockname` (`0.0.0.0:0`), `bind`, `connect`, `sendto`, `sendmsg`, `recvfrom`, `recvmsg`, `dup*`, `close`. `send`/`write` without a destination fails. | Shim entry with no bind/peer and no association; original IPv4 kernel fd. | Calls are native/libc or shim-handled. `send`/`write` on unconnected socket returns `EDESTADDRREQ`. No broker error is possible before activation. |
 | `bound` | Successful `bind()` (support and exact semantics fixed in 2.4). | All `created` calls; `getsockname()` returns the recorded local address; send/receive as unconnected. | Shim records shadow local IP/port; kernel fd still owns the real descriptor (or the association if already activated). | `bind` failure (e.g. `EADDRINUSE`, `EADDRNOTAVAIL`, `EINVAL`, or explicit unsupported error) leaves state `created`. Cannot report a fake successful bind if it cannot be honored. |
-| `connected` | Successful `connect()` with IPv4 peer (details in 2.2). | `send`, `recv`, `read`, `write`, `sendmsg`/`recvmsg`, plus `sendto`/`recvfrom` according to 2.7; `getpeername()` returns the default peer; `connect(AF_UNSPEC)` disconnects. | Shim records default peer; association if activated stores the default destination; kernel fd is original or Unix endpoint. | Activation or proxy failure at this transition returns the agreed error (broker/RPC failure currently `ECONNREFUSED`; final mapping in Stage 5) and leaves `created`/`bound`. Re-connect to another peer follows 2.2. |
+| `connected` | Successful `connect()` with IPv4 peer (details in 2.2). | `send`, `recv`, `read`, `write`, `sendmsg`/`recvmsg`, plus `sendto`/`recvfrom` according to 2.7; `getpeername()` returns the default peer; `connect(AF_UNSPEC)` disconnects. | Shim records default peer; association if activated stores the default destination; kernel fd is original or Unix endpoint. | Argument, validation, activation or proxy failure at this transition returns the agreed error (broker/RPC failure currently `ECONNREFUSED`; final mapping in Stage 5) and leaves the previous state and peer unchanged. Re-connect validates the candidate before committing a new peer and reuses a live association (2.2). |
 | `disconnected` | `connect(AF_UNSPEC)` from `connected` (details in 2.3). | Same as `bound`/unconnected: `sendto`, `recvfrom`, `sendmsg`/`recvmsg`, `bind` if allowed, reconnect. `send`/`write` returns `EDESTADDRREQ`; `getpeername` returns `ENOTCONN`. | Shim default peer cleared; existing association may be retained or recreated per 2.3, but its owner remains the broker. | `connect(AF_UNSPEC)` succeeds even when a previous peer existed; no direct fallback. Failed calls do not invent a peer. |
 | `activated` | Successful broker association from any non-closed state (timing per Stage 3). Logical bind/peer attributes are preserved. | All operations covered by the Stage 2 API matrix route through the shim and Unix `SOCK_SEQPACKET` frames; `poll`/`select`/`epoll`, `dup`, `close` according to 2.9/Stage 13. Unsupported options/calls fail explicitly rather than silently claiming success. | Shim owns routing state and frame format; broker association owns relay/direct sockets and lifecycle; kernel owns the replaced Unix fd and its flags. | Activation failure leaves prior state unchanged and returns an error (no direct bypass). After successful activation, datagram delivery errors may be asynchronous (Stage 5); unknown/unsupported configuration returns an explicit error where observable. |
 | `closed` | Successful `close()` of the last reference to the socket object (or process exit). | None on this descriptor: subsequent calls return `EBADF`. A new socket reusing the fd number starts at `created`. | Shim entry removed; kernel fd closed; if this was the last inherited/duplicated endpoint, broker association closes and releases relay/direct fds and goroutines. | `close` itself returns 0; double close on a reused fd must not touch the old object. Broker teardown is asynchronous and not reported as a data error. |
@@ -154,12 +156,116 @@ previous logical state unchanged; it never causes a direct send fallback.
 | Transition | Trigger | Side effects | On failure |
 | --- | --- | --- | --- |
 | `created` → `bound` | `bind()` | Validate/record local address per 2.4; no association required. | Stay `created`, return libc/errno. |
-| `created`/`bound` → `connected` | `connect(IPv4)` | Store default peer; activate if the chosen strategy does so. | Stay in previous state, return activation/argument error. |
+| `created`/`bound` → `connected` | `connect(IPv4)` | Validate candidate, commit default peer and ensure the association/relay is ready per 2.2. | Stay in previous state with no peer, return argument/validation/activation error. |
+| `connected` → `connected` | `connect(IPv4)` (same or another peer) | Validate candidate first; same peer is idempotent, another peer atomically replaces the default peer; reuse the live association per 2.2. | Stay `connected` with the previous peer and association. |
 | `connected` → `disconnected` | `connect(AF_UNSPEC)` | Clear default peer; retain association only per 2.3. | Stay `connected` if call fails. |
-| `disconnected` → `connected` | `connect(IPv4)` | Store new default peer. | Stay `disconnected`, return error. |
+| `disconnected` → `connected` | `connect(IPv4)` | Validate candidate, commit new default peer and ensure association/relay per 2.2. | Stay `disconnected` with no peer, return error. |
 | any non-closed state → `activated` | Activation hook (early or first covered send/connect per Stage 3) | Request `ConnectUDP`, receive broker fd, replace application fd preserving flags; logical state preserved. | Previous state unchanged; covered call returns error; original fd remains owned by shim. |
 | `bound`/`activated` → `activated` with new bind | `bind()` if supported after activation | Update shadow bind/local address; broker association may need update per 2.4. | Previous bind retained, return error. |
 | any non-closed state → `closed` | Last `close()`/process exit | Remove shim entry; close kernel fd; broker sees EOF on last copy and tears down association. | Closed descriptor yields `EBADF` on later ops; no direct fallback. |
+
+### `connect()` with an IPv4 destination (2.2)
+
+This applies to `connect(fd, addr, len)` on a covered `AF_INET`/`SOCK_DGRAM`
+socket when `addr->sa_family == AF_INET`, from `created`, `bound`,
+`disconnected` or `connected`. `AF_UNSPEC` disconnect is defined in 2.3;
+non-IPv4 families and non-datagram sockets keep the existing libc path
+unchanged.
+
+**Arguments and edge cases**
+
+- The shim requires `addr != NULL` and `len >= sizeof(struct sockaddr_in)`;
+  trailing bytes beyond the structure are ignored. Null or short addresses are
+  delegated to libc so the native error is preserved and no state changes.
+- `sin_port == 0` is rejected with `EINVAL` before validation or peer update.
+  Zero port is the Stage 4 "no destination" sentinel in the broker request;
+  rejecting it explicitly avoids recording a peer that cannot be relayed. This
+  is a documented deviation from Linux's permissive/odd zero-port behavior.
+- `sin_addr == 0.0.0.0` is passed to the broker as an ordinary IPv4 address
+  under the normal `destination()` rules; it is not implicitly rewritten to
+  loopback. Multicast, broadcast and other special addresses follow 2.8.
+- IPv6 (`AF_INET6`) is not covered and is not translated into IPv4.
+
+**When the peer is committed and validation happens**
+
+`connect(IPv4)` uses a candidate peer and commits it only after broker
+validation succeeds:
+
+1. Check the arguments above.
+2. If the socket is not activated, request activation (`ConnectUDP`) with the
+   candidate peer; if it is already activated, ask the broker to validate the
+   candidate and prepare the association for it without changing the old
+   default yet.
+3. The broker validates `destination()` for the candidate (including unknown
+   synthetic DNS addresses, a zero port produced by `DNAT`, and routing) and,
+   when the candidate is proxied, validates that the configuration is a single
+   SOCKS5 proxy and ensures a live relay, performing `UDP ASSOCIATE` if the
+   association has no live relay yet. A direct candidate needs broker routing
+   validation only, not a proxy handshake.
+4. Only after the whole check succeeds does the shim commit the default peer
+   in the socket object and the broker association, adopt a newly received fd
+   if activation happened, and return `0`.
+
+Broker availability, configuration of a proxied destination, routing and the
+initial proxy `UDP ASSOCIATE` are therefore checked synchronously at a covered
+IPv4 `connect()`, even if activation is lazy at `connect()` and even on an
+early-activated socket whose association was created without a peer. A live
+relay is not re-probed or recreated on every subsequent send. For an
+unconnected socket with no default destination, these checks still wait for
+activation/first send as described in Stage 1.
+
+Validation is limited to the pxy layer: broker reachability, supported
+configuration for a proxied candidate, route resolution and relay setup. No
+probe datagram is sent to the remote destination, so a successful `connect()`
+is still a "lucky connect": it does not prove that the remote host or service
+is reachable. ICMP/relay loss and remote failures remain asynchronous
+(Stage 5), though a later send/receive may observe them.
+
+On any failure, the previous logical state, committed peer and existing
+association are left unchanged; a newly created association/fd is discarded,
+the application's original fd is retained, and there is no direct fallback.
+The current error for broker/RPC/proxy failure is `ECONNREFUSED`, with the
+final mapping fixed in Stage 5; invalid arguments use the libc `errno` above.
+From `created`/`bound`/`disconnected` the socket stays in that state; from
+`connected` the old peer remains in use.
+
+**Repeated `connect()` and association reuse**
+
+A healthy live association is reused for all repeated IPv4 connects on the
+same socket. Changing the peer does not create a new `SOCK_SEQPACKET`
+socketpair and does not force a new `UDP ASSOCIATE`: one SOCKS5 UDP relay can
+serve multiple destinations through the per-datagram destination header, and
+the direct route can reuse its association sockets. The broker updates or
+represents the candidate default through the control exchange chosen in
+Stage 4 without recreating the association.
+
+- **Same peer:** idempotent success. The peer is not changed, no new relay or
+  `UDP ASSOCIATE` is performed, and queued datagrams/descriptor flags are
+  untouched. If the association has already failed, the Stage 6.8 failure
+  policy applies instead of pretending it is a fresh healthy association.
+- **Different peer:** the candidate is validated first under the old peer;
+  on success the new peer is committed atomically and is what `getpeername()`
+  reports afterwards, while the live association/relay is retained. Switching
+  between direct and proxied candidates is allowed when the configuration
+  supports it and lazily ensures the needed relay/direct socket. On validation
+  failure the old peer and association remain usable and the call returns an
+  error.
+- **Dead association:** if the previous association/relay has failed, a
+  repeated `connect()` follows the recovery policy fixed in Stage 6.8 (error
+  or bounded recreation). It never silently falls back to direct networking;
+  failure leaves the last committed peer unchanged.
+
+**Nonblocking sockets and concurrency**
+
+On Linux, a UDP `connect()` usually returns immediately and does not use
+`EINPROGRESS`. The shim preserves that observable result: on a covered socket
+with `O_NONBLOCK` set, `connect(IPv4)` still performs the synchronous broker
+validation/activation above and returns `0` or an error, not `EINPROGRESS`.
+It may therefore block up to the configured broker/proxy timeouts like the
+existing proxied TCP `connect()`. `O_NONBLOCK` and `FD_CLOEXEC` are preserved
+across fd replacement, and all later I/O remains nonblocking. Concurrent
+`connect()`/send/close calls are serialized per socket so fd replacement and
+peer commit are observed atomically, as detailed in 2.9.
 
 Unsupported calls in any state use the explicit error chosen in the Stage 2 API
 matrix (2.8), and event-loop/fd-sharing restrictions are fixed in 2.9.
