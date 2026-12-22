@@ -622,5 +622,132 @@ test covers bind + later-send: after `bind()`, the client sends or connects,
 then receives and verifies the reply through the mock proxy. Tests are added in
 the integration stage; no failing test is added in Stage 2.
 
+### Connected UDP filtering, explicit destinations and re-connect (2.7)
+
+This section fixes the application-visible behavior of a connected covered
+`AF_INET`/`SOCK_DGRAM` socket and its relation to peer filtering, explicit
+`sendto()` destinations and source addresses. It applies while logical state is
+`connected` (2.2) and is cleared by `connect(AF_UNSPEC)` (2.3).
+
+**Peer filtering**
+
+- A connected socket has one committed default peer (`struct sockaddr_in`,
+  IPv4 address and port). While `connected`, only datagrams whose logical source
+  matches that peer are delivered to the application. Matching is by both IPv4
+  address and port, not only by IP address.
+- Non-matching datagrams are discarded at admission, like Linux connected UDP:
+  they are not queued and produce no error for the application. A subsequent
+  `recv`/`recvfrom`/`recvmsg`/`read`/`readv` therefore blocks, times out,
+  returns `EAGAIN`/`EWOULDBLOCK` when nonblocking, or sees no `POLLIN` readiness
+  as if no datagram had arrived. This applies equally to `MSG_PEEK` and
+  `MSG_TRUNC` reads.
+- Datagrams already admitted to the application receive queue before a filter
+  change (disconnect or re-connect) remain readable and keep their captured
+  source address, consistent with the queued-datagram rule in 2.3. Filtering is
+  applied to newly arriving datagrams; it does not retroactively remove queued
+  ones.
+- Route-specific matching:
+  - **Direct route:** the actual sender address/port of the datagram received
+    on the broker's direct UDP socket must match the committed peer.
+  - **Proxied IPv4 peer:** the SOCKS5 UDP reply header supplies the remote
+    source IPv4 and port; this mapped source (`struct sockaddr_in`, see 9.7)
+    must match the committed peer. The relay's own transport source is checked
+    separately per 9.6.
+  - **Proxied synthetic DNS peer:** when `connect()` used a synthetic IPv4
+    produced by pxy DNS, the committed peer is that synthetic address, but
+    SOCKS5 UDP has no request/response correlation and the relay normally
+    reports the remote host's real IPv4 in the reply header, which need not
+    equal the synthetic address. Requiring equality with the synthetic peer
+    would drop all legitimate replies. The chosen contract is therefore: a
+    proxied reply is accepted for a synthetic-DNS connected peer when its
+    mapped source port equals the committed peer port (and, when the header
+    carries a hostname, that hostname/port identity matches the association's
+    destination); otherwise a reply from the association's relay is accepted
+    as the peer's reply. `recvfrom` reports the real mapped source IPv4/port
+    (never rewritten to the synthetic address, as fixed in 9.7), while
+    `getpeername()` continues to report the committed synthetic peer.
+  - **Documented limitation:** for a synthetic-DNS connected peer, a reply from
+    a different real IPv4 with the same port cannot be distinguished from a
+    legitimate peer reply without SOCKS5 request correlation. Non-matching
+    ports are still filtered. For literal IPv4 peers (direct or proxied) the
+    filter is exact on both address and port.
+
+**`sendto()` with an explicit destination and re-connect**
+
+- On a connected socket, `sendto()`/`sendmsg()` with an explicit IPv4
+  destination is a **temporary per-datagram override**, not an error: it
+  succeeds (no `EISCONN`), sends only that datagram to the explicit destination
+  using normal routing, and returns the user payload length. It does not
+  change the committed peer, `getpeername()`, the connected filter, the live
+  association, queued datagrams or subsequent sends. The next `send`/`write`,
+  `sendto` with a null destination or `sendmsg` without `msg_name` uses the
+  default peer again. `sendto(fd, buf, len, flags, NULL, 0)` on a connected
+  socket is accepted and uses the default peer (as on Linux); on a
+  no-peer/disconnected socket it returns `EDESTADDRREQ` (2.3).
+- Because the filter remains tied to the committed peer, a reply from the
+  temporary explicit destination is delivered only if it matches the
+  committed peer (or the synthetic-DNS rule above); otherwise it is filtered
+  out. A connected application that wants replies from another destination
+  must re-connect that socket (or use an unconnected socket).
+- Repeated `connect(IPv4)` to the same or a different peer follows 2.2:
+  `connect()` succeeds (no `EISCONN`/`EALREADY`), validates the candidate first,
+  atomically replaces the committed peer and filter, and reuses the live
+  association/relay. After a successful re-connect, sends go to the new peer,
+  `getpeername()` reports the new peer, and datagrams from the old peer are
+  filtered out. On validation failure the old peer and filter remain in effect.
+- After `connect(AF_UNSPEC)` (2.3), the peer and filter are cleared:
+  `getpeername()` fails with `ENOTCONN`, `send`/`write` and null-destination
+  `sendto` fail with `EDESTADDRREQ`, explicit-destination `sendto` succeeds, and
+  `recvfrom` accepts datagrams from any source and reports the actual mapped
+  source. This matches Linux, except that the shadow local bind/port is
+  preserved by 2.3/2.4/2.5 instead of being cleared as on Linux. Invalid
+  address arguments keep their libc errors and do not change the peer or
+  filter; broker/proxy failures during connect retain the Stage 5 error
+  mapping (`ECONNREFUSED` currently) and leave the old peer intact.
+
+**`recvfrom()` source reporting**
+
+- On a successful connected receive, the source address returned through
+  `recvfrom`/`recvmsg`/`msg_name` is the accepted datagram's mapped source
+  (`struct sockaddr_in`, length `sizeof(struct sockaddr_in)`): normally equal to
+  the committed IPv4 peer; for a synthetic-DNS peer it is the actual real
+  source IPv4 returned by the relay per 9.7. `recv`/`read` ignore the source.
+  For an unconnected/disconnected socket the actual source is reported without
+  filtering, using the same 9.7 mapping rules. Short-buffer, `MSG_PEEK`,
+  `MSG_TRUNC`, `MSG_DONTWAIT` and zero-length behavior are fixed in 11.7; the
+  filter and source rules above apply unchanged to them.
+
+**Linux experiment evidence**
+
+A temporary C program at `/tmp/opencode/udp_connected_exp.c` (not added to the
+repository) was compiled and run on Linux 7.3.9-200.fc44.x86_64 over loopback
+UDP with three peers A, B and C (distinct ports) and nonblocking `poll()` checks.
+Observed results:
+
+1. Connected to A, `sendto(s, "to-B", 4, 0, B, sizeof B)` returned `4`
+   (`errno=0`); B received `"to-B"` from the socket's local port, A received
+   nothing within a 100 ms poll, and `getpeername()` still returned A. A
+   subsequent `send()` went to A and `sendto(s, "nullto", 6, 0, NULL, 0)`
+   returned `6` and was delivered to A.
+2. With the socket connected to A, a datagram sent to its local port from C
+   (same loopback IP, different port) produced a 150 ms poll timeout and
+   nonblocking `recvfrom()` returned `-1` with `errno=11` (`EAGAIN`). A datagram
+   from A was then received (`6` bytes) with source A confirmed by `recvfrom()`.
+3. `connect()` to B on the same socket returned `0`; `getpeername()` became B,
+   the next `send()` arrived at B, and A saw nothing within 100 ms.
+4. `connect(AF_UNSPEC)` returned `0`. `getpeername()` returned `-1` with
+   `errno=107` (`ENOTCONN`); `send()` returned `-1` with `errno=89`
+   (`EDESTADDRREQ`); `sendto(A)` returned `8` successfully. Linux cleared the
+   local port (`getsockname()` showed `0.0.0.0:0` before the send and a fresh
+   ephemeral port after it); afterwards datagrams from both A and B were
+   accepted with their respective sources. This confirms the disconnect
+   contract of 2.3 and makes the preserved shadow port a documented pxy
+   deviation.
+5. On a connected socket, a 10-byte datagram read with a full buffer and
+   `MSG_PEEK` returned `10` without consuming it; `recvfrom()` with a 4-byte
+   buffer and `MSG_TRUNC` returned `10` (full datagram length); a 4-byte
+   receive without flags returned `4` and discarded the remainder (the next
+   `MSG_DONTWAIT` receive returned `-1`/`errno=11`).
+
 Unsupported calls in any state use the explicit error chosen in the Stage 2 API
 matrix (2.8), and event-loop/fd-sharing restrictions are fixed in 2.9.
