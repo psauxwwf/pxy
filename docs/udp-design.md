@@ -751,3 +751,70 @@ Observed results:
 
 Unsupported calls in any state use the explicit error chosen in the Stage 2 API
 matrix (2.8), and event-loop/fd-sharing restrictions are fixed in 2.9.
+
+## Stage 2 API, flag and socket-option matrix (2.8)
+
+This matrix covers `AF_INET` `SOCK_DGRAM` sockets created through the shim.
+Non-datagram sockets, non-IPv4 families and non-socket descriptors keep the
+existing libc/native path unchanged. Status meanings: **Supported** (implemented
+by the shim/broker contract), **Emulated** (answered/routed from shim or broker
+state rather than the replaced Unix fd), **Error** (explicit errno, never a
+silent direct path), **Deferred** (outside MVP, intercepted where possible).
+No covered operation may silently bypass the association. Planned test numbers
+refer to the detailed checklist in `TODO.md`.
+
+### Functions
+
+| Function | Status | Expected result | Planned test | Limitation |
+| --- | --- | --- | --- | --- |
+| `socket(AF_INET, SOCK_DGRAM, ...)` | Supported | Covered socket created with logical state `created`; protocol `0` or `IPPROTO_UDP`. Other families/types/protocols native. | 15.5–15.7, 16.7 | IPv6 and non-UDP sockets uncovered. |
+| `connect(IPv4)` / `connect(AF_UNSPEC)` | Supported | IPv4 commits default peer after synchronous validation/activation (2.2); `AF_UNSPEC` disconnects locally without broker RPC (2.3). Errors leave prior state/peer unchanged. Non-IPv4/non-UDP native. | 15.5, 15.6, 16.1–16.4 | Lucky connect; no probe packet; zero port `EINVAL` deviation; IPv6 native. |
+| `sendto` / `recvfrom` | Supported | Explicit destination routes per datagram; null destination uses default peer (`EDESTADDRREQ` if none). Connected explicit `sendto` is temporary override (2.7). `recvfrom` reports mapped source and source length per 9.7. | 15.6, 15.7, 16.2, 16.3 | Source mapping/connected filter limitations from 2.7 and 9.7; remote errors may be asynchronous. |
+| `send` / `recv` | Supported | On connected socket use default peer/filter; on no-peer socket `send`/`write` fails `EDESTADDRREQ`, `recv` waits for any accepted datagram. Datagram boundaries preserved. | 15.5, 16.7 | No destination/source argument; no peer means no implicit target. |
+| `sendmsg` / `recvmsg` | Supported | Scatter/gather over `msg_iov`, `msg_name`/`msg_namelen` and `msg_flags` as in `sendto`/`recvfrom`; zero-length datagrams and empty iovecs supported. | 15.7, 11.5 | Ancillary data limited (below); invalid/oversized `msg_iov` returns native errors; `msg_control` rules below. |
+| `read` / `write` | Emulated | On covered connected UDP fds behave as `recv`/`send` without addresses; other fds (files, pipes, Unix RPC) untouched. Unconnected/no-peer `write` -> `EDESTADDRREQ`. | 15.5, 16.6 | Only shim-covered connected UDP fds; no source/destination reporting. |
+| `readv` / `writev` | Emulated | Gathered/scattered equivalent of `recvmsg`/`sendmsg` on covered UDP fds; datagram boundaries preserved; other fds untouched. | 15.7 | No `msg_name`/flags/ancillary; zero-iovec rules follow Linux. |
+| `getsockname` | Emulated | Returns shadow local `AF_INET` address: `0.0.0.0:0` before bind, recorded/auto-bound value afterwards, preserved across connect/disconnect (2.4/2.5); copies/truncates per Linux and reports 16 bytes. | 12.1, 16.6 | Never reports the Unix fd; wildcard `0.0.0.0` rather than route-selected IP; not remotely reachable endpoint. |
+| `getpeername` | Emulated | Returns committed `sockaddr_in` while connected; `ENOTCONN` with buffer unchanged when no peer, including after `AF_UNSPEC`. | 12.1, 16.6 | Never reads Unix peer; synthetic DNS peer reports committed synthetic address, not reply's real IP. |
+| `getsockopt` / `setsockopt` | Emulated | Listed options below supported/emulated; unsupported `SOL_SOCKET`/`IPPROTO_IP` option names return `ENOPROTOOPT` without state change. | 12.2, 12.3, 16.7 | Only explicit matrix supported; no fake success for ignored options; ancillary options unsupported. |
+| `bind` | Emulated | Local-only validation + shadow bind + kernel reservation; port 0 obtains real ephemeral port; `EADDRINUSE`/`EADDRNOTAVAIL`/argument errors per 2.4. | 12.3, 16.6 | Repeat or post-disconnect `bind` returns `EINVAL` deviation; local bind not sender address; bind-only sockets excluded (2.6). |
+| `close` | Supported | Closes kernel fd and removes shim entry; last reference closes reservation and broker association asynchronously via EOF; single `close` returns 0. | 12.5, 16.6 | Double close on reused fd is new object; broker teardown not reported as data error. |
+| `dup` / `dup2` / `dup3` / `fcntl(F_DUPFD*)` | Emulated | Descriptors share one socket object/state and refcount; fd replacement and `FD_CLOEXEC` follow Linux; closing one copy keeps object/association alive. | 12.4, 16.6 | Shared state is per-process shim memory; fork/exec and kernel epoll identity details fixed in 2.9. |
+| `poll` / `select` / `epoll` | Supported | Readiness reflects application-side datagrams queued on the current endpoint; nonblocking and timeouts honored. `poll`/`select` work across activation; `epoll` uses current fd identity. | 13.1–13.4, 16.7 | Pre-activation `epoll` registration on the original fd is not inherited by the replacement fd; re-add needed after activation (2.9, 3.3). Direct `io_uring` uncovered. |
+| `sendmmsg` / `recvmmsg` | Deferred | Intercepted on covered UDP fds and fail explicitly with `ENOSYS` so there is no direct bypass; multiple datagrams not supported in MVP. | 13.5, 13.6, 15.9 | Vector batching/partial success not implemented; decision/positive support deferred to 13.5. |
+| `shutdown` | Error | On covered UDP fd returns `EOPNOTSUPP`; does not forward `shutdown` to the Unix endpoint, peer/filter/association stay unchanged. | 13.6, 16.7 | Linux connected-UDP shutdown semantics emulated only as explicit error; apps relying on it unsupported. |
+| `socket` | Supported | See `socket(AF_INET, SOCK_DGRAM, ...)` above; created sockets are covered immediately or on first activation per Stage 3. | 15.5–15.7 | Same as above. |
+
+### Flags and ancillary data
+
+| Feature | Status | Expected result | Planned test | Limitation |
+| --- | --- | --- | --- | --- |
+| `MSG_PEEK` | Supported | `recv*` returns next datagram without consuming it; subsequent receive returns same data/source; short buffer/`MSG_TRUNC` combinations follow Linux. | 11.7, 15.7 | Queued frame remains in shim/endpoint queue; connected filter still applies on admission (2.7). |
+| `MSG_TRUNC` | Supported | Receive with short buffer returns full datagram length while copying prefix; `recvmsg` sets `MSG_TRUNC` in `msg_flags` when truncated. Send-side ignored as Linux. | 11.7, 15.7, 16.7 | Data beyond user buffer discarded as in Linux; no partial-datagram reassembly. |
+| `MSG_DONTWAIT` | Supported | Per-call nonblocking receive/send returning `EAGAIN`/`EWOULDBLOCK` when no datagram/not ready, independent of `O_NONBLOCK`. | 11.7, 13.1, 15.7 | Only waits on application-side queue; broker/relay errors remain asynchronous. |
+| `MSG_WAITALL` | Supported | Accepted on receive; ignored for datagram sockets, returning one datagram without coalescing or waiting for full buffer. | 11.7, 15.7 | No stream-style fill; other flags may still reject. |
+| `MSG_NOSIGNAL` | Supported | Accepted on send; suppresses `SIGPIPE` for closed peer/endpoint failure as Linux; no effect on datagram framing. | 11.7, 15.7 | Does not make relay delivery synchronous or error-reported. |
+| Other flags | Error | Any flag outside the above supported set on a covered call returns `EOPNOTSUPP` rather than being silently dropped; `MSG_CMSG_CLOEXEC` accepted/ignored because no cmsgs are produced. | 11.8, 13.6 | `MSG_OOB`/`MSG_DONTROUTE`/`MSG_EOR` and vendor flags unsupported; no silent stripping. |
+| Ancillary data (`msg_control`, cmsgs) | Error/Limited | `sendmsg` with non-empty `msg_control` returns `EOPNOTSUPP`; `recvmsg` always returns `msg_controllen = 0` and no cmsgs; `IP_PKTINFO`/`IP_RECVORIGDSTADDR`/`SO_TIMESTAMP` etc. unsupported. | 11.8, 15.7 | No per-datagram TTL/TOS/pktinfo/credentials/timestamps; empty control buffer accepted; no `MSG_CTRUNC`. |
+
+### Socket options
+
+| Option | Status | Expected result | Planned test | Limitation |
+| --- | --- | --- | --- | --- |
+| `SO_RCVTIMEO` | Emulated | Stored in socket object and applied to application endpoint across activation; receive timeout returns `EAGAIN`/`EWOULDBLOCK`; `getsockopt` returns configured value. | 12.2, 15.7, 16.7 | Does not bound broker/relay network delay, `connect()` validation (uses configured timeouts) or absent relay beyond local queue. |
+| `SO_SNDTIMEO` | Emulated | Stored/applied to application endpoint send across activation; bounds local send, `getsockopt` returns value. | 12.2, 16.7 | Successful local frame write does not acknowledge SOCKS5 relay delivery; remote errors asynchronous (Stage 5). |
+| `SO_ERROR` | Emulated | Returns and clears shim-recorded pending socket error; `0` when none; no Unix-endpoint error leakage. | 12.2, 16.7 | Broker/relay/RPC failures may be logged/lost asynchronously until Stage 5; no guaranteed ICMP/remote error mapping. |
+| `SO_TYPE` | Emulated | Returns `SOCK_DGRAM` even after fd is replaced by Unix `SOCK_SEQPACKET`. | 12.2, 16.6 | Answered from shim logical state; underlying kernel endpoint type differs. |
+| `SO_DOMAIN` | Emulated | Returns `AF_INET` on covered UDP socket before and after activation. | 12.2, 16.6 | Same as `SO_TYPE`; never exposes `AF_UNIX`. |
+| `SO_PROTOCOL` | Emulated | Returns `IPPROTO_UDP` (`17`) before and after activation. | 12.2, 16.6 | Same as `SO_TYPE`; never exposes Unix protocol. |
+| `SO_REUSEADDR` / `SO_REUSEPORT` | Supported | Applied to the AF_INET socket that holds the local bind/reservation so kernel port reuse semantics are preserved per 2.4; readable back via `getsockopt`. | 12.3, 16.6 | Affects local port reservation only; never changes broker relay/direct source port or `UDP ASSOCIATE` endpoint. |
+| `SO_BROADCAST` | Emulated | Tracked on socket; required to send to broadcast address (`EACCES` without it); broker enables broadcast on its direct UDP socket. | 12.3, 16.3 | Proxied broadcast delivery depends on SOCKS5 relay; not guaranteed. |
+| `SO_RCVBUF` / `SO_SNDBUF` | Emulated/Limited | `setsockopt`/`getsockopt` delegated to current application endpoint kernel socket; values reflect kernel adjustment for local queue. | 12.2, 12.3 | Does not size broker queues or relay/network buffering; max payload still bounded by frame/MTU limits (Stage 3/9). |
+| `IP_*` options (`IP_TTL`, `IP_TOS`, `IP_PKTINFO`, `IP_MTU_DISCOVER`, ...) | Error | `getsockopt`/`setsockopt(IPPROTO_IP, ...)` on covered UDP fd return `ENOPROTOOPT`; no silent acceptance or fake value. | 12.3, 16.7 | Per-datagram/end-to-end IP controls not implemented in MVP frame; cannot be honored through relay. |
+| Multicast options (`IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IP_MULTICAST_IF`, `IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP`) | Error | Same `ENOPROTOOPT` explicit error; multicast destination IPv4 address may still be sent as an ordinary per-datagram destination via normal route rules. | 12.3, 16.3 | No group membership, multicast receive, interface selection or multicast TTL/loop control in MVP. |
+| Other options (`SOL_SOCKET`, `IPPROTO_IP`, others) | Error | Unlisted option names return `ENOPROTOOPT` (or native `EINVAL` for malformed optlen) without changing state. | 12.3, 16.7 | No silent no-op; options added later must be documented and tested before claiming support. |
+
+Limitations inherited from earlier decisions remain: `LD_PRELOAD` interception,
+`fork`/`exec` behavior (2.9), event-loop registration identity (2.9), synthetic
+DNS reply source mapping (9.7), asynchronous broker/relay error signaling
+(Stage 5) and IPv6/direct-syscall/`io_uring` non-coverage.
