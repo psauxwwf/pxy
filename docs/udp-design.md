@@ -43,10 +43,12 @@ It is preserved as-is:
   `read`/`write`) and unconnected UDP (`sendto`/`recvfrom`,
   `sendmsg`/`recvmsg`) to one or more destinations, including request/response
   exchanges.
-- Server scenarios: applications that bind an IPv4 UDP socket and exchange
-  datagrams with peers, including receiving requests on a bound port and
-  replying to them. Exact `bind()` and local-port semantics, including sockets
-  that only bind and wait without an outgoing datagram, are fixed in Stage 2.
+- Server-like scenarios: applications that bind an IPv4 UDP socket and then
+  later connect or send (bind + later-send), and receive replies to those
+  datagrams on the same association. Sockets that only call `bind()` and wait
+  for unsolicited incoming packets without any outgoing datagram are excluded
+  from the MVP (2.6). Exact `bind()` and local-port semantics are fixed in
+  Stage 2.
 - Existing routing rules (`localnet`, `localname`, `/etc/hosts`, `DNAT` and
   remote DNS mappings) remain part of the design. Direct destinations are
   normal rule-based exceptions, not a fallback for proxied traffic.
@@ -476,10 +478,10 @@ path unchanged.
   replies arrive at the broker's direct socket. The remote peer sees the relay/
   broker source address and port, which need not match the local bind.
 - A socket that only calls `bind()` and waits for incoming packets has a
-  successful local bind but no association yet; whether such receive-only
-  server sockets are in the MVP or excluded is decided in 2.6. Bind itself
-  guarantees only local validation and port reservation, never a proxy
-  association.
+  successful local bind but no association; such pure bind-and-wait sockets
+  are excluded from the MVP (2.6). Bind itself guarantees only local validation
+  and port reservation, never a proxy association or a remotely reachable
+  listening endpoint.
 - Each bound activated socket keeps one additional hidden kernel descriptor
   for port reservation. Failure to allocate it is reported as the bind/activation
   error (`EMFILE`/`ENFILE`/`ENOMEM`) rather than silently dropping the
@@ -566,6 +568,59 @@ zero padding) and never invents an address or port.
   `*addrlen == sizeof(struct sockaddr_in)`. Null `addr` or null `addrlen`
   fails with `EFAULT`, and a closed fd fails with `EBADF`, without returning
   Unix-socket data.
+
+### Bind-only sockets (2.6)
+
+Pure bind-and-wait receive-only UDP sockets are **excluded from the MVP**.
+The distinction is:
+
+- **Supported — bind + later-send:** the application calls `bind()` (a local
+  reservation per 2.4) and later calls `connect()` or sends a datagram
+  (`send`/`sendto`/`sendmsg`) on the same socket. That operation activates the
+  association; replies to the outgoing datagram return over the association and
+  are delivered to the application (with the source mapping of 9.7). The local
+  bind remains a shadow/reservation and `getsockname()` value, not the network
+  receive endpoint (2.4, 2.5).
+- **Unsupported — bind and wait only:** the application calls `bind()` and then
+  waits in `recvfrom`/`recvmsg` for packets from a remote peer without ever
+  calling `connect()` or sending an outgoing datagram. There is no guarantee
+  that the peer's datagrams are delivered.
+
+**Why a transparent bind-only inbound socket is not reliable over a single
+SOCKS5 UDP association:**
+
+- `bind()` is a local operation and never requires activation (2.4), so a
+  bind-only socket may have no association at all. Even if activation happens
+  earlier, no destination has been supplied and no relay has been contacted.
+- `UDP ASSOCIATE` establishes a client-to-relay association. The relay forwards
+  inbound datagrams to the client endpoint known to or registered with that
+  association; SOCKS5 has no operation by which a client publishes an arbitrary
+  local `bind()` IP/port as a listening endpoint for unsolicited inbound
+  traffic. The application's bound port is only a local shadow reservation and
+  the relay's remote address/port is chosen by the proxy and unknown to the
+  remote peer as the app's port (2.5). pxy cannot force the proxy relay to bind
+  the application's local port.
+- Activating on `bind()` alone would still not make the bound address reachable
+  through the proxy, and the hidden reservation socket would receive any
+  locally delivered packet without exposing it as a relay reply.
+
+Consequently a bind-only socket has no association, no `UDP ASSOCIATE` and no
+relay traffic from `bind()` itself, and `recvfrom`/`recvmsg` may block,
+return `EAGAIN` or time out without a proxied datagram.
+
+**Required negative test (Stage 15/16):** add an integration test where a
+client socket calls `bind()` only (no `connect()`, `send`, `sendto` or
+`sendmsg`), a peer sends a datagram toward the bound endpoint, and the client
+calls `recvfrom`/`recvmsg` with a timeout or nonblocking mode. Expected
+behavior: no association/`UDP ASSOCIATE` is created by `bind()`, no proxied or
+relay-forwarded datagram is delivered (the call blocks until the timeout or
+returns `EAGAIN`), and `getsockname()` still reports the recorded local bind
+from 2.4/2.5. A purely same-host sender is not sufficient to prove relay
+delivery because the hidden kernel reservation can receive it; the test must
+also verify the absence of relay association/traffic. The companion positive
+test covers bind + later-send: after `bind()`, the client sends or connects,
+then receives and verifies the reply through the mock proxy. Tests are added in
+the integration stage; no failing test is added in Stage 2.
 
 Unsupported calls in any state use the explicit error chosen in the Stage 2 API
 matrix (2.8), and event-loop/fd-sharing restrictions are fixed in 2.9.

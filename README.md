@@ -338,6 +338,11 @@ Traced descendants can keep the tracer/log active after the initial target exits
   As before, only IPv4 TCP `connect` and the intercepted libc resolver APIs are
   covered. UDP, raw sockets, direct syscalls, unhooked resolver APIs and IPv6
   connections are not proxied; IPv6/UDP `connect` calls pass through unchanged.
+- **UDP MVP scope:** outgoing IPv4 `SOCK_DGRAM` through a single SOCKS5 proxy.
+  A socket that only calls `bind()` and waits for incoming datagrams without
+  any outgoing `connect()`/send is not supported; a socket that binds and then
+  later sends (and receives replies) is supported. IPv6 UDP and non-SOCKS5
+  chains remain outside the MVP. See [`docs/udp-design.md`](docs/udp-design.md).
 - Statically linked applications and binaries bypassing libc networking do not
   become proxied. The Go launcher being static does not change this restriction.
 - Setuid/secure-execution programs may ignore
