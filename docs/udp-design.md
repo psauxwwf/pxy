@@ -485,5 +485,87 @@ path unchanged.
   error (`EMFILE`/`ENFILE`/`ENOMEM`) rather than silently dropping the
   reservation.
 
+### Local address vs relay-visible address (2.5)
+
+The local address reported by `getsockname()` and the source address/port seen
+by a remote peer are independent values. They are not required to match, and
+the shim never promises that a local bind address or port is preserved on the
+remote side.
+
+**What the remote peer sees**
+
+- For proxied traffic, the broker sends SOCKS5 UDP datagrams from a broker-side
+  UDP socket to the relay endpoint returned by `UDP ASSOCIATE`. The SOCKS5
+  relay decapsulates them and forwards them to the destination from its own
+  outbound address/port (possibly rewritten by the proxy or NAT). That relay
+  choice is outside pxy's control and can differ per proxy, association or
+  destination; it need not equal the app's local bind, the broker's socket
+  address, or the relay endpoint from the `UDP ASSOCIATE` reply.
+- The `UDP ASSOCIATE` request advertises a broker-side client endpoint (the
+  broker's client-side UDP socket address/port, with a local IP selected toward
+  the proxy). It is a proxy-facing hint/registration, not the application
+  socket's `getsockname()` value, and not necessarily the address the remote
+  peer observes. A local `bind()` does not change this advertised endpoint or
+  recreate the association (2.4); the SOCKS5 UDP header carries the remote
+  destination, not the application's source address.
+- For a direct route, the broker's own direct UDP socket sends to the
+  destination, so the remote peer sees the broker's direct source address/port
+  selected by the host kernel, not the application's local bind either.
+- Replies arrive at the relay/broker socket that sent the datagram and are
+  returned over the association; they are not delivered to the application's
+  hidden reservation socket. A locally bound IP/port is therefore a logical
+  local reservation and `getsockname()` value, not a remotely reachable or
+  reply-compatible endpoint.
+
+**What `getsockname()` reports**
+
+`getsockname()` is answered from shim logical state for a covered socket
+(Stage 12.1), never from the Unix `SOCK_SEQPACKET` fd after activation. It
+reports an `AF_INET` `struct sockaddr_in` (network byte order for port/address,
+zero padding) and never invents an address or port.
+
+- **Before any bind or automatic bind:** `created`, an activated-but-unbound
+  socket before its first connect/send, and a never-bound disconnected socket
+  all report `0.0.0.0:0`. Activation alone does not create a local bind.
+- **After an explicit `bind()`:** the result is exactly the recorded shadow
+  bind from 2.4. A specific local IPv4 (for example `127.0.0.1`) is returned
+  unchanged; `INADDR_ANY` remains `0.0.0.0` with the bound or kernel-chosen
+  non-zero port. `sin_port == 0` reports the real port obtained from the
+  kernel-bound socket, never port zero or a guessed value. The value is stable
+  across activation, `connect()`, and `connect(AF_UNSPEC)`; in particular an
+  `INADDR_ANY` bind stays `0.0.0.0:port` even while connected rather than
+  selecting a concrete interface address.
+- **After an automatic bind on connect/send:** when no local bind is recorded,
+  the first successful IPv4 `connect()` or first send with a destination
+  reserves a real ephemeral port on a kernel `AF_INET` socket (the original fd
+  or a hidden reservation socket) and reads the assigned port from the kernel.
+  This is recorded as the shadow local endpoint and reported as
+  `0.0.0.0:ephemeral-port`; like a wildcard explicit bind it does not choose a
+  concrete interface IP even when connected. This is a deliberate deviation
+  from Linux, where connected UDP reports the route-selected source IP.
+  Automatic bind is local only (no broker RPC or association change), occurs
+  only for connect/send (not `recv*`, `getsockname()` or
+  `connect(AF_UNSPEC)`), and is committed only when that operation succeeds; a
+  failed `connect()`/activation leaves `0.0.0.0:0` and no reservation behind.
+  Once recorded, an automatic bind follows the same shadow-bind rules as an
+  explicit bind: a later `bind()` returns `EINVAL` (2.4), including after
+  disconnect.
+- **After `connect(AF_UNSPEC)`:** the shadow local endpoint is preserved
+  (2.3/2.4), so an explicit or automatic bind still reports the same
+  non-zero-port IPv4 address after disconnect; it is not reset to
+  `0.0.0.0:0` (another documented deviation from Linux, where UDP disconnect
+  clears the local port). A socket that was never bound or auto-bound
+  continues to report `0.0.0.0:0`. A later reconnect reuses the same recorded
+  endpoint and does not auto-bind again.
+- **Length and truncation conventions:** `addrlen` is a value-result
+  argument. On success the shim copies at most the caller's input capacity
+  from the IPv4 `struct sockaddr_in` and stores `sizeof(struct sockaddr_in)`
+  in `*addrlen`; with a smaller buffer the leading bytes are copied/truncated
+  in Linux order (family first) while `*addrlen` still reports the full
+  16-byte size, and a larger buffer receives the full structure with
+  `*addrlen == sizeof(struct sockaddr_in)`. Null `addr` or null `addrlen`
+  fails with `EFAULT`, and a closed fd fails with `EBADF`, without returning
+  Unix-socket data.
+
 Unsupported calls in any state use the explicit error chosen in the Stage 2 API
 matrix (2.8), and event-loop/fd-sharing restrictions are fixed in 2.9.
