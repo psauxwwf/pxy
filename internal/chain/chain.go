@@ -37,6 +37,83 @@ func read(r io.Reader, n int) ([]byte, error) {
 	return b, err
 }
 
+func socks5Negotiate(conn net.Conn, p config.Proxy) error {
+	methods := []byte{5, 1, 0}
+	if p.User != "" {
+		methods = []byte{5, 2, 0, 2}
+	}
+	if err := writeAll(conn, methods); err != nil {
+		return err
+	}
+	reply, err := read(conn, 2)
+	if err != nil {
+		return err
+	}
+	if reply[0] != 5 || (reply[1] != 0 && reply[1] != 2) || (reply[1] == 2 && p.User == "") {
+		return fmt.Errorf("SOCKS5 rejected authentication methods")
+	}
+	if reply[1] == 2 {
+		auth := append([]byte{1, byte(len(p.User))}, p.User...)
+		auth = append(append(auth, byte(len(p.Password))), p.Password...)
+		if err := writeAll(conn, auth); err != nil {
+			return err
+		}
+		reply, err = read(conn, 2)
+		if err != nil {
+			return err
+		}
+		if reply[0] != 1 || reply[1] != 0 {
+			return fmt.Errorf("SOCKS5 authentication failed")
+		}
+	}
+	return nil
+}
+
+func socks5Address(host string, port int) []byte {
+	req := []byte{5, 1, 0}
+	if ip := net.ParseIP(host).To4(); ip != nil {
+		req = append(append(req, 1), ip...)
+	} else {
+		req = append(append(req, 3, byte(len(host))), host...)
+	}
+	return binary.BigEndian.AppendUint16(req, uint16(port))
+}
+
+func readSOCKS5Address(conn net.Conn, atyp byte) (string, int, error) {
+	var host string
+	switch atyp {
+	case 1:
+		b, err := read(conn, 4)
+		if err != nil {
+			return "", 0, err
+		}
+		host = net.IP(b).String()
+	case 4:
+		b, err := read(conn, 16)
+		if err != nil {
+			return "", 0, err
+		}
+		host = net.IP(b).String()
+	case 3:
+		b, err := read(conn, 1)
+		if err != nil {
+			return "", 0, err
+		}
+		name, err := read(conn, int(b[0]))
+		if err != nil {
+			return "", 0, err
+		}
+		host = string(name)
+	default:
+		return "", 0, fmt.Errorf("invalid SOCKS5 address type")
+	}
+	b, err := read(conn, 2)
+	if err != nil {
+		return "", 0, err
+	}
+	return host, int(binary.BigEndian.Uint16(b)), nil
+}
+
 // Tunnel performs exactly one handshake without reading any payload bytes.
 func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.Duration) error {
 	if len(host) == 0 || len(host) > 255 || strings.ContainsAny(host, "\x00\r\n") {
@@ -98,71 +175,108 @@ func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.D
 		}
 		return nil
 	case "socks5":
-		methods := []byte{5, 1, 0}
-		if p.User != "" {
-			methods = []byte{5, 2, 0, 2}
-		}
-		if err := writeAll(conn, methods); err != nil {
+		if err := socks5Negotiate(conn, p); err != nil {
 			return err
 		}
-		reply, err := read(conn, 2)
-		if err != nil {
+		if err := writeAll(conn, socks5Address(host, port)); err != nil {
 			return err
 		}
-		if reply[0] != 5 || (reply[1] != 0 && reply[1] != 2) || (reply[1] == 2 && p.User == "") {
-			return fmt.Errorf("SOCKS5 rejected authentication methods")
-		}
-		if reply[1] == 2 {
-			auth := append([]byte{1, byte(len(p.User))}, p.User...)
-			auth = append(append(auth, byte(len(p.Password))), p.Password...)
-			if err := writeAll(conn, auth); err != nil {
-				return err
-			}
-			reply, err = read(conn, 2)
-			if err != nil {
-				return err
-			}
-			if reply[0] != 1 || reply[1] != 0 {
-				return fmt.Errorf("SOCKS5 authentication failed")
-			}
-		}
-		req := []byte{5, 1, 0}
-		if ip := net.ParseIP(host).To4(); ip != nil {
-			req = append(append(req, 1), ip...)
-		} else {
-			req = append(append(req, 3, byte(len(host))), host...)
-		}
-		req = binary.BigEndian.AppendUint16(req, uint16(port))
-		if err := writeAll(conn, req); err != nil {
-			return err
-		}
-		reply, err = read(conn, 4)
+		reply, err := read(conn, 4)
 		if err != nil {
 			return err
 		}
 		if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
 			return fmt.Errorf("SOCKS5 CONNECT denied")
 		}
-		size := 0
-		switch reply[3] {
-		case 1:
-			size = 4
-		case 4:
-			size = 16
-		case 3:
-			b, err := read(conn, 1)
-			if err != nil {
-				return err
-			}
-			size = int(b[0])
-		default:
-			return fmt.Errorf("invalid SOCKS5 address type")
-		}
-		_, err = read(conn, size+2)
+		_, _, err = readSOCKS5Address(conn, reply[3])
 		return err
 	default:
 		return fmt.Errorf("unknown proxy type %q", p.Type)
 	}
+}
+
+// UDPRelay is one live SOCKS5 UDP association. The TCP control connection must
+// stay open for as long as datagrams are exchanged with Server.
+type UDPRelay struct {
+	Control net.Conn
+	Server  *net.UDPAddr
+}
+
+// UDPAssociate opens a SOCKS5 UDP ASSOCIATE session. Only one SOCKS5 proxy hop
+// can be used: standard UDP ASSOCIATE has no way to traverse HTTP, SOCKS4 or
+// additional TCP-tunnelled proxy hops.
+func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*UDPRelay, error) {
+	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
+		return nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
+	}
+	p := c.Proxies[0]
+	dialer := net.Dialer{Timeout: c.ConnectTimeout, KeepAlive: -1}
+	conn, err := dialer.DialContext(ctx, "tcp4", p.Address())
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(c.ReadTimeout)); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	if err := socks5Negotiate(conn, p); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	var address [4]byte
+	port := 0
+	if client != nil && client.IP != nil && client.IP.To4() != nil {
+		copy(address[:], client.IP.To4())
+		port = client.Port
+	}
+	req := append([]byte{5, 3, 0, 1}, address[:]...)
+	req = binary.BigEndian.AppendUint16(req, uint16(port))
+	if err := writeAll(conn, req); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	reply, err := read(conn, 4)
+	if err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
+		stop()
+		conn.Close()
+		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE denied")
+	}
+	host, relayPort, err := readSOCKS5Address(conn, reply[3])
+	if err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	if relayPort == 0 {
+		stop()
+		conn.Close()
+		return nil, fmt.Errorf("SOCKS5 UDP relay has port zero")
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = p.Host
+	}
+	ip := net.ParseIP(host).To4()
+	if ip == nil {
+		stop()
+		conn.Close()
+		return nil, fmt.Errorf("SOCKS5 UDP relay address is not IPv4: %q", host)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		stop()
+		conn.Close()
+		return nil, err
+	}
+	stop()
+	return &UDPRelay{Control: conn, Server: &net.UDPAddr{IP: ip, Port: relayPort}}, nil
 }
 
 // Dial retries only failed proxy hops, never a rejected final destination.

@@ -1,0 +1,404 @@
+package broker
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"syscall"
+
+	"pxy/internal/chain"
+)
+
+const (
+	udpHeaderSize  = 8
+	udpFlagDest    = 1
+	udpMaxDatagram = 65536
+)
+
+// udpAssociation owns one application UDP socket relayed to a SOCKS5 UDP relay
+// or direct destinations. Datagrams crossing the Unix socketpair are framed
+// with an 8-byte header: [flags, reserved, port BE, IPv4], followed by payload.
+type udpAssociation struct {
+	server *Server
+	id     uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+	app    *net.UnixConn
+
+	defaultValid bool
+	defaultIP    [4]byte
+	defaultPort  int
+
+	writeMu sync.Mutex
+
+	relayMu  sync.Mutex
+	relay    *chain.UDPRelay
+	relayUDP *net.UDPConn
+
+	directMu  sync.Mutex
+	directUDP *net.UDPConn
+
+	closeOnce sync.Once
+}
+
+func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int, request context.Context) (*udpAssociation, *os.File, error) {
+	hasDefault := port != 0
+	if hasDefault {
+		host, targetPort, direct, err := s.destination(ip, port)
+		if err != nil {
+			return nil, nil, err
+		}
+		if targetPort == 0 {
+			return nil, nil, errors.New("UDP destination has port zero")
+		}
+		if !direct {
+			if len(s.config.Proxies) != 1 || s.config.Proxies[0].Type != "socks5" {
+				return nil, nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
+			}
+			_ = host
+		}
+	}
+	s.mu.Lock()
+	s.nextID++
+	id := s.nextID
+	s.mu.Unlock()
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {
+		syscall.Close(fds[0])
+		syscall.Close(fds[1])
+	}
+	if err := syscall.Bind(fds[0], &syscall.SockaddrUnix{Name: fmt.Sprintf("@pxy-u-%s-%d-a", s.token, id)}); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := syscall.Bind(fds[1], &syscall.SockaddrUnix{Name: fmt.Sprintf("@pxy-u-%s-%d-b", s.token, id)}); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	appFile := os.NewFile(uintptr(fds[0]), "pxy-udp-app")
+	brokerFile := os.NewFile(uintptr(fds[1]), "pxy-udp-broker")
+	if appFile == nil || brokerFile == nil {
+		if appFile != nil {
+			appFile.Close()
+		} else {
+			syscall.Close(fds[0])
+		}
+		if brokerFile != nil {
+			brokerFile.Close()
+		} else {
+			syscall.Close(fds[1])
+		}
+		return nil, nil, errors.New("cannot create UDP socketpair files")
+	}
+	conn, err := net.FileConn(brokerFile)
+	brokerFile.Close()
+	if err != nil {
+		appFile.Close()
+		return nil, nil, err
+	}
+	appConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		conn.Close()
+		appFile.Close()
+		return nil, nil, errors.New("unexpected UDP broker socket type")
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	a := &udpAssociation{
+		server: s, id: id, ctx: ctx, cancel: cancel, app: appConn,
+		defaultValid: hasDefault, defaultIP: ip, defaultPort: port,
+	}
+	if hasDefault {
+		host, targetPort, direct, err := s.destination(ip, port)
+		if err != nil {
+			a.close()
+			appFile.Close()
+			return nil, nil, err
+		}
+		if !direct {
+			if _, _, err := a.ensureRelay(request); err != nil {
+				a.close()
+				appFile.Close()
+				return nil, nil, err
+			}
+		}
+		_ = host
+		_ = targetPort
+	}
+
+	s.mu.Lock()
+	s.associations[id] = a
+	s.mu.Unlock()
+	s.assocWG.Add(1)
+	go a.readApp()
+	return a, appFile, nil
+}
+
+func (s *Server) removeUDP(id uint64) {
+	s.mu.Lock()
+	delete(s.associations, id)
+	s.mu.Unlock()
+}
+
+func (s *Server) closeUDPAssociations() {
+	s.mu.Lock()
+	all := make([]*udpAssociation, 0, len(s.associations))
+	for _, a := range s.associations {
+		all = append(all, a)
+	}
+	s.mu.Unlock()
+	for _, a := range all {
+		a.close()
+	}
+}
+
+func (a *udpAssociation) close() {
+	a.closeOnce.Do(func() {
+		a.cancel()
+		a.app.Close()
+		a.relayMu.Lock()
+		if a.relay != nil {
+			a.relay.Control.Close()
+			a.relay = nil
+		}
+		if a.relayUDP != nil {
+			a.relayUDP.Close()
+			a.relayUDP = nil
+		}
+		a.relayMu.Unlock()
+		a.directMu.Lock()
+		if a.directUDP != nil {
+			a.directUDP.Close()
+			a.directUDP = nil
+		}
+		a.directMu.Unlock()
+		a.server.removeUDP(a.id)
+	})
+}
+
+func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net.UDPConn, error) {
+	a.relayMu.Lock()
+	defer a.relayMu.Unlock()
+	if a.relay != nil {
+		return a.relay, a.relayUDP, nil
+	}
+	c := a.server.config
+	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
+		return nil, nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
+	}
+	relayUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return nil, nil, err
+	}
+	client := &net.UDPAddr{IP: net.IPv4zero, Port: relayUDP.LocalAddr().(*net.UDPAddr).Port}
+	if proxyIP := net.ParseIP(c.Proxies[0].Host).To4(); proxyIP != nil {
+		tmp, dialErr := net.DialUDP("udp4", nil, &net.UDPAddr{IP: proxyIP, Port: c.Proxies[0].Port})
+		if dialErr == nil {
+			if local, ok := tmp.LocalAddr().(*net.UDPAddr); ok {
+				client.IP = local.IP
+			}
+			tmp.Close()
+		}
+	}
+	relay, err := chain.UDPAssociate(ctx, c, client)
+	if err != nil {
+		relayUDP.Close()
+		return nil, nil, err
+	}
+	a.relay, a.relayUDP = relay, relayUDP
+	go a.readRelay(relayUDP)
+	return relay, relayUDP, nil
+}
+
+func (a *udpAssociation) readApp() {
+	defer a.server.assocWG.Done()
+	defer a.close()
+	buf := make([]byte, udpHeaderSize+udpMaxDatagram)
+	for {
+		n, err := a.app.Read(buf)
+		if err != nil {
+			return
+		}
+		if n < udpHeaderSize {
+			continue
+		}
+		var ip [4]byte
+		port := 0
+		if buf[0]&udpFlagDest != 0 {
+			port = int(binary.BigEndian.Uint16(buf[2:4]))
+			copy(ip[:], buf[4:8])
+		} else if a.defaultValid {
+			ip, port = a.defaultIP, a.defaultPort
+		} else {
+			continue
+		}
+		payload := buf[udpHeaderSize:n]
+		host, targetPort, direct, err := a.server.destination(ip, port)
+		if err != nil || targetPort == 0 {
+			if err == nil {
+				err = errors.New("UDP destination has port zero")
+			}
+			a.server.log(err)
+			continue
+		}
+		if direct {
+			if err := a.sendDirect(host, targetPort, payload); err != nil {
+				a.server.log(err)
+			}
+			continue
+		}
+		if err := a.sendProxied(host, targetPort, payload); err != nil {
+			a.server.log(err)
+		}
+	}
+}
+
+func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error {
+	ip := net.ParseIP(host).To4()
+	if ip == nil {
+		return fmt.Errorf("direct UDP destination is not IPv4: %q", host)
+	}
+	a.directMu.Lock()
+	if a.directUDP == nil {
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			a.directMu.Unlock()
+			return err
+		}
+		a.directUDP = udp
+		go a.readDirect(udp)
+	}
+	udp := a.directUDP
+	a.directMu.Unlock()
+	_, err := udp.WriteToUDP(payload, &net.UDPAddr{IP: ip, Port: port})
+	return err
+}
+
+func (a *udpAssociation) sendProxied(host string, port int, payload []byte) error {
+	relay, udp, err := a.ensureRelay(a.ctx)
+	if err != nil {
+		return err
+	}
+	packet := socks5UDPDatagram(host, port, payload)
+	_, err = udp.WriteToUDP(packet, relay.Server)
+	return err
+}
+
+func (a *udpAssociation) readRelay(udp *net.UDPConn) {
+	buf := make([]byte, udpMaxDatagram)
+	for {
+		n, _, err := udp.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		host, port, payload, ok := parseSOCKS5UDP(buf[:n])
+		if !ok {
+			continue
+		}
+		a.writeResponse(a.server.responseIP(host), port, payload)
+	}
+}
+
+func (a *udpAssociation) readDirect(udp *net.UDPConn) {
+	buf := make([]byte, udpMaxDatagram)
+	for {
+		n, src, err := udp.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		ip := src.IP.To4()
+		if ip == nil {
+			continue
+		}
+		var out [4]byte
+		copy(out[:], ip)
+		a.writeResponse(out, src.Port, buf[:n])
+	}
+}
+
+func (a *udpAssociation) writeResponse(ip [4]byte, port int, payload []byte) {
+	frame := make([]byte, udpHeaderSize+len(payload))
+	binary.BigEndian.PutUint16(frame[2:4], uint16(port))
+	copy(frame[4:8], ip[:])
+	copy(frame[udpHeaderSize:], payload)
+	a.writeMu.Lock()
+	_, err := a.app.Write(frame)
+	a.writeMu.Unlock()
+	if err != nil {
+		a.close()
+	}
+}
+
+func (s *Server) responseIP(host string) [4]byte {
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	s.mu.Lock()
+	ip, ok := s.names[name]
+	s.mu.Unlock()
+	if ok {
+		return ip
+	}
+	if parsed := net.ParseIP(host).To4(); parsed != nil {
+		var out [4]byte
+		copy(out[:], parsed)
+		return out
+	}
+	return [4]byte{}
+}
+
+func socks5UDPDatagram(host string, port int, payload []byte) []byte {
+	packet := make([]byte, 0, 4+4+2+len(payload))
+	packet = append(packet, 0, 0, 0)
+	if ip := net.ParseIP(host).To4(); ip != nil {
+		packet = append(append(packet, 1), ip...)
+	} else {
+		packet = append(append(packet, 3, byte(len(host))), host...)
+	}
+	packet = binary.BigEndian.AppendUint16(packet, uint16(port))
+	return append(packet, payload...)
+}
+
+func parseSOCKS5UDP(b []byte) (host string, port int, payload []byte, ok bool) {
+	if len(b) < 4 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
+		return "", 0, nil, false
+	}
+	i := 4
+	switch b[3] {
+	case 1:
+		if len(b) < i+4+2 {
+			return "", 0, nil, false
+		}
+		host = net.IP(b[i : i+4]).String()
+		i += 4
+	case 4:
+		if len(b) < i+16+2 {
+			return "", 0, nil, false
+		}
+		host = net.IP(b[i : i+16]).String()
+		i += 16
+	case 3:
+		if len(b) < i+1 {
+			return "", 0, nil, false
+		}
+		length := int(b[i])
+		i++
+		if len(b) < i+length+2 {
+			return "", 0, nil, false
+		}
+		host = string(b[i : i+length])
+		i += length
+	default:
+		return "", 0, nil, false
+	}
+	port = int(binary.BigEndian.Uint16(b[i : i+2]))
+	i += 2
+	return host, port, b[i:], true
+}

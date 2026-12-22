@@ -6,6 +6,7 @@ package broker
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -27,9 +28,10 @@ const (
 	MessageSize = 264
 
 	// Request opcodes.
-	Connect = 1
-	Resolve = 2
-	Reverse = 3
+	Connect    = 1
+	Resolve    = 2
+	Reverse    = 3
+	ConnectUDP = 4
 
 	// Reply status values.
 	OK     = 0
@@ -39,13 +41,33 @@ const (
 
 // Server owns shared DNS mappings and broker state for one launcher process.
 type Server struct {
-	config config.Config
-	logger *slog.Logger
-	mu     sync.Mutex
-	names  map[string][4]byte
-	ips    map[[4]byte]string
-	local  map[[4]byte]bool
-	hosts  map[string][4]byte
+	config       config.Config
+	logger       *slog.Logger
+	mu           sync.Mutex
+	names        map[string][4]byte
+	ips          map[[4]byte]string
+	local        map[[4]byte]bool
+	hosts        map[string][4]byte
+	token        string
+	nextID       uint64
+	associations map[uint64]*udpAssociation
+	assocWG      sync.WaitGroup
+}
+
+func randomToken() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		now := time.Now().UnixNano()
+		for i := range b {
+			b[i] = byte(now >> (8 * i))
+		}
+	}
+	const hex = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2], out[i*2+1] = hex[v>>4], hex[v&15]
+	}
+	return string(out)
 }
 
 // New creates a broker server for c. logger receives request diagnostics;
@@ -55,7 +77,8 @@ func New(c config.Config, logger *slog.Logger) *Server {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &Server{config: c, logger: logger, names: make(map[string][4]byte), ips: make(map[[4]byte]string),
-		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte)}
+		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte), token: randomToken(),
+		associations: make(map[uint64]*udpAssociation)}
 	if f, err := os.Open("/etc/hosts"); err == nil {
 		defer f.Close()
 		scanner := bufio.NewScanner(f)
@@ -148,6 +171,10 @@ func (s *Server) log(err error) {
 // canceling ctx also closes active control sockets and cancels outgoing dials.
 func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
 	var wg sync.WaitGroup
+	// Defers run in reverse: wait for handlers, then close their UDP
+	// associations, then wait for association read loops.
+	defer s.assocWG.Wait()
+	defer s.closeUDPAssociations()
 	defer wg.Wait()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
@@ -196,6 +223,7 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 	}
 	var file *os.File
 	var err error
+	var association *udpAssociation
 	switch req[1] {
 	case Resolve:
 		var status uint32
@@ -241,6 +269,11 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 				reply[3] = OK
 			}
 		}
+	case ConnectUDP:
+		association, file, err = s.newUDPAssociation(parent, ip, port, ctx)
+		if err == nil {
+			reply[3] = OK
+		}
 	}
 	s.log(err)
 	if file != nil {
@@ -248,6 +281,9 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 		n, _, err := conn.WriteMsgUnix(reply[:], syscall.UnixRights(int(file.Fd())), nil)
 		if err == nil && n < len(reply) {
 			conn.Write(reply[n:])
+		}
+		if err != nil && association != nil {
+			association.close()
 		}
 		return
 	}
