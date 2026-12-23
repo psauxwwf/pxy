@@ -1433,3 +1433,122 @@ struct pxy_table {
   copy when its copied object is freed, and `FD_CLOEXEC` prevents accidental
   survival across `exec`. No process closes a reservation fd owned only by
   another process.
+
+## Stage 3.6: alternatives to replacing the application fd
+
+This section records why replacing the covered `AF_INET` UDP descriptor with a
+Unix `SOCK_SEQPACKET` endpoint is kept, and what fallback architectures would
+cost. It does not change the chosen contract.
+
+### Architectural alternatives
+
+**(a) Keep the original `AF_INET` descriptor and relay separately.** The
+application keeps an `AF_INET`/`SOCK_DGRAM` fd and the shim uses a separate
+Unix socketpair or control channel to broker frames. The socketpair alone is
+only a transport: it carries frames but does not make the application's
+`AF_INET` fd readable/writable. Traffic on the application fd can be proxied
+only if every covered I/O call (`sendto`, `recvfrom`, `sendmsg`, `recvmsg`,
+`read`/`write`, etc.) is intercepted and translated to frames, while replies
+must still become visible on the fd that the application watches. There are
+three ways to obtain that visibility:
+
+- Intercept `poll`/`select`/`epoll` as well and synthesize readiness from the
+  socketpair/queue. This moves the interception problem to the event loop,
+  including third-party loops, `dup`/`fork` identity, edge-triggered state and
+  direct syscalls, and is less reliable than letting the kernel watch the final
+  endpoint.
+- Have the broker inject replies as real local UDP datagrams into the original
+  `AF_INET` socket. This gives genuine kernel readiness and a native bind
+  port, but requires the bound/ephemeral port to be reachable in the app's
+  network context, adds local UDP traffic and port collisions, mixes with
+  kernel connected-peer filtering, and still needs intercepted receives to
+  rewrite the source and restore proxy semantics. Pure bind-and-wait sockets
+  are not made relay-reachable by this either.
+- Use kernel packet interception (for example BPF/cgroup/socket-layer hooks) to
+  redirect or annotate traffic between the `AF_INET` socket and the broker.
+  That requires privileges and kernel/container support, still has to map
+  unconnected per-datagram destinations and replies to an association, and
+  cannot replace the need for shim state and option emulation.
+
+Keeping the native fd therefore preserves useful kernel identity (`SO_DOMAIN`,
+`SO_TYPE`, `/proc/net/udp`, native `bind`), but either leaves readiness and
+filtering wrong or requires intercepting the whole event-loop path, with
+higher complexity than the frame translation it was meant to avoid.
+
+**(b) Early replacement at `socket()` (chosen).** Covered
+`socket(AF_INET, SOCK_DGRAM, ...)` creates the native socket and, before
+returning, replaces its fd number with the broker-issued Unix `SOCK_SEQPACKET`
+endpoint (Stage 3.4). The application never sees the original `AF_INET` fd;
+all its descriptors, duplicates and event-loop registrations refer to the
+final Unix endpoint from the start. This is feasible because no duplicate,
+`epoll` registration, user thread or cross-process copy can exist yet, and the
+initial `O_NONBLOCK`/`FD_CLOEXEC` flags can be preserved across the internal
+swap; failure rolls back cleanly by closing the native and received fds and
+returning no socket. It also makes `fork` before use share one endpoint and
+removes the lazy-activation race. The cost is state emulation and documented
+kernel-identity differences (below).
+
+**(c) Lazy replacement with epoll re-registration interception.** Keep the
+native `AF_INET` fd until `connect()` or the first send, then swap it via
+`dup2`/`dup3` and make the shim track and migrate `epoll` registrations (or
+require the application to re-add, which is not transparent). As shown in 3.3,
+Linux keys an epoll registration by `(open file description, fd number)`:
+after the swap the old registration still watches the old `AF_INET` object,
+can keep firing under the reused fd number, and `EPOLL_CTL_DEL` through that
+number can fail with `ENOENT`. Intercepting `epoll_ctl`/`epoll_wait` and
+remembering every epoll instance can mask some of this, but cannot reliably
+cover registrations created through direct syscalls, `dup`/`fork` combinations,
+concurrent pollers or edge-triggered state while the swap happens, and every
+duplicate of the socket object would also need replacement. Lazy activation
+also makes pre-activation `bind()` require preserving the original fd as a
+reservation and complicates rollback. It is workable for simple applications,
+but it is not robustly transparent.
+
+### Residual limitations of the chosen early replacement
+
+Even with early replacement, the application fd is a Unix `SOCK_SEQPACKET`
+socket, and transparency is limited by the covered shim contract:
+
+- **Socket identity and parameter emulation:** `SO_TYPE` (`SOCK_DGRAM`),
+  `SO_DOMAIN` (`AF_INET`) and `SO_PROTOCOL` (`IPPROTO_UDP`), `getsockname`,
+  `getpeername`, socket options and `ioctl`-style queries must be answered from
+  shim state (Stage 2.8/12), never exposed as Unix values. Unlisted options and
+  unsupported calls fail explicitly (`ENOPROTOOPT`, `EOPNOTSUPP`, `ENOSYS`)
+  instead of leaking the endpoint's values; ancillary data and IP/multicast
+  options are outside the MVP.
+- **Kernel introspection and `/proc`:** `/proc/net/udp`, socket diagnostics and
+  tools such as `ss`/`lsof` do not see the application fd as an IPv4 UDP socket
+  (they see a Unix socket); the hidden reservation fd is only a shim-owned port
+  holder, not the application endpoint.
+- **`exec` inheritance:** a non-`FD_CLOEXEC` fd kept across `exec` remains the
+  Unix endpoint while all shim state is lost; the new image sees raw frames
+  with the 8-byte header and Unix address/type/options, not a proxied IPv4 UDP
+  socket (2.9). The reservation fd is always `FD_CLOEXEC`.
+- **Direct syscalls and uncaptured APIs:** calls made without passing through
+  the intercepted libc API (raw syscalls, `io_uring`, or sockets created outside
+  the shim) act on the Unix endpoint or bypass proxying entirely. `splice`,
+  `sendfile` and `mmap`-based/direct fd paths are not translated by the shim;
+  they observe the Unix object rather than an IPv4 datagram endpoint, so they
+  are excluded from the covered path.
+- **Event-loop semantics:** initial `epoll`/`poll`/`select` readiness refers to
+  the Unix endpoint queue and is valid without re-add because activation
+  happened before registration. Duplicates still follow Linux's
+  `(open file description, fd number)` registration rules; `EPOLLET` drains
+  the endpoint queue, not a network socket. If association recovery (Stage 6.8)
+  ever replaces the endpoint fd, the stale-registration limitation of 3.3
+  applies and must be handled by re-add or avoided by an explicit error.
+- **`bind()` reservation:** because the application fd is no longer `AF_INET`,
+  bind is emulated with a hidden bound `AF_INET` reservation socket and shadow
+  address/port; the port is locally reserved and reported by `getsockname`, but
+  it is not the network receive endpoint and bind-only sockets are excluded
+  (2.4/2.6). This adds one hidden fd per bound socket, keeps the documented
+  repeat-bind/disconnect deviations, and does not make the local port visible
+  to the SOCKS5 relay or remote peer.
+
+**Architecture gate conclusion:** the early-replacement design is feasible and
+is chosen because the swap happens before the fd is observable, while the
+alternatives either add event-loop/kernel interception (a, c) or a privileged
+packet path. Its residual differences are explicit and handled by the state
+model/API matrix rather than hidden. The Stage 3.6 architecture gate is
+therefore passed; implementation may proceed on the covered-socket contract,
+not on a claim of path-independent transparency.
