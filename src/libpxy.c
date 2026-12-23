@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Protocol v1: fixed 264-byte messages, network byte order for fixed fields.
@@ -83,6 +84,33 @@ static struct hostent *(*real_gethostbyname)(const char *);
 static struct hostent *(*real_gethostbyaddr)(const void *, socklen_t, int);
 static int (*real_getnameinfo)(const struct sockaddr *, socklen_t, char *,
                                socklen_t, char *, socklen_t, int);
+static int (*real_socket)(int, int, int);
+static int (*real_bind)(int, const struct sockaddr *, socklen_t);
+static int (*real_close)(int);
+static int (*real_dup)(int);
+static int (*real_dup2)(int, int);
+static int (*real_dup3)(int, int, int);
+static int (*real_fcntl)(int, int, ...);
+static ssize_t (*real_sendto)(int, const void *, size_t, int,
+                              const struct sockaddr *, socklen_t);
+static ssize_t (*real_recvfrom)(int, void *, size_t, int, struct sockaddr *,
+                                socklen_t *);
+static ssize_t (*real_sendmsg)(int, const struct msghdr *, int);
+static ssize_t (*real_recvmsg)(int, struct msghdr *, int);
+static ssize_t (*real_send)(int, const void *, size_t, int);
+static ssize_t (*real_recv)(int, void *, size_t, int);
+static ssize_t (*real_read)(int, void *, size_t);
+static ssize_t (*real_write)(int, const void *, size_t);
+static ssize_t (*real_readv)(int, const struct iovec *, int);
+static ssize_t (*real_writev)(int, const struct iovec *, int);
+static int (*real_getsockname)(int, struct sockaddr *, socklen_t *);
+static int (*real_getpeername)(int, struct sockaddr *, socklen_t *);
+static int (*real_getsockopt)(int, int, int, void *, socklen_t *);
+static int (*real_setsockopt)(int, int, int, const void *, socklen_t);
+static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
+static int (*real_recvmmsg)(int, struct mmsghdr *, unsigned int, int,
+                            struct timespec *);
+static int (*real_shutdown)(int, int);
 
 static void *symbol(const char *name) {
   void *p = dlsym(RTLD_NEXT, name);
@@ -101,6 +129,30 @@ static void initialize(void) {
   real_gethostbyname = symbol("gethostbyname");
   real_gethostbyaddr = symbol("gethostbyaddr");
   real_getnameinfo = symbol("getnameinfo");
+  real_socket = symbol("socket");
+  real_bind = symbol("bind");
+  real_close = symbol("close");
+  real_dup = symbol("dup");
+  real_dup2 = symbol("dup2");
+  real_dup3 = symbol("dup3");
+  real_fcntl = symbol("fcntl");
+  real_sendto = symbol("sendto");
+  real_recvfrom = symbol("recvfrom");
+  real_sendmsg = symbol("sendmsg");
+  real_recvmsg = symbol("recvmsg");
+  real_send = symbol("send");
+  real_recv = symbol("recv");
+  real_read = symbol("read");
+  real_write = symbol("write");
+  real_readv = symbol("readv");
+  real_writev = symbol("writev");
+  real_getsockname = symbol("getsockname");
+  real_getpeername = symbol("getpeername");
+  real_getsockopt = symbol("getsockopt");
+  real_setsockopt = symbol("setsockopt");
+  real_sendmmsg = symbol("sendmmsg");
+  real_recvmmsg = symbol("recvmmsg");
+  real_shutdown = symbol("shutdown");
 }
 
 static void request(unsigned char *req, int op, const void *ip,
