@@ -15,14 +15,34 @@ import (
 )
 
 const (
-	udpHeaderSize  = 8
-	udpFlagDest    = 1
+	// udpHeaderSize is the fixed header of every frame on the Unix
+	// SOCK_SEQPACKET association socketpair:
+	// [flags:1, reserved:1, port:2 big-endian, IPv4:4] + payload.
+	udpHeaderSize = 8
+
+	// udpFlagDest marks an application -> broker frame whose header carries an
+	// explicit datagram destination (IPv4 and non-zero port) instead of the
+	// association default. With this bit clear the broker ignores the header
+	// port/IPv4 and uses the association default. Broker -> application frames
+	// always carry the source IPv4/port and set flags to 0. Only bit 0 is
+	// defined; any other flag bit makes an application frame malformed.
+	udpFlagDest = 1
+
+	// udpMaxDatagram is the read/allocation ceiling for a payload or SOCKS5 UDP
+	// datagram, not a guaranteed payload limit for every route. The matching
+	// read buffer/frame ceiling is udpHeaderSize+udpMaxDatagram = 65544 bytes;
+	// exact per-route limits are documented in docs/udp-design.md (Stage 3.2).
 	udpMaxDatagram = 65536
 )
 
 // udpAssociation owns one application UDP socket relayed to a SOCKS5 UDP relay
 // or direct destinations. Datagrams crossing the Unix socketpair are framed
-// with an 8-byte header: [flags, reserved, port BE, IPv4], followed by payload.
+// with an 8-byte header: [flags:1, reserved:1, port:2 BE, IPv4:4], followed by
+// payload. The reserved byte must be zero in both directions. Application ->
+// broker frames use flags 0 (association default destination; port/IPv4
+// ignored) or udpFlagDest (explicit destination; port must be non-zero).
+// Broker -> application frames use flags 0, reserved 0, and always set the
+// source IPv4/port reported by the relay or direct UDP socket.
 type udpAssociation struct {
 	server *Server
 	id     uint64
@@ -236,10 +256,20 @@ func (a *udpAssociation) readApp() {
 		if n < udpHeaderSize {
 			continue
 		}
+		flags := buf[0]
+		// Drop malformed frames: reserved must be zero and only udpFlagDest is
+		// defined. A frame without an explicit destination falls back to the
+		// association default; with no default it has nowhere to go.
+		if buf[1] != 0 || (flags != 0 && flags != udpFlagDest) {
+			continue
+		}
 		var ip [4]byte
 		port := 0
-		if buf[0]&udpFlagDest != 0 {
+		if flags == udpFlagDest {
 			port = int(binary.BigEndian.Uint16(buf[2:4]))
+			if port == 0 {
+				continue
+			}
 			copy(ip[:], buf[4:8])
 		} else if a.defaultValid {
 			ip, port = a.defaultIP, a.defaultPort
@@ -330,6 +360,10 @@ func (a *udpAssociation) readDirect(udp *net.UDPConn) {
 	}
 }
 
+// writeResponse sends a broker -> application frame. flags and reserved stay
+// zero; IPv4 and port are always the datagram source (the synthetic/host
+// address for relay replies, the UDP peer for direct replies), never an
+// association default. The payload may be empty.
 func (a *udpAssociation) writeResponse(ip [4]byte, port int, payload []byte) {
 	frame := make([]byte, udpHeaderSize+len(payload))
 	binary.BigEndian.PutUint16(frame[2:4], uint16(port))

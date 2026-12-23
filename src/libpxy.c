@@ -30,6 +30,28 @@ enum {
   OP_CONNECT_UDP = 4
 };
 enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
+/* UDP association frame header on the Unix SOCK_SEQPACKET socketpair: 8 bytes
+ * followed by payload (which may be empty):
+ *   [flags:1, reserved:1, port:2 big-endian, IPv4:4]
+ * App -> broker: flags is 0 or UDP_FLAG_DEST. With UDP_FLAG_DEST, port must be
+ * non-zero and port/IPv4 are the datagram destination; with flags 0 both header
+ * fields are ignored and the broker uses the association default destination
+ * (a frame with no default is dropped). reserved must be 0 and unknown flag
+ * bits make the frame malformed, so the broker drops it. An explicit
+ * destination with port 0 is also dropped.
+ * Broker -> app: flags and reserved are 0; port and IPv4 are always present and
+ * mean the datagram source address/port reported by the relay or direct UDP
+ * socket (no association-default fallback). Ports are unsigned 16-bit network
+ * byte order in both directions; IPv4 is 4 address bytes in network order.
+ * The matching read buffer/frame ceiling is UDP_FRAME_HEADER_SIZE +
+ * UDP_MAX_DATAGRAM = 65544 bytes; UDP_MAX_DATAGRAM = 65536 is the
+ * read/allocation ceiling, not a promised payload limit for every route (see
+ * docs/udp-design.md Stage 3.2/4.5). No UDP hooks use these yet. */
+enum {
+  UDP_FRAME_HEADER_SIZE = 8,
+  UDP_FLAG_DEST = 1,
+  UDP_MAX_DATAGRAM = 65536
+};
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
 static int (*real_getaddrinfo)(const char *, const char *,

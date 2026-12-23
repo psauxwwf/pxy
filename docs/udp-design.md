@@ -1924,3 +1924,75 @@ Descriptor presence is checked by the operation layer, not by `rpc()` alone:
   For `ConnectUDP`, activation failure returns no application socket and closes
   any received endpoint fd; for an existing association, a control failure is
   reported by the covered call rather than silently bypassing the broker.
+
+## Stage 4.4: UDP association frame header and directional field meaning
+
+Frames crossing the per-association Unix `SOCK_SEQPACKET` socketpair share one
+fixed 8-byte header followed immediately by the payload, which may be empty:
+
+| Offset | Size | Field | Encoding |
+| --- | --- | --- | --- |
+| 0 | 1 | flags | Bit 0 (`udpFlagDest` / `UDP_FLAG_DEST = 1`) is the only defined bit. |
+| 1 | 1 | reserved | Must be zero in both directions. |
+| 2 | 2 | port | Unsigned 16-bit big-endian (`binary.BigEndian` / network byte order). |
+| 4 | 4 | IPv4 | Four IPv4 address bytes in network byte order. |
+| 8 | n | payload | Datagram payload; `n >= 0` (an empty payload is an 8-byte frame). |
+
+The Go constants in `internal/broker/udp.go` and C constants in `src/libpxy.c`
+are deliberately parallel:
+
+| Meaning | Go | C | Value |
+| --- | --- | --- | --- |
+| Header size | `udpHeaderSize` | `UDP_FRAME_HEADER_SIZE` | `8` |
+| Explicit-destination flag | `udpFlagDest` | `UDP_FLAG_DEST` | `1` |
+| Read/allocation ceiling | `udpMaxDatagram` | `UDP_MAX_DATAGRAM` | `65536` |
+
+The C side only declares the constants and contract comment; no UDP hook uses
+them yet. The matching maximum frame read by the broker is
+`udpHeaderSize + udpMaxDatagram = 65544` bytes. As fixed in Stage 3.2, `65536`
+is a read/allocation ceiling rather than a promised payload maximum for every
+route: direct IPv4 payloads are at most 65 507 bytes (frame 65 515), SOCKS5 IPv4
+payloads at most 65 497 bytes, and SOCKS5 domain payloads at most `65500-N` for
+a name of length `N` (1..255). Exact per-route enforcement remains Stage 4.5.
+
+### Direction A: application → broker
+
+- `flags == 0`: the header `port` and `IPv4` bytes are ignored and the broker
+  uses the association's default destination (the initial default from
+  `ConnectUDP` if one was seeded). If the association has no valid default
+  (the normal early-activation case), the frame has no destination and the
+  broker drops it.
+- `flags == udpFlagDest` (`1`): the header `port` and `IPv4` are the explicit
+  per-datagram destination. They override any association default for this
+  frame and do not mutate the association. `port` must be non-zero; an explicit
+  destination with `port == 0` is invalid and the broker drops the frame. Any
+  IPv4 address, including `0.0.0.0`, is passed to the normal `destination()`
+  routing/rewrite rules.
+- `flags` with any bit other than bit 0 set (including `udpFlagDest` combined
+  with unknown bits) is malformed and the broker drops the frame. `reserved`
+  must be `0`; non-zero reserved is also malformed and dropped.
+- Frames shorter than the 8-byte header are dropped. Payload begins at byte 8
+  and may be empty.
+
+`readApp()` in `internal/broker/udp.go` now enforces the reserved-byte,
+unknown-flag and explicit-zero-port checks before routing. Previously it tested
+only `buf[0] & udpFlagDest`, so non-zero reserved bytes and unknown flags were
+silently accepted (unknown flags fell back to the default), and an explicit
+destination with port 0 reached `destination()` and was logged as an error;
+none of those changes the format or valid-frame behavior. Destination errors
+such as port zero after rewrite are still logged asynchronously and the frame
+is dropped.
+
+### Direction B: broker → application
+
+There is no destination flag in this direction: `flags` and `reserved` are
+always `0`, and `port`/`IPv4` are always present and mean the datagram's
+**source** address and port, never a destination or an association-default
+fallback. For a SOCKS5 relay reply, they come from the SOCKS5 UDP response
+header (the relay-reported source, with the synthetic hostname mapping restored
+by `responseIP()` when known); for a direct reply, they come from the peer
+address of the direct UDP socket. A source port of `0` is passed through as
+reported rather than rejected. `writeResponse()` fills the header and writes
+one frame under `writeMu`, so concurrent relay/direct readers cannot interleave
+frames. Payload starts at byte 8 and may be empty; a failed write closes the
+association.
