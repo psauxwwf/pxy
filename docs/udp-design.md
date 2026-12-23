@@ -139,9 +139,9 @@ previous logical state unchanged; it never causes a direct send fallback.
 
 | Owner | Holds | Sharing / lifetime |
 | --- | --- | --- |
-| Shim state (process memory) | Per-fd entry pointing to a shared socket object: logical state, shadow `bind` address (IP/port), default peer, `O_NONBLOCK`/`FD_CLOEXEC` flags, activation lock, reference count, original-vs-Unix fd identity. | `dup`/`dup2`/`dup3`/`F_DUPFD*` share the object; the entry and object are per-process and are not automatically shared across `fork`. Reused fd numbers get a fresh entry (never match a stale entry). |
-| Kernel fd | Original `AF_INET` `SOCK_DGRAM` fd before activation; after activation the application fd is the Unix `SOCK_SEQPACKET` endpoint obtained from the broker. While a local bind is recorded, a hidden `AF_INET` kernel socket bound to that address/port (the original fd before activation, or a reservation fd after activation) keeps the port reserved per 2.4. | Descriptor table and open-file description semantics are kernel-owned and shared across `dup` and `fork`; closing one duplicate does not destroy the object while another reference lives. |
-| Broker association | Broker-side `SOCK_SEQPACKET` peer, association id, mutable optional default destination, SOCKS5 control connection and relay UDP socket, optional direct UDP socket. | Created only on activation. Its lifetime ends on EOF/close of the last application-side endpoint fd (including kernel copies inherited by `fork`) or on broker shutdown; shim memory is never authoritative for broker resources. |
+| Shim state (process memory) | Per-fd entry pointing to a shared socket object: logical state, shadow `bind` address (IP/port), default peer, socket options, `O_NONBLOCK`, activation lock, reference count, original-vs-Unix fd identity and activation state. Each descriptor has its own fd number, entry generation and `FD_CLOEXEC` flag. | `dup`/`dup2`/`dup3`/`F_DUPFD*` share the object; the entry and object are per-process and are not automatically shared across `fork`. A `fork` copies the table and objects as a snapshot; `exec` discards all shim state (2.9). Reused fd numbers get a fresh entry with a new generation (never match a stale entry). |
+| Kernel fd | Original `AF_INET` `SOCK_DGRAM` fd before activation; after activation all application descriptors sharing the object refer to the Unix `SOCK_SEQPACKET` endpoint obtained from the broker. While a local bind is recorded, a hidden `AF_INET` kernel socket bound to that address/port (the original fd before activation, or a reservation fd after activation) keeps the port reserved per 2.4. | Descriptor table and open-file description semantics are kernel-owned and shared across `dup` and `fork`; closing one duplicate does not destroy the object while another reference lives. `exec` keeps only descriptors without `FD_CLOEXEC`, without their shim state. The hidden reservation fd is shim-owned, not application-visible, inherited by `fork`, and always `FD_CLOEXEC` (2.9). |
+| Broker association | Broker-side `SOCK_SEQPACKET` peer, association id, mutable optional default destination, SOCKS5 control connection and relay UDP socket, optional direct UDP socket. | Created only on activation. Its lifetime ends on EOF/close of the last application-side endpoint fd (including kernel copies inherited by `fork` or surviving `exec`) or on broker shutdown; shim memory is never authoritative for broker resources. |
 
 ### State table
 
@@ -151,8 +151,8 @@ previous logical state unchanged; it never causes a direct send fallback.
 | `bound` | Successful `bind()` (semantics in 2.4). | All `created` calls; `getsockname()` returns the recorded local address; send/receive as unconnected. | Shim records shadow local IP/port; the original kernel fd before activation or the hidden reservation fd after activation holds the address/port in the kernel. | `bind` failure (e.g. `EADDRINUSE`, `EADDRNOTAVAIL`, `EINVAL`, `EAFNOSUPPORT` or reservation-fd failure) leaves the previous state unchanged. Cannot report a fake successful bind if it cannot be honored. |
 | `connected` | Successful `connect()` with IPv4 peer (details in 2.2). | `send`, `recv`, `read`, `write`, `sendmsg`/`recvmsg`, plus `sendto`/`recvfrom` according to 2.7; `getpeername()` returns the default peer; `connect(AF_UNSPEC)` disconnects. | Shim records default peer; association if activated stores the default destination; kernel fd is original or Unix endpoint. | Argument, validation, activation or proxy failure at this transition returns the agreed error (broker/RPC failure currently `ECONNREFUSED`; final mapping in Stage 5) and leaves the previous state and peer unchanged. Re-connect validates the candidate before committing a new peer and reuses a live association (2.2). |
 | `disconnected` | `connect(AF_UNSPEC)` from `connected` (details in 2.3). | Same as `bound`/unconnected: `sendto`, `recvfrom`, `sendmsg`/`recvmsg`, reconnect; `bind` returns `EINVAL` once a local bind is recorded per 2.4. `send`/`write` returns `EDESTADDRREQ`; `getpeername` returns `ENOTCONN`. | Shim default peer and connected filter cleared; a live association is preserved (not recreated or closed) per 2.3, but its owner remains the broker. | `connect(AF_UNSPEC)` succeeds even when a previous peer existed; no direct fallback. Failed calls do not invent a peer. |
-| `activated` | Successful broker association from any non-closed state (timing per Stage 3). Logical bind/peer attributes are preserved. | All operations covered by the Stage 2 API matrix route through the shim and Unix `SOCK_SEQPACKET` frames; `poll`/`select`/`epoll`, `dup`, `close` according to 2.9/Stage 13. Unsupported options/calls fail explicitly rather than silently claiming success. | Shim owns routing state and frame format; broker association owns relay/direct sockets and lifecycle; kernel owns the replaced Unix fd and its flags. | Activation failure leaves prior state unchanged and returns an error (no direct bypass). After successful activation, datagram delivery errors may be asynchronous (Stage 5); unknown/unsupported configuration returns an explicit error where observable. |
-| `closed` | Successful `close()` of the last reference to the socket object (or process exit). | None on this descriptor: subsequent calls return `EBADF`. A new socket reusing the fd number starts at `created`. | Shim entry removed; kernel fd closed; if this was the last inherited/duplicated endpoint, broker association closes and releases relay/direct fds and goroutines. | `close` itself returns 0; double close on a reused fd must not touch the old object. Broker teardown is asynchronous and not reported as a data error. |
+| `activated` | Successful broker association from any non-closed state (timing per Stage 3). Logical bind/peer attributes are preserved. | All operations covered by the Stage 2 API matrix route through the shim and Unix `SOCK_SEQPACKET` frames; `poll`/`select`/`epoll`, `dup`, `close` according to 2.9/Stage 13. Unsupported options/calls fail explicitly rather than silently claiming success. | Shim owns routing state and frame format; broker association owns relay/direct sockets and lifecycle; kernel owns the replaced Unix endpoint, shared by all descriptors of the object, and its flags. | Activation failure leaves prior state unchanged and returns an error (no direct bypass). After successful activation, datagram delivery errors may be asynchronous (Stage 5); unknown/unsupported configuration returns an explicit error where observable. |
+| `closed` | Successful `close()` of a descriptor; the socket object closes when its last descriptor is released in this process (or on process exit). | None on this descriptor: subsequent calls return `EBADF`. A new socket reusing the fd number starts at `created`. | Shim entry removed; kernel fd closed; if this was the last inherited/duplicated endpoint copy across processes, broker association closes and releases relay/direct fds and goroutines. | `close` itself returns 0; double close on a reused fd must not touch the old object. Broker teardown is asynchronous and not reported as a data error. |
 
 ### Transition rules
 
@@ -164,7 +164,7 @@ previous logical state unchanged; it never causes a direct send fallback.
 | `connected` → `disconnected` | `connect(AF_UNSPEC)` | Clear default peer and connected filter; preserve shadow bind and a live association without recreating it per 2.3. | Stay `connected` with the previous peer and association; only invalid arguments fail. |
 | no-peer state → same state | `connect(AF_UNSPEC)` from `created`, `bound` or `disconnected` | Idempotent success; no peer, filter or association change. | Stay in the same no-peer state; only invalid arguments fail. |
 | `disconnected` → `connected` | `connect(IPv4)` | Validate candidate, commit new default peer and ensure/reuse association and relay per 2.2. | Stay `disconnected` with no peer, return error. |
-| any non-closed state → `activated` | Activation hook (early or first covered send/connect per Stage 3) | Request `ConnectUDP`, receive broker fd, replace application fd preserving flags; logical state preserved. | Previous state unchanged; covered call returns error; original fd remains owned by shim. |
+| any non-closed state → `activated` | Activation hook (early or first covered send/connect per Stage 3) | Request `ConnectUDP`, receive broker fd, replace every application descriptor sharing the socket object with the same Unix endpoint open file description, preserving `O_NONBLOCK` and each descriptor's `FD_CLOEXEC`; logical state preserved. | Previous state unchanged; covered call returns error; original fd remains owned by shim and no descriptor is replaced. |
 | unbound `activated` → `activated` with bind | `bind()` on an activated socket still in logical `created` (possible with early activation) | Create a hidden reservation socket, validate/record shadow bind per 2.4; existing association unchanged. | Stay unbound and activated with the previous association, return error. A socket that already has a recorded bind returns `EINVAL`. |
 | any non-closed state → `closed` | Last `close()`/process exit | Remove shim entry; close kernel fd; broker sees EOF on last copy and tears down association. | Closed descriptor yields `EBADF` on later ops; no direct fallback. |
 
@@ -818,3 +818,127 @@ Limitations inherited from earlier decisions remain: `LD_PRELOAD` interception,
 `fork`/`exec` behavior (2.9), event-loop registration identity (2.9), synthetic
 DNS reply source mapping (9.7), asynchronous broker/relay error signaling
 (Stage 5) and IPv6/direct-syscall/`io_uring` non-coverage.
+
+### Descriptor, process and event-loop semantics (2.9)
+
+This section fixes descriptor sharing, `close`/reuse, `fork`, `exec` and
+event-loop behavior for covered UDP sockets.
+
+**`dup`/`dup2`/`dup3`/`fcntl(F_DUPFD*)`**
+
+- `dup`, `dup2`, `dup3` and `fcntl(F_DUPFD)`/`F_DUPFD_CLOEXEC` create a new
+  per-fd entry pointing to the same shared socket object and increment its
+  per-process reference count. Shared fields are the logical state, shadow
+  bind, default peer, socket options, `O_NONBLOCK`, activation state/lock and
+  the descriptor set. Only the fd number, entry generation and `FD_CLOEXEC`
+  flag are per descriptor: `dup`/`F_DUPFD` clear `FD_CLOEXEC`, `dup3` sets it,
+  and `F_DUPFD_CLOEXEC` sets it, matching Linux.
+- Before activation, the duplicates share the original `AF_INET` kernel open
+  file description. Activation replaces every descriptor sharing the object
+  with the same broker-issued Unix `SOCK_SEQPACKET` endpoint open file
+  description, preserving `O_NONBLOCK` and each descriptor's `FD_CLOEXEC`; the
+  hidden reservation fd (if any) stays shim-owned, not application-visible and
+  `FD_CLOEXEC`.
+- `dup2` onto an occupied descriptor closes the target entry first (releasing
+  its reference to its own object, possibly closing that object's endpoint and
+  reservation), then points the target fd number at the source object with a
+  fresh generation. `dup2(fd, fd)` succeeds without changing the object or
+  `FD_CLOEXEC`; `dup3` with equal fds fails `EINVAL`. Replacing one descriptor
+  never changes other descriptors of either object. Queries through any
+  duplicate reflect the shared logical state; closing one copy keeps the object,
+  endpoint and broker association alive while any reference remains.
+
+**`close` and fd-number reuse**
+
+- `close` removes only that fd's entry, closes its kernel fd and decrements the
+  object's reference count. When the last reference in the process is released
+  (or at process exit), the shim closes the hidden reservation fd and discards
+  the object; the kernel closes its endpoint copy, and the broker association
+  ends only after EOF on the last endpoint copy across all processes. A
+  descriptor closed twice returns `EBADF`; if its number was reused, the stale
+  close must not touch the new file.
+- Every reused fd number receives a fresh entry and generation; object lookup
+  verifies the generation, so delayed work or hooks for an old object cannot
+  apply to a new socket or non-socket file at the same number. `close`/`dup2`
+  and in-flight covered calls on the object are serialized so a call observes
+  either the old or new descriptor, never a mixed state. Closing an unrelated
+  (non-covered) fd is delegated unchanged.
+
+**`fork`**
+
+- The shim registers `pthread_atfork` handlers. `prepare` takes the shim table
+  lock and every per-object lock in a fixed order so no thread holds them at
+  the instant of `fork`; `parent` releases them and `child` reinitializes all
+  shim mutexes/condition variables. Thus a multi-threaded parent cannot leave
+  a child with a permanently locked mutex, and activation/peer/fd replacement
+  is quiescent across the fork.
+- Each process gets an independent copy of the shim table and socket objects
+  with reference counts reflecting its own inherited descriptors; state changes
+  after `fork` (connect/disconnect, shadow bind, options, refcounts) are not
+  shared between processes. The kernel descriptor table is copied, so the
+  inherited application descriptors share the same back-end open file
+  description and broker association: before activation they refer to the same
+  original IPv4 socket; after activation they refer to the same Unix endpoint.
+  Reads consume queued datagrams for whichever process reads first, sends
+  interleave as whole frames, and each process applies its own copied connected
+  filter/peer state. The hidden reservation fd is inherited and keeps the port
+  reserved in the child; its `FD_CLOEXEC` flag is set.
+- The broker association lives until the last endpoint fd in every process
+  (including a child that kept a non-`FD_CLOEXEC` descriptor across `exec`) is
+  closed; the shim's per-process copy is never authoritative for broker
+  lifetime (7.7).
+
+**`exec` and explicit limitation**
+
+- `exec` keeps only descriptors without `FD_CLOEXEC` and closes the hidden
+  reservation fd (always `FD_CLOEXEC`). All shim state is process memory and is
+  lost; the new program's shim starts with an empty table.
+- **Explicit limitation:** an inherited descriptor that was already activated
+  and is kept across `exec` remains the Unix `SOCK_SEQPACKET` endpoint to the
+  old association, but the new program has no shim state for it. It is not
+  recognized as a covered `AF_INET` UDP socket: `getsockname`/`getsockopt` see
+  the Unix endpoint (`AF_UNIX`, `SOCK_SEQPACKET`), raw frames include the 8-byte
+  header, and later UDP hooks treat it as an ordinary non-covered fd (no peer
+  tracking, filter or translation, and no transparent proxy behavior). An
+  inherited *unactivated* IPv4 fd without `FD_CLOEXEC` is likewise unknown to
+  the new shim and behaves as a normal native UDP socket, so it is not proxied.
+  Programs expecting UDP semantics across `exec` must recreate the socket in
+  the new image.
+- **Required negative test (Stage 12.7/16.6):** exec a child that keeps a
+  non-`FD_CLOEXEC` inherited activated UDP fd and assert the documented loss of
+  shim state (Unix `AF_UNIX`/`SOCK_SEQPACKET` identity or header-bearing raw
+  read, no IPv4 `getsockname()`), plus the `FD_CLOEXEC` companion where the
+  child sees `EBADF` and the parent's association remains usable.
+
+**`poll`/`select`/`epoll` readiness**
+
+- Readiness is the kernel readiness of the current application endpoint. Before
+  activation this is the original `AF_INET` fd: writable immediately, readable
+  only for data queued locally (no association/relay traffic before
+  activation). After activation it is the Unix `SOCK_SEQPACKET` endpoint:
+  readable when at least one complete admitted datagram frame is queued
+  (connected-peer filtering per 2.7 is applied at admission, so filtered
+  datagrams do not signal readiness), writable when a frame can be queued
+  without blocking. Nonblocking `EAGAIN`, `SO_RCVTIMEO`/`SO_SNDTIMEO` and
+  `poll`/`select` timeouts follow the endpoint/queue rules; broker/relay errors
+  remain asynchronous (Stage 5), while endpoint EOF/broker teardown surfaces as
+  readable/HUP with no direct fallback.
+- `poll` and `select` take fd numbers and therefore work across activation
+  transparently. `epoll` registers interest against the fd's current open file
+  description, not the fd number. **Pre-activation registration limitation:**
+  an `epoll_ctl` registration made on the original `AF_INET` fd before lazy
+  activation is not inherited by the replacement Unix endpoint fd (the old
+  open file description is replaced/closed); the application must re-add the
+  fd to the epoll instance after activation (2.8, 3.3). Early activation avoids
+  this because registration already targets the Unix endpoint. Duplicated
+  descriptors share the endpoint open file description; adding a second
+  duplicate of the same endpoint returns `EEXIST` as on Linux, and events
+  through any duplicate refer to the shared object.
+- **Level-triggered** readiness is reported on every wait while a complete
+  datagram remains unread (`MSG_PEEK` keeps it readable), and write readiness
+  repeats while the endpoint can accept frames. **Edge-triggered** (`EPOLLET`)
+  follows normal kernel endpoint semantics: one notification per readiness
+  transition, so the application must drain all datagrams (until `EAGAIN`) or
+  write until blocked, using nonblocking I/O; frames already queued when an
+  edge is consumed do not generate a new edge. `EPOLLEXCLUSIVE` and other
+  advanced epoll features are outside the MVP API matrix (2.8).
