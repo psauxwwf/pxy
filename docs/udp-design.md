@@ -1552,3 +1552,51 @@ packet path. Its residual differences are explicit and handled by the state
 model/API matrix rather than hidden. The Stage 3.6 architecture gate is
 therefore passed; implementation may proceed on the covered-socket contract,
 not on a claim of path-independent transparency.
+
+## Stage 3.7: Stage 3 decision record
+
+Stage 3 (3.1–3.6) is complete and the architecture gate has passed. The
+experiments were temporary programs under `/tmp/opencode` (not committed);
+no experimental binaries or source files were added to `bin/` or the
+repository.
+
+**Chosen IPC contract:**
+
+- **Endpoint and framing:** a covered IPv4 `SOCK_DGRAM` application fd is
+  replaced by a broker-issued Unix `SOCK_SEQPACKET` endpoint over an abstract
+  Unix socketpair (`SCM_RIGHTS` transfer via `ConnectUDP`). Each frame is an
+  8-byte header `[flags:1, reserved:1, port:2 BE, IPv4:4]` followed by the
+  payload. Message boundaries are preserved; an empty user payload is an
+  8-byte frame, while a 0-byte read is peer EOF (3.1).
+- **Activation:** **early activation at `socket()`**. The shim sends
+  `ConnectUDP` with zero IP/port and returns an fd already pointing at the
+  Unix endpoint; no lazy fd replacement occurs later. `bind()` is a local
+  hidden `AF_INET` reservation, and `connect()`/send validate against the
+  existing association. Failure fails `socket()` closed with no direct
+  fallback (3.4).
+- **Descriptor/epoll consequences:** `dup2()` does not retarget existing
+  duplicates or migrate epoll registrations, and epoll keys registrations by
+  `(open file description, fd number)`. Early activation establishes the
+  endpoint before any duplicate or `epoll_ctl()`, avoiding stale
+  registrations and post-activation re-adds (3.3).
+- **Shared state:** a per-process fd table (slot state, nonzero generation,
+  `pxy_socket*`) points to reference-counted heap `pxy_socket` objects shared
+  by `dup`/`dup2`/`dup3` and protected by ordered locks
+  (`table.lock` → object locks in sorted order). State is ordinary process
+  memory, copied on `fork` (with `pthread_atfork` handling); only the kernel
+  Unix endpoint and broker association are shared across processes. fd reuse
+  is guarded by slot generation and object id (3.5).
+- **Payload limits:** max wire UDP datagram is 65 507 bytes. Application
+  payload limits are per route/address type: direct IPv4 ≤ 65 507, SOCKS5
+  IPv4 ≤ 65 497 (`65507 - 10`), SOCKS5 domain `N` (`1..255`) ≤
+  `65500 - N`. `udpMaxDatagram = 65536` is the read/allocation ceiling
+  (IPC frame buffer 65 544), not a promised payload maximum; oversized or
+  overlong-name datagrams fail explicitly (`EMSGSIZE`, no silent truncation).
+  The Unix `SOCK_SEQPACKET` side has ample headroom under default buffers
+  (3.2).
+- **Alternatives gate:** keeping the native `AF_INET` fd or lazy replacement
+  was rejected as less transparent (event-loop interception, stale epoll
+  registrations, duplicate/fork races); the residual differences of early
+  replacement (socket-identity emulation, `/proc` visibility, `exec`
+  inheritance, hidden bind reservation) are documented and covered by the
+  Stage 2 contract (3.6).
