@@ -484,7 +484,9 @@ func (a *udpAssociation) sendProxied(host string, port int, payload []byte) erro
 // as an unauthenticated datagram without closing the association (Stage 9.6).
 // Malformed datagrams and fragments (FRAG != 0) from the relay are rejected by
 // parseSOCKS5UDP and dropped as a datagram-level loss without closing the
-// association.
+// association. A reply whose reported source cannot be mapped to IPv4 (an
+// unknown hostname or an IPv6 literal) is likewise dropped as a datagram-level
+// loss instead of being reported as 0.0.0.0 (Stage 9.7).
 func (a *udpAssociation) readRelay(udp *net.UDPConn, relay *net.UDPAddr) {
 	buf := make([]byte, udpMaxDatagram)
 	for {
@@ -499,7 +501,11 @@ func (a *udpAssociation) readRelay(udp *net.UDPConn, relay *net.UDPAddr) {
 		if !ok {
 			continue
 		}
-		a.writeResponse(a.server.responseIP(host), port, payload)
+		ip, ok := a.server.responseIP(host)
+		if !ok {
+			continue
+		}
+		a.writeResponse(ip, port, payload)
 	}
 }
 
@@ -537,20 +543,27 @@ func (a *udpAssociation) writeResponse(ip [4]byte, port int, payload []byte) {
 	}
 }
 
-func (s *Server) responseIP(host string) [4]byte {
+// responseIP maps a SOCKS5 reply source reported by the relay to the four-byte
+// IPv4 source in the broker -> application frame (Stage 9.7). A literal IPv4 is
+// returned unchanged, even when the same text is also a synthetic hostname key,
+// so a relay reporting the real IPv4 of a domain destination is never rewritten
+// to the synthetic address or to 0.0.0.0. A hostname with an existing broker
+// mapping (created by Lookup with ProxyDNS enabled) maps to that stable
+// synthetic IPv4. An unknown hostname has no reverse mapping and an IPv6 literal
+// has no IPv4 representation, so both return ok=false: readRelay drops the
+// reply rather than inventing a shared address (in particular 0.0.0.0 or one
+// synthetic address for different unknown senders) or issuing a DNS lookup.
+func (s *Server) responseIP(host string) ([4]byte, bool) {
+	if parsed := net.ParseIP(host).To4(); parsed != nil {
+		var out [4]byte
+		copy(out[:], parsed)
+		return out, true
+	}
 	name := strings.ToLower(strings.TrimSuffix(host, "."))
 	s.mu.Lock()
 	ip, ok := s.names[name]
 	s.mu.Unlock()
-	if ok {
-		return ip
-	}
-	if parsed := net.ParseIP(host).To4(); parsed != nil {
-		var out [4]byte
-		copy(out[:], parsed)
-		return out
-	}
-	return [4]byte{}
+	return ip, ok
 }
 
 func socks5UDPDatagram(host string, port int, payload []byte) []byte {

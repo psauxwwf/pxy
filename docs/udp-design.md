@@ -1992,8 +1992,9 @@ There is no destination flag in this direction: `flags` and `reserved` are
 always `0`, and `port`/`IPv4` are always present and mean the datagram's
 **source** address and port, never a destination or an association-default
 fallback. For a SOCKS5 relay reply, they come from the SOCKS5 UDP response
-header (the relay-reported source, with the synthetic hostname mapping restored
-by `responseIP()` when known); for a direct reply, they come from the peer
+header through `responseIP()` (a literal IPv4 is returned unchanged, a known
+hostname maps to its stable synthetic IPv4, and a reply with an unknown
+hostname or unmapped IPv6 is dropped; Stage 9.7); for a direct reply, they come from the peer
 address of the direct UDP socket. A source port of `0` is passed through as
 reported rather than rejected. `writeResponse()` fills the header and writes
 one frame under `writeMu`, so concurrent relay/direct readers cannot interleave
@@ -2464,7 +2465,7 @@ diagnostics unless `quiet`, or not at all:
 | SOCKS5 relay local send errors | `sendProxied()` returns `WriteToUDP` errno; `readApp()` logs it and drops the datagram. No error frame or synchronous errno reaches the sender. |
 | Direct UDP send errors | `sendDirect()` returns encode/size/socket/`WriteToUDP` errno; `readApp()` logs and drops. Later datagrams continue to use the same direct socket unless association closes. |
 | `readApp()` loop errors | `a.app.Read` error/EOF ends `readApp()`; deferred `a.close()` cancels the association context, closes relay control/UDP and direct UDP, removes the association, and causes application-side EOF/`EPIPE` on subsequent I/O. Malformed frames and silent validation drops do not close the association. No error is logged for a plain read-loop exit. |
-| Relay response loop (`readRelay()`) | `ReadFromUDP` error currently returns silently (no log, no close), so replies simply stop while the stored relay remains non-nil. Malformed SOCKS5 reply (`parseSOCKS5UDP` fails) is dropped silently. Unknown/synthetic hostname mapping in `responseIP()` falls back to `0.0.0.0` rather than an error. |
+| Relay response loop (`readRelay()`) | `ReadFromUDP` error currently returns silently (no log, no close), so replies simply stop while the stored relay remains non-nil. Malformed SOCKS5 reply (`parseSOCKS5UDP` fails) is dropped silently. A relay reply source that `responseIP()` cannot map to IPv4 (unknown hostname or IPv6) is also dropped silently as a datagram-level loss instead of being reported as `0.0.0.0`; the association stays open (Stage 9.7). |
 | Direct response loop (`readDirect()`) | `ReadFromUDP` error returns silently; non-IPv4 source is dropped; otherwise response is framed to the app. |
 | Response delivery to application | `writeResponse()` `a.app.Write` failure closes the association. The application sees socketpair EOF/HUP (read) or `EPIPE`/`ECONNRESET` (later write), not an errno for the original send. Frames rejected by the shim parser are Stage 11.9 scope. |
 | Relay TCP control failure | A per-relay control watcher (Stage 6.7) reads the TCP control connection; unexpected EOF/error tears down the whole association (app endpoint, relay UDP/control and direct UDP), so later I/O observes association closure. Stage 6.8 makes this fatal: no automatic re-associate/recreate, zero retries; no direct fallback. |
@@ -4298,5 +4299,75 @@ and both directions remain alive, with no extra application frames.
 Verification with `LD_PRELOAD` unset:
 `LD_PRELOAD= go test ./internal/broker -run '^(TestReadRelay|TestUDPGoroutinesUDPReadErrorDoesNotCloseAssociation)' -count=20 -timeout=120s`,
 `CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestReadRelay|TestUDPGoroutinesUDPReadErrorDoesNotCloseAssociation)' -count=20 -timeout=180s`,
+`LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.7: reverse mapping of relay response sources
+
+**Decision: `responseIP()` returns a literal IPv4 unchanged, maps a known
+hostname to its existing synthetic IPv4, and reports an unknown hostname or an
+IPv6 literal as unmappable so `readRelay()` drops that reply as a
+datagram-level loss.** The broker-to-application frame header is only four
+bytes of IPv4 plus a 16-bit port, so a relay-reported source has to follow
+this explicit mapping instead of the old common `0.0.0.0` fallback:
+
+- **Real IPv4 from the relay:** if the SOCKS5 UDP response header carries
+  `ATYP=1` (or any textual IPv4 accepted by `net.ParseIP(...).To4()`), that
+  literal IPv4 is copied unchanged into the frame header. It is not rewritten
+  to the synthetic address of the domain request it answers and not to
+  `0.0.0.0`. Literal parsing takes precedence over the synthetic hostname map,
+  so even a hostname key that happens to look like an IPv4 string cannot
+  replace the relay's real IPv4. A literal `0.0.0.0` reported by the relay is
+  still a real literal IPv4 and is passed through as such; it is distinct from
+  an unmappable source.
+- **Known domain name:** if the header carries a hostname that already has a
+  broker reverse mapping (`names`, created by `Lookup` with `ProxyDNS`
+  enabled), the response frame uses that stable synthetic IPv4. Matching
+  normalizes the relay hostname with lowercase and one trailing-dot removal,
+  the same way `Lookup` stores keys. Different known hostnames have distinct
+  synthetic addresses from `Lookup`, so they remain distinguishable as
+  application-visible senders.
+- **Unknown domain name:** a hostname with no existing broker mapping has no
+  IPv4 source mapping without a DNS lookup or a fabricated address. It is
+  treated as unmappable: `responseIP()` returns `ok=false` and `readRelay()`
+  drops the reply silently. No DNS query is issued, and the association stays
+  open for later replies. Two different unknown hostnames therefore never
+  collapse into one shared address (in particular not `0.0.0.0`); neither is
+  delivered.
+- **IPv6:** a SOCKS5 `ATYP=4` source literal is outside the IPv4-only shim
+  socket model and is dropped the same way when it does not reduce to IPv4.
+  An IPv4-mapped IPv6 literal (`::ffff:a.b.c.d`) is normalized by the parser
+  and `net.ParseIP(...).To4()` to its actual IPv4 address and is returned as
+  that literal IPv4; other IPv6 literals (`::1`, `2001:db8::1`, ...) are
+  unmappable and dropped.
+
+Dropping was chosen over allocating new synthetic addresses on the reply path
+because an unknown name or IPv6 sender has no established forward mapping:
+allocating one would risk colliding with real IPv4 sources or the configured
+synthetic subnet, would consume DNS mapping space, would require a reverse
+routing decision if the application echoed `recvfrom`'s source back, and would
+misrepresent an IPv6 source as IPv4. Real IPv4 and known hostname replies keep
+their exact/documented addresses, and unmappable replies are a datagram-level
+loss like malformed relay replies. For a connected synthetic-DNS peer this is
+consistent with Stage 2.7: a legitimate reply whose relay header reports the
+real destination IPv4 is delivered with that real IPv4, not the synthetic peer
+address.
+
+`TestUDPResponseIPMapping` in `internal/broker/udp_reverse_source_test.go`
+covers the pure mapping table: real IPv4, literal precedence over a
+numeric-looking synthetic hostname key, literal `0.0.0.0`, IPv4-mapped IPv6,
+known hostnames (including case/trailing-dot normalization and two distinct
+mappings), two distinct unknown hostnames, global/loopback IPv6 and empty
+input. `TestReadRelayResponseSourceMapping` drives all cases end to end over
+the offline mock SOCKS5 relay: a domain request answered with real IPv4 yields
+that real IPv4, known domain replies yield their stable synthetic addresses,
+different known and real senders stay distinct, and two unknown hostnames plus
+an IPv6 reply are dropped (`0.0.0.0` never delivered), followed by a valid
+barrier reply that proves the association is still alive with no extra frames.
+No external network or `LD_PRELOAD` is used.
+
+Verification with `LD_PRELOAD` unset:
+`LD_PRELOAD= go test ./internal/broker -run '^(TestUDPResponseIPMapping|TestReadRelayResponseSourceMapping)$' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestUDPResponseIPMapping|TestReadRelayResponseSourceMapping)$' -count=20 -timeout=180s`,
 `LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
 `CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.
