@@ -875,6 +875,103 @@ func TestUDPAssociateHandshakeUsesReadTimeout(t *testing.T) {
 	}
 }
 
+func TestUDPAssociateControlStaysOpenAfterReadTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverResult := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		defer conn.Close()
+		if _, err := read(conn, 3); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := writeAll(conn, []byte{5, 0}); err != nil {
+			serverResult <- err
+			return
+		}
+		if _, err := read(conn, 10); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := writeAll(conn, []byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}); err != nil {
+			serverResult <- err
+			return
+		}
+		marker, err := read(conn, 1)
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		if marker[0] != 'Z' {
+			serverResult <- fmt.Errorf("unexpected marker %q", marker)
+			return
+		}
+		if err := writeAll(conn, []byte{'A'}); err != nil {
+			serverResult <- err
+			return
+		}
+		if _, err := read(conn, 1); !errors.Is(err, io.EOF) {
+			serverResult <- fmt.Errorf("control close: got %v, want EOF", err)
+			return
+		}
+		serverResult <- nil
+	}()
+	const readTimeout = 150 * time.Millisecond
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}}
+	c.ConnectTimeout = time.Second
+	c.ReadTimeout = readTimeout
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	relay, err := UDPAssociate(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The request-scoped context and handshake deadline are both finished once
+	// control has been handed off, so the connection must outlive ReadTimeout.
+	cancel()
+	time.Sleep(3 * readTimeout)
+	if err := writeAll(relay.Control, []byte{'Z'}); err != nil {
+		relay.Control.Close()
+		t.Fatalf("control write after ReadTimeout: %v", err)
+	}
+	ackCh := make(chan error, 1)
+	go func() {
+		ack, err := read(relay.Control, 1)
+		if err == nil && ack[0] != 'A' {
+			err = fmt.Errorf("unexpected ack %q", ack)
+		}
+		ackCh <- err
+	}()
+	select {
+	case err := <-ackCh:
+		if err != nil {
+			relay.Control.Close()
+			t.Fatalf("control read after ReadTimeout: %v", err)
+		}
+	case <-time.After(time.Second):
+		relay.Control.Close()
+		t.Fatal("control read hung after handshake")
+	}
+	relay.Control.Close()
+	select {
+	case err := <-serverResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mock SOCKS5 server did not observe control close")
+	}
+}
+
 func TestUDPAssociateSuccess(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
