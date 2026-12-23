@@ -3925,3 +3925,48 @@ the same selection with `-race` and `-count=50`,
 `go test -race ./internal/broker -count=1 -timeout=240s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 8.7: proxy hostname preservation and `dns.proxy: false`
+
+For the proxy route, the broker preserves a destination hostname through
+`destination()` into `socks5UDPDatagram()` when the synthetic DNS map has a
+reverse mapping (`ips`). Such a mapping is created by `Lookup` only with
+`ProxyDNS` enabled. Both initial-default and explicit-destination frames then
+encode SOCKS5 UDP domain `ATYP=3` with the normalized lowercase hostname (no
+trailing dot), its length byte, the big-endian port and the unchanged payload,
+instead of the synthetic IPv4; no direct UDP socket is created. The shared
+`destination()` path means the TCP `Connect` contract is unchanged.
+
+Local resolutions are deliberately not presented as remote DNS:
+
+- With `ProxyDNS` enabled, a non-`localname` `/etc/hosts` snapshot entry returns
+  its stored IPv4 and is not marked direct. If routing selects the proxy, the
+  SOCKS5 UDP datagram uses IPv4 `ATYP=1` with that stored address and port, not
+  the hosts hostname, because the address already came from local resolution.
+- With `ProxyDNS` disabled, a non-`localname` `Lookup` returns `Direct` with a
+  zero IPv4 before consulting the hosts snapshot, creates no synthetic mapping,
+  and `Reverse` for that locally resolved IPv4 stays `Direct` with an empty
+  name. When the application sends that locally resolved IPv4 to a proxied
+  destination, the SOCKS5 UDP datagram uses IPv4 `ATYP=1`, never a domain name.
+- `localname` still resolves through the system resolver even with
+  `ProxyDNS` disabled and returns `OK` with the resolved IPv4, but every
+  returned IPv4 is marked in `local`, so the UDP route is direct (actual
+  loopback delivery, direct UDP socket, no relay connection or datagram).
+
+`TestUDPProxyKnownHostnameDomain` covers the synthetic hostname mapping and
+observes the exact domain-ATYP relay bytes. `TestUDPProxyHostsSnapshotStaysIPv4`
+covers a local hosts snapshot on a proxied destination. Both clear the hosts
+snapshot and use an injected resolver/canceled lookup context to avoid real
+DNS. `TestUDPProxyDNSDisabledLocalResolution` covers the disabled-`ProxyDNS`
+hosts/non-localname proxy IPv4 datagram and reverse-reply status, plus a
+`localname` direct loopback delivery. All use only `127.0.0.1` loopback sockets,
+the local mock SOCKS5 UDP relay and bounded deadlines. They observe outgoing
+datagrams, routing and reverse status only, not relay responses, real
+`/etc/hosts` loading, the platform resolver, the C shim or later stage checks.
+No implementation change was needed.
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run '^(TestUDPProxyKnownHostnameDomain|TestUDPProxyHostsSnapshotStaysIPv4|TestUDPProxyDNSDisabledLocalResolution)$' -count=20 -timeout=120s`,
+the same selection with `-race -count=30 -timeout=180s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./internal/broker -count=1 -timeout=240s`.
