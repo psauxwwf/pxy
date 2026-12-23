@@ -2830,9 +2830,10 @@ Stage 10/11 work.
   association. Neither side adds a user-space send queue: a covered send writes
   one frame directly to the application endpoint, and the broker has one
   `readApp()` goroutine that reads and processes one frame at a time. Queue
-  capacity is bounded by the kernel endpoint buffers (`SO_SNDBUF`/`SO_RCVBUF`
-  and Unix socket defaults; observed in Stage 3.1/3.2), not by a fixed frame
-  count. Queue full is therefore normal backpressure, not memory growth.
+  capacity is bounded by the kernel's Unix socket send-buffer accounting
+  (`SO_SNDBUF` on the sending endpoint, subject to Unix socket defaults), not
+  by a fixed frame count. On Linux `SO_RCVBUF` has no effect on AF_UNIX
+  sockets; see Stage 7.8. Queue full is normal backpressure, not memory growth.
 - **Application → broker when the queue is full.** A blocking application
   endpoint waits for `readApp()` to drain records, subject to
   `O_NONBLOCK` and `SO_SNDTIMEO` (Stage 2.8). A socket with `O_NONBLOCK`, or a
@@ -2870,9 +2871,10 @@ Stage 10/11 work.
 - **Buffer sizes and locking.** `readApp()` allocates one
   `udpHeaderSize + udpMaxDatagram = 8 + 65536 = 65544`-byte buffer and uses it
   frame by frame; relay/direct readers use one 65536-byte buffer per socket;
-  `writeResponse()` allocates only the current reply frame (at most
-  8 + 65507 bytes) and serializes concurrent relay/direct replies with
-  `writeMu` so frames cannot interleave. A reply write failure closes the
+  each `writeResponse()` call allocates one current reply frame (at most
+  8 + 65507 bytes); a relay and direct reader can each hold one concurrently,
+  including a frame waiting for `writeMu`. The mutex serializes writes so
+  frames cannot interleave. A reply write failure closes the
   association; `readApp()` exits on any read error/EOF (including broker-side
   close) with deferred `a.close()`, and `readRelay()`/`readDirect()` return on
   `ReadFromUDP` error or closed socket. No per-datagram goroutine or growing
@@ -2958,7 +2960,8 @@ readers is Stage 7.5/7.9 scope.
 
 ### System resource exhaustion and rollback
 
-Resource limits fail closed with no partial association or direct fallback:
+Recoverable socket/fd resource failures fail closed with no partial association
+or direct fallback:
 shim-side kernel syscall failures keep their Linux errno; broker-side setup
 failures produce a `Failed` reply (v1 has no errno field, so the shim maps it
 to `ECONNREFUSED` per Stage 5.3) and are logged unless `quiet`.
@@ -2969,7 +2972,7 @@ to `ECONNREFUSED` per Stage 5.3) and are logged unless `quiet`.
 | Broker `newUDPAssociation()` socketpair/name/file setup | `syscall.Socketpair` failure (`EMFILE`, `ENFILE`, `ENOMEM`, `ENOBUFS`, `EAFNOSUPPORT`, ...), abstract `Bind` failure (`EADDRINUSE` on an unexpected name collision, `ENAMETOOLONG`, ...), `os.NewFile`/`net.FileConn`/type-assertion failure. | Each branch closes both socketpair fds (or whichever `os.File`/conn owns them), including on partial setup. The association is not registered and `handle()` replies `Failed` with no fd; shim sees `ECONNREFUSED`. Names use the random server token plus monotonic `id` under `s.mu` (Stage 7.3), so collisions are not expected; `EADDRINUSE` still rolls back cleanly. |
 | Broker initial default / relay setup inside `ConnectUDP` | `net.ListenUDP` (`EMFILE`, `ENFILE`, `ENOMEM`, `EADDRINUSE`, ...) or `chain.UDPAssociate()` errors; proxy config/routing errors. | `a.close()` plus `appFile.Close()` closes the association endpoint/relay and removes any partial state before returning `Failed`. If the reply cannot be sent, `handle()` closes the association. |
 | Broker lazy direct/relay setup after activation | `sendDirect()` first `net.ListenUDP` failure or `sendProxied()` `ensureRelay()` `net.ListenUDP`/`UDPAssociate` failure; per-send `ENOBUFS`/`ENOMEM`/`EMSGSIZE` from `WriteToUDP`. | Logged unless `quiet`; the datagram is dropped. `directUDP`/`relay` stays `nil` on failed creation so a later datagram retries; an existing association remains open. No direct fallback. |
-| Association/goroutine/memory limits | One `readApp()` goroutine per association; one `readRelay()` per live relay; one `readDirect()` per direct socket; fixed frame buffers as above. No explicit maximum association count is enforced in the current scaffold. | Effective capacity is bounded by kernel fds/memory/system limits; exhaustion of `socketpair`/fds returns `Failed`/`ECONNREFUSED` as above. Stage 7.8 fixes the maximum-association and queue/cleanup policy; this stage documents the per-association bounds and requires the same rollback on exhaustion. Shim table/object allocation failure must fail the covered call without leaking an fd; details are Stage 3.5/10. |
+| Association/goroutine/memory limits | One `readApp()` goroutine per association; one `readRelay()` and one control watcher per live relay; one `readDirect()` per direct socket; fixed frame buffers as above. No explicit maximum association count is enforced in the current scaffold. | Effective capacity is bounded by kernel fds/memory/system limits; recoverable exhaustion of `socketpair`/fds returns `Failed`/`ECONNREFUSED` as above. Stage 7.8 documents the system-dependent limits and tests reachable failures. Process-wide OOM need not be recoverable. Shim table/object allocation failure must fail the covered call without leaking an fd; details are Stage 3.5/10. |
 
 Verification for this documentation-only stage: `go test ./...` and the C11
 syntax check on `src/libpxy.c`
@@ -3594,4 +3597,92 @@ explicitly passed child fd survives exec.
 
 Verification with `LD_PRELOAD` unset and downloads disabled:
 `go test -race ./internal/broker -run '^TestUDPAssociationLastApplicationFD$' -count=20 -timeout=180s`,
+`go test ./...`, `go test -race ./...`, and `go vet ./...`.
+
+## Stage 7.8: association and queue limits
+
+The current broker deliberately has **no configured association-count limit**
+or fixed queue length. Its effective capacity depends on available resources in
+each process and Linux network namespace; it is not a number that can be
+deduced from the configured proxy alone. This documents the existing design
+rather than adding a global constant.
+
+- Each live association has one broker-side Unix `SOCK_SEQPACKET` descriptor
+  and one application-side endpoint descriptor after handoff. During setup,
+  both ends are in the broker and `net.FileConn` duplicates the broker end
+  temporarily, requiring three available broker fd slots at that instant.
+  The control RPC and concurrent requests need further descriptors. A live
+  proxy relay additionally holds one broker UDP and one TCP control fd;
+  a used direct route holds another broker UDP fd. Route selection temporarily
+  opens a UDP fd. Duplication, fork, a planned shim bind-reservation fd, and
+  the application's other files add further process-specific pressure.
+- Linux `RLIMIT_NOFILE` is one greater than the largest fd number the process
+  may allocate, not an association quota. The broker and application have
+  separate fd tables and limits; inspect `/proc/<pid>/limits` and
+  `/proc/<pid>/fd`. Other open fds and concurrent setup mean there is no
+  reliable formula equating this limit to a usable association count.
+  System-wide open-file exhaustion can produce `ENFILE` (`fs.file-max` and
+  `/proc/sys/fs/file-nr`); `/proc/sys/fs/nr_open` caps raising the hard
+  `RLIMIT_NOFILE`. Kernel memory, process address space, container/cgroup
+  memory, proxy capacity and UDP port availability can be tighter.
+- A handed-off fd also consumes the receiver's fd limit. Linux can discard
+  excess received `SCM_RIGHTS` fds and set `MSG_CTRUNC`; since Linux 4.5 an
+  unprivileged sender can also hit `ETOOMANYREFS` when too many fds are in
+  flight against `RLIMIT_NOFILE`. These are separate from socketpair creation.
+  The planned shim must reject missing/truncated rights, not fall back to a
+  native socket; its implementation and end-to-end tests remain future work.
+- IDs are monotonically allocated from 1 to `2^64-1` per broker, including
+  attempts that later fail. At exhaustion creation returns an error rather
+  than wrapping or reusing an ID. This is an identifier lifetime bound, not a
+  practical simultaneous-association limit (Stage 7.3).
+- For each direction the Linux AF_UNIX sender's `SO_SNDBUF` controls kernel
+  send-memory accounting; `SO_RCVBUF` has no effect for AF_UNIX. The initial
+  send-buffer default and unprivileged setting ceiling are
+  `/proc/sys/net/core/wmem_default` and `wmem_max`; Linux doubles a requested
+  `SO_SNDBUF` for accounting and returns the doubled value through
+  `getsockopt`. The number and total payload bytes of records that fit depend
+  on kernel bookkeeping, record size and kernel version, not just the reported
+  byte value. The Stage 3 experiment is an observation, not a universal queue
+  limit. UDP relay/direct sockets have their own kernel buffers, subject to
+  UDP memory pressure and port allocation (`ip_local_port_range` and reserved
+  ports); proxy, network-device and network queues have separate limits.
+- Broker user-space memory is bounded **per association**, not globally:
+  `readApp` uses 65544 bytes; each active relay/direct reader uses 65536
+  bytes; up to two reply frames can coexist while the relay and direct readers
+  contend for `writeMu`. Goroutine stacks, association/map state, Go allocation
+  overhead and kernel buffers are additional. No per-datagram goroutines or
+  unbounded application-level datagram queue are added. Total resource usage
+  still grows with the number of associations; OOM or a cgroup kill can
+  terminate the process instead of yielding a recoverable error.
+
+On recoverable setup failure the broker returns `Failed` without an fd and
+closes partial resources; protocol v1 carries no errno. A lazy proxied send
+failure drops and logs the datagram without opening a direct socket, and a
+later datagram may retry. Queue-full nonblocking writes return `EAGAIN` without
+closing the association; after the reader drains, retry can succeed. In the
+reverse direction `writeResponse` can block until the application drains or
+the association is closed; closing unblocks it. A successful frame write is
+not a network delivery guarantee. These are broker/kernel observations, not
+proof that the still-unimplemented shim exposes the planned application errno.
+
+`TestUDPAssociationFDExhaustion` runs a separate exec child with its soft
+`RLIMIT_NOFILE` reduced to at most 128 and fills only that child's fd table.
+It checks actual `EMFILE` from socketpair, failed `ConnectUDP` without rights,
+lazy relay allocation and its asynchronous proxied path, absence of a packet
+at a local target, `net.FileConn` duplication failure with both socketpair
+ends closed, recovery after releasing fds, registry and fd cleanup.
+`TestUDPAssociationQueueExhaustion` bounds only its own socket buffers: it
+fills both directions, checks `EAGAIN`, association survival, retry after
+drain, blocked reply-writer release on close, cleanup, and no direct packet.
+The tests do not exhaust system-wide files, memory, UDP ports or `SCM_RIGHTS`
+in-flight limits, and do not test shim hooks.
+
+Linux references: [getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html),
+[unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html),
+[socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html) and
+[udp(7)](https://man7.org/linux/man-pages/man7/udp.7.html).
+Other OS implementations may differ and are not supported by this project.
+
+Verification with `LD_PRELOAD` unset and downloads disabled:
+`go test -race ./internal/broker -run '^TestUDPAssociation(FDExhaustion|QueueExhaustion)$' -count=10 -timeout=120s`,
 `go test ./...`, `go test -race ./...`, and `go vet ./...`.
