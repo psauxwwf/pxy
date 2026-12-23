@@ -814,3 +814,131 @@ func TestSOCKS5UDPDatagramIPv4(t *testing.T) {
 		})
 	}
 }
+
+func TestSOCKS5UDPDatagramDomain(t *testing.T) {
+	cases := []struct {
+		name    string
+		host    string
+		port    int
+		payload []byte
+	}{
+		{
+			name:    "single-byte-domain-zero-port-nil-payload",
+			host:    "a",
+			port:    0,
+			payload: nil,
+		},
+		{
+			name:    "mixed-case-preserved-empty-payload",
+			host:    "Mixed.Case.Example",
+			port:    0x0102,
+			payload: []byte{},
+		},
+		{
+			name:    "trailing-dot-preserved-max-port-binary-payload",
+			host:    "Trailing.Dot.Example.",
+			port:    65535,
+			payload: []byte{0, 0xff, 0x80, 0, 1},
+		},
+		{
+			name:    "utf8-length-is-bytes",
+			host:    "münchen.example",
+			port:    1,
+			payload: []byte("x"),
+		},
+		{
+			name:    "max-domain-length-255",
+			host:    strings.Repeat("a", 255),
+			port:    0x1234,
+			payload: []byte("max-domain"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hostBefore := tc.host
+			payloadBefore := append([]byte(nil), tc.payload...)
+			got := socks5UDPDatagram(tc.host, tc.port, tc.payload)
+
+			nameLen := len(tc.host)
+			if nameLen < 1 || nameLen > 255 {
+				t.Fatalf("test domain length = %d, want 1..255", nameLen)
+			}
+			if len(got) != 7+nameLen+len(tc.payload) {
+				t.Fatalf("datagram length = %d, want %d", len(got), 7+nameLen+len(tc.payload))
+			}
+			if got[0] != 0 || got[1] != 0 {
+				t.Fatalf("RSV = %02x %02x, want 00 00", got[0], got[1])
+			}
+			if got[2] != 0 {
+				t.Fatalf("FRAG = %#x, want 0", got[2])
+			}
+			if got[3] != 3 {
+				t.Fatalf("ATYP = %d, want 3 (domain)", got[3])
+			}
+			if got[4] != byte(nameLen) {
+				t.Fatalf("domain length byte = %d, want %d", got[4], nameLen)
+			}
+			if !bytes.Equal(got[5:5+nameLen], []byte(tc.host)) {
+				t.Fatalf("domain bytes = %q, want %q", got[5:5+nameLen], tc.host)
+			}
+			portOffset := 5 + nameLen
+			if !bytes.Equal(got[portOffset:portOffset+2], []byte{byte(tc.port >> 8), byte(tc.port)}) {
+				t.Fatalf("port bytes = %x, want %04x", got[portOffset:portOffset+2], tc.port)
+			}
+			if !bytes.Equal(got[portOffset+2:], tc.payload) {
+				t.Fatalf("payload = %x, want %x", got[portOffset+2:], tc.payload)
+			}
+			if tc.host != hostBefore {
+				t.Fatalf("input host was mutated: got %q, want %q", tc.host, hostBefore)
+			}
+			if !bytes.Equal(tc.payload, payloadBefore) {
+				t.Fatalf("input payload was mutated: got %x, want %x", tc.payload, payloadBefore)
+			}
+
+			want := make([]byte, 0, 7+nameLen+len(tc.payload))
+			want = append(want, 0, 0, 0, 3, byte(nameLen))
+			want = append(want, tc.host...)
+			want = append(want, byte(tc.port>>8), byte(tc.port))
+			want = append(want, tc.payload...)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("datagram = %x, want %x", got, want)
+			}
+		})
+	}
+}
+
+func TestSOCKS5UDPDatagramDomainLengthRejectedBeforeByteConversion(t *testing.T) {
+	cases := []struct {
+		name    string
+		host    string
+		wantErr string
+	}{
+		{
+			name:    "empty-name",
+			host:    "",
+			wantErr: "SOCKS5 UDP domain length 0 out of range",
+		},
+		{
+			name:    "length-256-not-wrapped-to-zero",
+			host:    strings.Repeat("a", 256),
+			wantErr: "SOCKS5 UDP domain length 256 out of range",
+		},
+		{
+			name:    "length-300",
+			host:    strings.Repeat("b", 300),
+			wantErr: "SOCKS5 UDP domain length 300 out of range",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &udpAssociation{ctx: context.Background(), server: New(config.Defaults(), nil)}
+			err := a.sendProxied(tc.host, 53, []byte("payload"))
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("sendProxied error = %v, want %q", err, tc.wantErr)
+			}
+			if a.relay != nil || a.relayUDP != nil {
+				t.Fatal("invalid domain length created relay resources")
+			}
+		})
+	}
+}

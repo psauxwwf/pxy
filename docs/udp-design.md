@@ -4043,3 +4043,50 @@ Verification with `LD_PRELOAD` unset:
 `CGO_ENABLED=1 go test -race ./internal/broker -run '^TestSOCKS5UDPDatagramIPv4$' -count=20 -timeout=180s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.2: domain SOCKS5 UDP datagram encoding
+
+For a `host` that is not a literal IPv4 address (`net.ParseIP(host).To4()`
+returns nil), `socks5UDPDatagram()` uses domain `ATYP=3`. A valid domain has
+byte length `1..255` and the encoded bytes are:
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 2 | `RSV` | `0x00 0x00` |
+| 2 | 1 | `FRAG` | `0x00` |
+| 3 | 1 | `ATYP` | `0x03` (domain name) |
+| 4 | 1 | `DST.ADDR` length | `N = len(host)` in bytes (`1..255`). |
+| 5 | `N` | `DST.ADDR` | The exact bytes of `host`, with no lowercasing, normalization, trailing-dot removal or other rewriting. |
+| `5+N` | 2 | `DST.PORT` | Unsigned 16-bit big-endian port. |
+| `7+N` | n | payload | Exact copy of the input payload, including nil/empty and arbitrary binary bytes. |
+
+The total length is exactly `7 + N + len(payload)` and the input payload is not
+mutated. Because `N` is a byte count, `len(host)` measures UTF-8 bytes, not
+runes.
+
+`socks5UDPDatagram()` keeps its existing `[]byte` contract without an error
+return and does not itself validate the domain length; converting an
+unchecked length to `byte` would wrap `256` to `0`. The enforcement point is
+`sendProxied()`, which rejects an empty name (`len(host) == 0`) and any name
+longer than 255 bytes with `SOCKS5 UDP domain length <N> out of range` before
+calling `socks5UDPDatagram()` or `ensureRelay()`. Thus an invalid or
+unsupported length fails with the actual length, creates no relay socket, and
+never reaches the one-byte conversion. No implementation defect was found.
+
+`TestSOCKS5UDPDatagramDomain` is a deterministic table-driven offline test in
+`internal/broker/udp_test.go`; it checks exact whole-datagram bytes and every
+header field for domains of length 1, ordinary ASCII, mixed case and a trailing
+dot, UTF-8 multibyte text, and the maximum length 255, with ports `0`, `1`,
+`0x0102`, `0x1234`, `65535`, nil/empty/binary/ASCII payloads, and unchanged
+input bytes. `TestSOCKS5UDPDatagramDomainLengthRejectedBeforeByteConversion`
+checks empty, 256-byte and 300-byte names through `sendProxied()`: the error
+reports 0, 256 and 300 respectively and no relay resources are created.
+Coverage is limited to encoding and length rejection; maximum payload sizes
+(9.3), parser errors (9.4/9.5), relay traffic and the C shim are outside this
+check.
+
+Verification with `LD_PRELOAD` unset:
+`go test ./internal/broker -run '^(TestSOCKS5UDPDatagramIPv4|TestSOCKS5UDPDatagramDomain|TestSOCKS5UDPDatagramDomainLengthRejectedBeforeByteConversion)$' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 go test -race ./internal/broker -run '^(TestSOCKS5UDPDatagramDomain|TestSOCKS5UDPDatagramDomainLengthRejectedBeforeByteConversion)$' -count=20 -timeout=180s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./... -count=1 -timeout=300s`.
