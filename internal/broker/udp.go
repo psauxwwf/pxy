@@ -336,7 +336,7 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 	a.relay, a.relayUDP = relay, relayUDP
 	// Add both goroutines to assocWG before launching and while relayMu is
 	// held, so closeUDPAssociations/assocWG.Wait cannot observe a partial set.
-	a.server.assocWG.Go(func() { a.readRelay(relayUDP) })
+	a.server.assocWG.Go(func() { a.readRelay(relayUDP, relay.Server) })
 	a.server.assocWG.Go(func() { a.watchControl(relay.Control) })
 	return relay, relayUDP, nil
 }
@@ -477,15 +477,23 @@ func (a *udpAssociation) sendProxied(host string, port int, payload []byte) erro
 	return err
 }
 
-// readRelay forwards valid SOCKS5 UDP replies to the application. Malformed
-// datagrams and fragments (FRAG != 0) are rejected by parseSOCKS5UDP and
-// dropped as a datagram-level loss without closing the association.
-func (a *udpAssociation) readRelay(udp *net.UDPConn) {
+// readRelay forwards valid SOCKS5 UDP replies from the association's relay
+// endpoint to the application. Only datagrams whose network source matches the
+// concrete relay IPv4 address and port fixed by UDP ASSOCIATE (Stage 6.5, with
+// wildcard fallback already applied) are accepted; any other source is dropped
+// as an unauthenticated datagram without closing the association (Stage 9.6).
+// Malformed datagrams and fragments (FRAG != 0) from the relay are rejected by
+// parseSOCKS5UDP and dropped as a datagram-level loss without closing the
+// association.
+func (a *udpAssociation) readRelay(udp *net.UDPConn, relay *net.UDPAddr) {
 	buf := make([]byte, udpMaxDatagram)
 	for {
-		n, _, err := udp.ReadFromUDP(buf)
+		n, src, err := udp.ReadFromUDP(buf)
 		if err != nil {
 			return
+		}
+		if relay == nil || src == nil || src.Port != relay.Port || !src.IP.Equal(relay.IP) {
+			continue
 		}
 		host, port, payload, ok := parseSOCKS5UDP(buf[:n])
 		if !ok {

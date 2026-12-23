@@ -1605,3 +1605,90 @@ func TestReadRelayDropsFragmentsAndMalformedPackets(t *testing.T) {
 		}
 	}
 }
+
+// TestReadRelayDropsForeignSender verifies the Stage 9.6 relay endpoint
+// policy end to end offline: valid SOCKS5 replies sent from a foreign UDP
+// source (different port at the relay IP, and the relay port at a different
+// loopback IP) are dropped without reaching the application or breaking the
+// association, while replies from the negotiated relay endpoint are delivered
+// and later traffic still works.
+func TestReadRelayDropsForeignSender(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	_, app, s := udpTestNewAssociation(t, p.config)
+	appConn := udpTestAppConn(t, app)
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{8, 8, 8, 8}, []byte("query")))
+	udpTestWaitControl(t, p.control)
+	relaySrc := udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("query"))
+
+	relayAddr := p.relay.LocalAddr().(*net.UDPAddr)
+	if relayAddr.Port == 0 || relayAddr.IP.To4() == nil {
+		t.Fatalf("mock relay address = %v, want concrete IPv4:port", relayAddr)
+	}
+	sameIPOtherPort := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
+	otherIPSamePort, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: relayAddr.Port})
+	if err != nil {
+		t.Fatalf("listen on foreign relay port: %v", err)
+	}
+	t.Cleanup(func() { otherIPSamePort.Close() })
+	for _, foreign := range []struct {
+		name string
+		conn *net.UDPConn
+	}{
+		{"same-ip-other-port", sameIPOtherPort},
+		{"other-ip-same-port", otherIPSamePort},
+	} {
+		wire := socks5UDPDatagram("8.8.8.8", 53, []byte(foreign.name))
+		if _, err := foreign.conn.WriteToUDP(wire, relaySrc); err != nil {
+			t.Fatalf("send %s foreign reply: %v", foreign.name, err)
+		}
+	}
+
+	if err := appConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	extra := make([]byte, udpHeaderSize+udpMaxDatagram)
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("foreign relay sender delivered a %d-byte application frame", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error after foreign replies: %v", err)
+		}
+	}
+
+	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("ok")), relaySrc); err != nil {
+		t.Fatalf("send valid relay reply: %v", err)
+	}
+	flags, reserved, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if flags != 0 || reserved != 0 || port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != "ok" {
+		t.Fatalf("valid reply frame = flags %d, reserved %d, %v:%d, %q; want 0, 0, 8.8.8.8:53, \"ok\"",
+			flags, reserved, ip, port, payload)
+	}
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d after foreign replies, want 1", n)
+	}
+
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{8, 8, 8, 8}, []byte("second")))
+	relaySrc = udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("second"))
+	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("again")), relaySrc); err != nil {
+		t.Fatalf("send second valid relay reply: %v", err)
+	}
+	_, _, port, ip, payload = protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != "again" {
+		t.Fatalf("second reply = %v:%d, %q; want 8.8.8.8:53, \"again\"", ip, port, payload)
+	}
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d after second reply, want 1", n)
+	}
+	if err := appConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("unexpected extra application frame of %d bytes", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error after second reply: %v", err)
+		}
+	}
+}

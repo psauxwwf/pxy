@@ -161,10 +161,16 @@ func TestUDPGoroutinesUDPReadErrorDoesNotCloseAssociation(t *testing.T) {
 	p := udpTestStartRelayProxy(t)
 	a, app, s := udpTestNewAssociation(t, p.config)
 	control := udpTestWaitControl(t, p.control)
+	a.relayMu.Lock()
+	relayServer := a.relay.Server
+	a.relayMu.Unlock()
 	for _, reader := range []struct {
 		name string
 		read func(*net.UDPConn)
-	}{{"direct", a.readDirect}, {"relay", a.readRelay}} {
+	}{
+		{"direct", func(udp *net.UDPConn) { a.readDirect(udp) }},
+		{"relay", func(udp *net.UDPConn) { a.readRelay(udp, relayServer) }},
+	} {
 		t.Run(reader.name, func(t *testing.T) {
 			socket := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
 			done := make(chan struct{})

@@ -4261,3 +4261,42 @@ Verification with `LD_PRELOAD` unset:
 `CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestParseSOCKS5UDP|TestReadRelayDropsFragmentsAndMalformedPackets)' -count=20 -timeout=180s`,
 `LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
 `CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.6: relay sender address and port validation
+
+**Decision: `readRelay()` accepts SOCKS5 UDP replies only from the exact relay
+endpoint negotiated by `UDP ASSOCIATE`.** After Stage 6.5 `relay.Server` is
+always a concrete IPv4 address and non-zero port: an unspecified `0.0.0.0`/`::`
+reply has already fallen back to the configured numeric IPv4 proxy host, and a
+domain or non-unspecified IPv6 reply is rejected during the handshake. There is
+no wildcard relay endpoint left to match at read time. `ensureRelay()` passes
+that endpoint to `readRelay(udp, relay.Server)` rather than re-reading mutable
+association state.
+
+Every datagram from `udp.ReadFromUDP()` is checked before parsing: it is
+accepted only when `src.Port == relay.Port` and `src.IP.Equal(relay.IP)`
+(`net.IP.Equal` handles IPv4 and IPv4-mapped 16-byte forms consistently). A
+datagram from any other network source — different address, different port, or
+both — is silently dropped as an unauthenticated datagram. It is not delivered
+to the application, does not consume the SOCKS5 reply payload, and does not
+close or otherwise alter the association; later valid replies from the relay
+and later application sends continue normally. This validates the relay
+transport endpoint only; the SOCKS5 reply's own reported remote source remains
+relay-supplied and is mapped by `responseIP()` (Stage 9.7).
+
+`TestReadRelayDropsForeignSender` in `internal/broker/udp_test.go` drives this
+offline with the local mock SOCKS5 relay. After the application sends a proxied
+datagram and the mock relay learns the broker's UDP endpoint, valid SOCKS5
+replies are sent from two foreign sockets: the relay IP with a different port
+and a different loopback IP (`127.0.0.2`) with the relay port. The test verifies
+that neither produces an application frame within a bounded read deadline, then
+sends a valid reply from the negotiated relay socket and verifies its exact
+source/payload frame and that the association is still registered. A second
+application send, relay reply and application receive confirm the association
+and both directions remain alive, with no extra application frames.
+
+Verification with `LD_PRELOAD` unset:
+`LD_PRELOAD= go test ./internal/broker -run '^(TestReadRelay|TestUDPGoroutinesUDPReadErrorDoesNotCloseAssociation)' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestReadRelay|TestUDPGoroutinesUDPReadErrorDoesNotCloseAssociation)' -count=20 -timeout=180s`,
+`LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.
