@@ -3837,3 +3837,41 @@ Verification with `LD_PRELOAD` unset and Go downloads disabled: the five tests
 above with `go test -race ./internal/broker -run '^(TestLookupLocalNameMarksEveryIPv4|TestLookupLocalNameFailureDoesNotMarkAddresses|TestLookupHostsSnapshotRouting|TestLookupLocalNameSyntheticCollision|TestUDPLookupHostsLocalNameSharedIPv4)$' -count=30 -timeout=120s`,
 `go test ./... -timeout=180s`, and `task test` (including build and all race
 tests).
+
+## Stage 8.5: DNAT with/without ports and localnet on rewritten destinations
+
+For UDP, each explicit or default destination passes through the same
+`destination()` logic as TCP: `local` lookup, synthetic DNS validation, one
+non-recursive DNAT rewrite, then `localnet` matching against the rewritten IPv4
+and resulting port. Port-specific DNAT rules (`from` with a port) win over
+address-only rules regardless of declaration order. A DNAT target without a
+port preserves the incoming datagram port; a target with a port replaces it.
+A non-matching rule by source address or source port leaves both proxied and
+direct routes unchanged.
+
+`TestUDPDNATPortSpecificDirect` observes actual direct UDP delivery to a
+loopback target rewritten in address and port, for both an explicit application
+frame and the association's initial default. `TestUDPDNATAddressOnlyPreservesPort`
+sends to two original ports and verifies that the address-only rewrite delivers
+each datagram to the same port at the new address, with no relay datagram or
+proxy connection. `TestUDPDNATPortSpecificWinsOverAddressOnly` declares the
+address-only rule first and verifies that port 443 uses the port-specific target
+while port 444 still uses the general target. `TestUDPDNATLocalnetUsesRewrittenAddress`
+covers both directions: rewritten loopback targets in `localnet` go direct even
+when the original is not local, while an original localnet address rewritten to
+a non-local IPv4 goes through the mock SOCKS5 relay with the rewritten
+address/port and creates no direct UDP socket. `TestUDPDNATNonmatchingRuleKeepsRoute`
+verifies that mismatching port and source address still reach the relay with
+the original destination, and that an unrelated direct destination remains
+direct.
+
+The tests use only loopback UDP sockets, a local mock SOCKS5 proxy and bounded
+read deadlines; they do not use external DNS or network. They observe outgoing
+datagrams and direct/proxy routing, not relay reply source selection, multiple
+mixed destinations in one association, or the future C shim. No implementation
+change was needed.
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run '^TestUDPDNAT' -count=1 -timeout=120s`,
+`go test ./internal/broker -run '^(TestUDPDNAT|TestDestinationOrdinaryIPv4|TestConnectOrdinaryIPv4DirectReply)' -count=20 -timeout=180s`,
+and the same selection with `-race` and `-count=20`.
