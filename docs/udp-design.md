@@ -942,3 +942,54 @@ event-loop behavior for covered UDP sockets.
   write until blocked, using nonblocking I/O; frames already queued when an
   edge is consumed do not generate a new edge. `EPOLLEXCLUSIVE` and other
   advanced epoll features are outside the MVP API matrix (2.8).
+
+## Stage 3: IPC feasibility — `AF_UNIX` `SOCK_SEQPACKET` framing (3.1)
+
+A temporary C program at `/tmp/opencode/seqpacket_exp.c` (not committed) was
+compiled and run on Linux 7.3.9-200.fc44.x86_64 against a plain
+`socketpair(AF_UNIX, SOCK_SEQPACKET, 0)` with default buffers (`SO_SNDBUF` and
+`SO_RCVBUF` reported as `212992`). Observed results:
+
+1. **Boundaries and ordering:** payloads of 0, 1, 5 and 100 bytes were sent and
+   received with exact lengths; three queued frames `"one"`, empty, `"three!!"`
+   were received in order as 3, 0 and 7 bytes. A zero-length send returned `0`
+   and the next `recv` returned a real zero-length frame (`0`), followed by
+   `-1`/`errno=11` (`EAGAIN`) when the queue was empty. Short buffers did not
+   merge or split frames.
+2. **Large frames:** payloads of 65 507 (frame 65 515), 65 528 (frame 65 536),
+   65 536 (frame 65 544) and 70 000 bytes all sent and received intact on the
+   default buffers, as did 131 072 bytes. The practical ceiling is the send
+   buffer, not the framing: a single send of 212 992 bytes with default
+   `SO_SNDBUF=212992` failed with `-1`/`errno=90` (`EMSGSIZE`), while 200 008
+   bytes succeeded. Raising `SO_SNDBUF` allowed frames up to 1 000 000 bytes.
+3. **Queue backpressure:** with a nonblocking sender and no reader, 93
+   back-to-back 1 000-byte frames were queued, then the next send failed with
+   `-1`/`errno=11` (`EAGAIN`); draining received all 93. Capacity is bounded by
+   buffer bytes, not a fixed frame count.
+4. **Short-buffer receive:** sending 100 bytes and receiving into a 10-byte
+   buffer returned `10`, discarded the remaining 90 bytes, and the next receive
+   saw `-1`/`errno=11` (`EAGAIN`). With `MSG_TRUNC` the same call returned the
+   full frame length `100` (remainder still discarded). `MSG_PEEK` returned
+   `10`; `MSG_PEEK|MSG_TRUNC` returned `100` and left the complete frame for
+   the following receive (`100`). `recvmsg()` with a 10-byte iovec returned
+   `10` and set `msg_flags` `MSG_TRUNC` (`0x20`).
+
+Implications for the contract:
+
+- `SOCK_SEQPACKET` preserves message boundaries, order and content for the
+   proposed 8-byte header + payload frames (including empty payload, which is an
+   actual 8-byte frame rather than a zero-byte record). Since a framed read is
+  never zero bytes, `recv(...) == 0` on the endpoint can be treated as peer
+  EOF, while a 0-byte user payload still occupies one 8-byte frame.
+- The framing layer does not justify a universal 65 507- or 65 536-byte payload
+  limit by itself: 8 + max payload (e.g. 65 544) is well within the default
+  buffer on this kernel, but the exact maximum must be fixed explicitly in the
+  shim ↔ broker contract and bounded against `SO_SNDBUF`/queue pressure
+  (Stage 3.2/4.5); sends may fail with `EMSGSIZE` (`90`) or block/`EAGAIN` (`11`)
+  when the local queue fills.
+- A receiver must read frames into a buffer sized for the agreed maximum
+  (8+payload) or use `MSG_TRUNC`/`recvmsg()` and inspect the reported length and
+  `MSG_TRUNC` flag. A short receive without `MSG_TRUNC` silently drops the frame
+  tail, so the endpoint reader must use a full-size buffer (or explicitly
+  detect truncation) before applying application-level short-buffer rules
+  (Stage 11.7).
