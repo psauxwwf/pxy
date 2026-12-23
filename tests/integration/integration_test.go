@@ -629,6 +629,21 @@ func TestUDPClose(t *testing.T) {
 	}
 }
 
+func TestUDPFork(t *testing.T) {
+	// fork() from a covered-socket application: the child inherits the
+	// endpoint copies and answers identity options from the reinitialized
+	// shim state, its connect commits only in its own object copy, and a
+	// fresh covered socket in the child proves rpc() opens a new broker
+	// control connection per call instead of inheriting one (Stage
+	// 2.9/3.5). The parent's association copy and committed peer are
+	// unaffected by everything the child does. The SOCKS5 proxy stays
+	// unreachable: no relay traffic is needed, only broker RPC.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-fork", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestUDPConnectState(t *testing.T) {
 	// No UDP proxy is contacted: connect is local in the current scaffold,
 	// even for a proxied destination with an unreachable SOCKS5 proxy.

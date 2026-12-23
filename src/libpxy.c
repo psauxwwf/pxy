@@ -767,7 +767,17 @@ static void pxy_fork_child(void) {
   pxy_internal_depth = 0;
 }
 
+/* Registration must be idempotent: pthread_once() re-runs initialize() in
+ * every fork() child (its recorded fork generation goes stale across fork),
+ * and direct callers such as the test harness bypass the once-control
+ * entirely. Registering twice makes the second prepare handler run while
+ * the first still holds the locks it acquired, deadlocking the fork in the
+ * same thread (Stage 2.9/3.5 assume exactly one handler triple). */
 static void pxy_state_init(void) {
+  static int registered;
+  if (registered)
+    return;
+  registered = 1;
   (void)pthread_atfork(pxy_fork_prepare, pxy_fork_parent, pxy_fork_child);
 }
 

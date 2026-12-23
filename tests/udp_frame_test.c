@@ -5,6 +5,7 @@
 #include "../src/libpxy.c"
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 static void fail(const char *what) {
   fprintf(stderr, "FAIL: %s (errno=%d: %s)\n", what, errno, strerror(errno));
@@ -3528,6 +3529,248 @@ static void test_close_concurrent_io(void) {
   }
 }
 
+/* ---- Stage 12.6: fork() from a multithreaded application ----
+ *
+ * pthread_atfork handlers (pxy_fork_prepare/pxy_fork_parent/pxy_fork_child,
+ * Stage 2.9/3.5) lock the table and every object lock around fork and
+ * reinitialize all shim mutexes in the child, so the child never inherits a
+ * locked mutex from a thread that held one at the fork instant. These tests
+ * fork while other threads contend the shim locks, run covered-socket calls
+ * in the child (which must not deadlock), and verify that the child's table
+ * and object copies are independent: state changes in one process are
+ * invisible to the other, while the inherited kernel descriptors keep
+ * sharing one open file description (a close in the child leaves the
+ * parent's endpoint and its association copy alive). alarm() bounds every
+ * fork so a deadlock fails the test instead of hanging it. */
+
+static void fail_child(const char *what) {
+  fprintf(stderr, "FAIL(child): %s (errno=%d: %s)\n", what, errno,
+          strerror(errno));
+  _exit(97);
+}
+
+#define CHECK_CHILD(cond)                                                     \
+  do {                                                                        \
+    if (!(cond))                                                              \
+      fail_child(#cond);                                                      \
+  } while (0)
+
+/* One fork with a single-threaded parent: the child queries and mutates its
+ * own copy of the state, closes its own duplicate, and its changes never
+ * reach the parent. The parent endpoint still carries frames after the child
+ * closed all of its copies, because the kernel open file description lives
+ * on while the parent holds its own endpoint references. */
+static void test_fork_child_state_and_independence(void) {
+  int sv[2], dupfd, value;
+  socklen_t len;
+  struct sockaddr_in parent_peer, child_peer, got;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&parent_peer, "192.0.2.5", 5001);
+  make_addr(&child_peer, "198.51.100.5", 6001);
+  CHECK(connect(sv[1], (struct sockaddr *)&parent_peer,
+                sizeof(parent_peer)) == 0);
+  dupfd = dup(sv[1]);
+  CHECK(dupfd >= 0);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 2);
+  pthread_mutex_unlock(&table.lock);
+
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30); /* a deadlocked child fails instead of hanging the suite */
+    /* Covered calls run on the reinitialized locks immediately. */
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(sv[1], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+    CHECK_CHILD(value == AF_INET);
+    len = sizeof(got);
+    CHECK_CHILD(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+    CHECK_CHILD(got.sin_family == AF_INET);
+    CHECK_CHILD(count_covered_slots() == 2);
+    CHECK_CHILD(count_objects() == 1);
+    /* A child-side connect commits only in the child's object copy. */
+    CHECK_CHILD(connect(sv[1], (struct sockaddr *)&child_peer,
+                        sizeof(child_peer)) == 0);
+    len = sizeof(got);
+    CHECK_CHILD(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+    CHECK_CHILD(memcmp(&got, &child_peer, sizeof(got)) == 0);
+    /* Closing its own duplicate removes only the child's slot; the
+     * inherited original keeps answering from the child's state. */
+    CHECK_CHILD(close(dupfd) == 0);
+    errno = 0;
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+    CHECK_CHILD(errno == EBADF);
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    /* New covered sockets need the child's own broker connection: rpc()
+     * opens a fresh control connection per call, so without PXY_SOCKET the
+     * request fails closed (ECONNREFUSED) instead of deadlocking or
+     * falling back to direct networking. */
+    CHECK_CHILD(unsetenv("PXY_SOCKET") == 0);
+    errno = 0;
+    CHECK_CHILD(socket(AF_INET, SOCK_DGRAM, 0) == -1 &&
+                errno == ECONNREFUSED);
+    _exit(42);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  /* The child's connect and close are invisible to the parent's copy. */
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &parent_peer, sizeof(got)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(value == SOCK_DGRAM);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 2); /* child refcount changes are COW-private */
+  pthread_mutex_unlock(&table.lock);
+
+  /* The inherited kernel descriptors still share one open file description:
+   * after the child closed its copies, the parent endpoint still delivers
+   * whole frames (the broker association analogously lives while the parent
+   * holds endpoint references). */
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 4];
+  unsigned char gotbuf[UDP_FRAME_HEADER_SIZE + 4];
+  size_t frame_len = 0;
+  const unsigned char payload[4] = {'p', 'o', 's', 't'};
+  CHECK(pxy_udp_build_frame(frame, sizeof(frame),
+                            (const struct sockaddr *)&parent_peer,
+                            sizeof(parent_peer), payload, sizeof(payload),
+                            &frame_len) == 0);
+  CHECK(send(sv[1], payload, sizeof(payload), MSG_DONTWAIT) == 4);
+  ssize_t n = real_recv(sv[0], gotbuf, sizeof(gotbuf), MSG_DONTWAIT);
+  CHECK(n == (ssize_t)frame_len);
+  CHECK(memcmp(gotbuf, frame, frame_len) == 0);
+
+  CHECK(close(dupfd) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Lock contention while fork() runs: two parent threads keep table.lock and
+ * the object locks busy at the fork instant. The atfork prepare handler must
+ * serialize with them, the parent handler must release everything, and the
+ * child must reinitialize every mutex so covered calls work immediately. A
+ * missing or broken handler would leave the child deadlocked on an inherited
+ * locked mutex and the alarm would kill it. */
+static atomic_int fork_lock_stop;
+
+static void *fork_table_lock_worker(void *arg) {
+  (void)arg;
+  while (!atomic_load_explicit(&fork_lock_stop, memory_order_relaxed)) {
+    pthread_mutex_lock(&table.lock);
+    pthread_mutex_unlock(&table.lock);
+  }
+  return NULL;
+}
+
+static void *fork_io_worker(void *arg) {
+  const int *fd = arg;
+  while (!atomic_load_explicit(&fork_lock_stop, memory_order_relaxed)) {
+    int value;
+    socklen_t len = sizeof(value);
+    CHECK(getsockopt(*fd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK(value == SOCK_DGRAM);
+  }
+  return NULL;
+}
+
+static void fork_child_contended_work(int fd, int dupfd,
+                                      const struct sockaddr_in *child_peer) {
+  alarm(30);
+  int value;
+  socklen_t len = sizeof(value);
+  CHECK_CHILD(count_covered_slots() == 2);
+  CHECK_CHILD(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK_CHILD(value == SOCK_DGRAM);
+  CHECK_CHILD(connect(fd, (const struct sockaddr *)child_peer,
+                      sizeof(*child_peer)) == 0);
+  CHECK_CHILD(close(dupfd) == 0);
+  errno = 0;
+  len = sizeof(value);
+  CHECK_CHILD(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+  CHECK_CHILD(errno == EBADF);
+  _exit(42);
+}
+
+static void test_fork_multithreaded_no_deadlock(void) {
+  enum { ROUNDS = 40 };
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  for (int round = 0; round < ROUNDS; round++) {
+    int sv[2], dupfd;
+    struct sockaddr_in parent_peer, child_peer, got;
+    struct pxy_socket *obj;
+    socklen_t len;
+
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    obj = install_covered_endpoint(sv[1]);
+    make_addr(&parent_peer, "192.0.2.6", (uint16_t)(7000 + round));
+    make_addr(&child_peer, "198.51.100.6", (uint16_t)(8000 + round));
+    CHECK(connect(sv[1], (struct sockaddr *)&parent_peer,
+                  sizeof(parent_peer)) == 0);
+    dupfd = dup(sv[1]);
+    CHECK(dupfd >= 0);
+
+    atomic_store_explicit(&fork_lock_stop, 0, memory_order_relaxed);
+    pthread_t locker, ioer;
+    CHECK(pthread_create(&locker, NULL, fork_table_lock_worker, NULL) == 0);
+    CHECK(pthread_create(&ioer, NULL, fork_io_worker, &sv[1]) == 0);
+    usleep(200); /* let the workers enter the contended calls */
+
+    alarm(60);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      fork_child_contended_work(sv[1], dupfd, &child_peer);
+      _exit(43); /* unreachable */
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    alarm(0);
+
+    atomic_store_explicit(&fork_lock_stop, 1, memory_order_relaxed);
+    CHECK(pthread_join(locker, NULL) == 0);
+    CHECK(pthread_join(ioer, NULL) == 0);
+
+    /* The parent's copy is intact after the contended fork and the child's
+     * connect/close: its committed peer still answers and both slots are
+     * alive on the parent's own object copy. */
+    len = sizeof(got);
+    CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+    CHECK(memcmp(&got, &parent_peer, sizeof(got)) == 0);
+    len = sizeof(int);
+    int value;
+    CHECK(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK(value == SOCK_DGRAM);
+    pthread_mutex_lock(&table.lock);
+    CHECK(obj->refs == 2);
+    pthread_mutex_unlock(&table.lock);
+
+    CHECK(close(dupfd) == 0);
+    CHECK(close(sv[1]) == 0);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+  }
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -3567,6 +3810,8 @@ int main(void) {
   test_dup_concurrency();
   test_close_shared_object_lifecycle();
   test_close_concurrent_io();
+  test_fork_child_state_and_independence();
+  test_fork_multithreaded_no_deadlock();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

@@ -504,6 +504,64 @@ static void udp_close(const char *host, const char *port) {
 	CHECK(count_fds() == baseline);
 }
 
+/* Stage 12.6: fork() from a multithreaded-capable application. The child
+ * inherits the endpoint copies and the table snapshot: its covered calls run
+ * on the reinitialized locks, its connect commits only in its own object
+ * copy, and a new covered socket needs its own fresh broker control
+ * connection (rpc() opens one per call, so creation succeeds in the child
+ * with no inherited connection state). The parent's association copy and
+ * committed peer are unaffected by everything the child does. */
+static void udp_fork(const char *host, const char *port) {
+	int baseline = count_fds();
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	int copy = dup(fd);
+	CHECK(copy >= 0);
+	check_udp_endpoint(copy);
+	struct sockaddr_in peer =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct sockaddr_in child_peer = udp_addr("203.0.113.9", 9053);
+	CHECK(connect(copy, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		check_udp_endpoint(fd);
+		check_udp_endpoint(copy);
+		/* The child's connect commits only in its own object copy. */
+		CHECK(connect(fd, (struct sockaddr *)&child_peer,
+		              sizeof(child_peer)) == 0);
+		struct sockaddr_in got;
+		socklen_t size = sizeof(got);
+		CHECK(getpeername(fd, (struct sockaddr *)&got, &size) == 0);
+		CHECK(memcmp(&got, &child_peer, sizeof(got)) == 0);
+		CHECK(close(copy) == 0);
+		/* A fresh covered socket needs a fresh broker control connection:
+		 * none is inherited after fork (Stage 3.5). */
+		int fresh = socket(AF_INET, SOCK_DGRAM, 0);
+		CHECK(fresh >= 0);
+		check_udp_endpoint(fresh);
+		CHECK(close(fresh) == 0);
+		_exit(42);
+	}
+	int status;
+	CHECK(waitpid(child, &status, 0) == child);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+
+	/* The child's connect and close are invisible to the parent's copy. */
+	struct sockaddr_in got;
+	socklen_t size = sizeof(got);
+	CHECK(getpeername(copy, (struct sockaddr *)&got, &size) == 0);
+	CHECK(memcmp(&got, &peer, sizeof(got)) == 0);
+	check_udp_endpoint(copy);
+	check_udp_endpoint(fd);
+	CHECK(close(copy) == 0);
+	CHECK(close(fd) == 0);
+	CHECK(count_fds() == baseline);
+}
+
 static void udp_connect_state(void) {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	CHECK(fd >= 0);
@@ -2289,6 +2347,8 @@ int main(int argc, char **argv) {
 		udp_dup();
 	} else if (!strcmp(mode, "udp-close")) {
 		udp_close(host, port);
+	} else if (!strcmp(mode, "udp-fork")) {
+		udp_fork(host, port);
 	} else if (!strcmp(mode, "udp-connect")) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-names")) {
