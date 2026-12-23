@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -144,6 +145,8 @@ struct pxy_fd_entry {
   int fd;              /* descriptor number this slot describes */
   uint32_t generation; /* nonzero; fresh on every install */
   int cloexec;         /* per-fd FD_CLOEXEC shadow; kernel is authoritative */
+  dev_t dev;           /* endpoint identity captured on install; guards */
+  ino_t ino;           /* against fd-number reuse after a bypassed close */
   struct pxy_socket *obj; /* valid for COVERED and CLOSING */
 };
 
@@ -185,6 +188,7 @@ static int pxy_table_install_locked(int fd, struct pxy_socket *obj, int cloexec,
 static int pxy_table_install(int fd, struct pxy_socket *obj, int cloexec,
                              uint32_t *generation) PXY_INTERNAL_UNUSED;
 static int pxy_slot_is_covered_locked(int fd);
+static void pxy_slot_drop_locked(int fd);
 static int pxy_socket_begin_activation(struct pxy_socket *obj);
 static void pxy_socket_finish_activation(struct pxy_socket *obj, int success);
 static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
@@ -224,6 +228,7 @@ static int (*real_dup)(int);
 static int (*real_dup2)(int, int);
 static int (*real_dup3)(int, int, int);
 static int (*real_fcntl)(int, int, ...);
+static int (*real_fstat)(int, struct stat *);
 static ssize_t (*real_sendto)(int, const void *, size_t, int,
                               const struct sockaddr *, socklen_t);
 static ssize_t (*real_recvfrom)(int, void *, size_t, int, struct sockaddr *,
@@ -290,6 +295,7 @@ static void initialize(void) {
   real_dup2 = symbol("dup2");
   real_dup3 = symbol("dup3");
   real_fcntl = symbol("fcntl");
+  real_fstat = symbol("fstat");
   real_sendto = symbol("sendto");
   real_recvfrom = symbol("recvfrom");
   real_sendmsg = symbol("sendmsg");
@@ -463,9 +469,65 @@ static void pxy_socket_destroy(struct pxy_socket *obj) {
     pxy_socket_free(obj);
 }
 
+/* Drop the slot at fd without trusting its fd number: the caller either
+ * validated identity or knows the kernel replaced that descriptor. */
+static void pxy_slot_drop_locked(int fd) {
+  struct pxy_fd_entry *slot;
+  struct pxy_socket *obj;
+  if (fd < 0 || (size_t)fd >= table.nfds)
+    return;
+  slot = &table.fds[fd];
+  if (slot->state == PXY_SLOT_EMPTY)
+    return;
+  obj = slot->obj;
+  slot->state = PXY_SLOT_EMPTY;
+  slot->fd = -1;
+  slot->cloexec = 0;
+  slot->dev = 0;
+  slot->ino = 0;
+  slot->obj = NULL;
+  /* Keep the old nonzero generation; the next install gets a fresh one. */
+  if (obj && pxy_object_unref_locked(obj))
+    pxy_socket_free(obj);
+}
+
+/* True only if fd still refers to the endpoint that was installed in the
+ * slot. A raw close/dup2 bypassing the shim leaves the slot behind; after the
+ * kernel reuses the number for another file or socket its st_dev/st_ino no
+ * longer match, so drop the stale slot and treat the fd as not covered. */
+static int pxy_slot_is_covered_locked(int fd) {
+  struct pxy_fd_entry *slot;
+  struct stat st;
+  int saved = errno;
+  if (fd < 0 || (size_t)fd >= table.nfds) {
+    errno = saved;
+    return 0;
+  }
+  slot = &table.fds[fd];
+  if (slot->state != PXY_SLOT_COVERED || slot->fd != fd || !slot->obj) {
+    errno = saved;
+    return 0;
+  }
+  for (;;) {
+    if (real_fstat(fd, &st) == 0) {
+      if (slot->dev == st.st_dev && slot->ino == st.st_ino) {
+        errno = saved;
+        return 1;
+      }
+      break;
+    }
+    if (errno != EINTR)
+      break;
+  }
+  pxy_slot_drop_locked(fd);
+  errno = saved;
+  return 0;
+}
+
 static int pxy_table_install_locked(int fd, struct pxy_socket *obj, int cloexec,
                                     uint32_t *generation) {
   struct pxy_fd_entry *slot;
+  struct stat st;
   uint32_t gen;
   if (!obj || fd < 0) {
     errno = EINVAL;
@@ -473,20 +535,26 @@ static int pxy_table_install_locked(int fd, struct pxy_socket *obj, int cloexec,
   }
   if (pxy_table_reserve_locked((size_t)fd + 1) < 0)
     return -1;
-  slot = &table.fds[fd];
-  if (slot->state != PXY_SLOT_EMPTY) {
-    errno = EEXIST;
-    return -1;
-  }
   if (obj->refs == UINT_MAX) {
     errno = EOVERFLOW;
     return -1;
   }
+  for (;;) {
+    if (real_fstat(fd, &st) == 0)
+      break;
+    if (errno != EINTR)
+      return -1;
+  }
+  slot = &table.fds[fd];
+  if (slot->state != PXY_SLOT_EMPTY)
+    pxy_slot_drop_locked(fd);
   gen = pxy_next_generation_locked();
   slot->state = PXY_SLOT_COVERED;
   slot->fd = fd;
   slot->generation = gen;
   slot->cloexec = cloexec ? 1 : 0;
+  slot->dev = st.st_dev;
+  slot->ino = st.st_ino;
   slot->obj = obj;
   obj->refs++;
   if (generation)
@@ -503,15 +571,6 @@ static int pxy_table_install(int fd, struct pxy_socket *obj, int cloexec,
   pthread_mutex_unlock(&table.lock);
   errno = saved;
   return result;
-}
-
-static int pxy_slot_is_covered_locked(int fd) {
-  struct pxy_fd_entry *slot;
-  if (fd < 0 || (size_t)fd >= table.nfds)
-    return 0;
-  slot = &table.fds[fd];
-  return slot->state == PXY_SLOT_COVERED && slot->fd == fd &&
-         slot->obj != NULL;
 }
 
 /* Claim the single native -> activated transition of an object. The flag is
@@ -546,15 +605,11 @@ static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) {
   if (fd < 0)
     return 0;
   pthread_mutex_lock(&table.lock);
-  if ((size_t)fd >= table.nfds) {
+  if (!pxy_slot_is_covered_locked(fd)) {
     pthread_mutex_unlock(&table.lock);
     return 0;
   }
   slot = &table.fds[fd];
-  if (slot->state != PXY_SLOT_COVERED || slot->fd != fd || !slot->obj) {
-    pthread_mutex_unlock(&table.lock);
-    return 0;
-  }
   if (slot->obj->refs == UINT_MAX) {
     pthread_mutex_unlock(&table.lock);
     errno = EOVERFLOW;
@@ -574,10 +629,9 @@ static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref) {
   if (!ref || !ref->obj || ref->fd < 0)
     return 0;
   pthread_mutex_lock(&table.lock);
-  if ((size_t)ref->fd < table.nfds) {
+  if (pxy_slot_is_covered_locked(ref->fd)) {
     slot = &table.fds[ref->fd];
-    valid = slot->state == PXY_SLOT_COVERED && slot->fd == ref->fd &&
-            slot->generation == ref->generation && slot->obj == ref->obj &&
+    valid = slot->generation == ref->generation && slot->obj == ref->obj &&
             ref->obj->id == ref->object_id;
   }
   pthread_mutex_unlock(&table.lock);
@@ -609,14 +663,13 @@ static int pxy_table_begin_close(int fd, uint32_t expected_generation,
   if (fd < 0)
     return 0;
   pthread_mutex_lock(&table.lock);
-  if ((size_t)fd >= table.nfds) {
+  if (!pxy_slot_is_covered_locked(fd)) {
     pthread_mutex_unlock(&table.lock);
     return 0;
   }
   slot = &table.fds[fd];
-  if (slot->state != PXY_SLOT_COVERED || slot->fd != fd ||
-      (expected_generation != 0 &&
-       slot->generation != expected_generation)) {
+  if (expected_generation != 0 &&
+      slot->generation != expected_generation) {
     pthread_mutex_unlock(&table.lock);
     return 0;
   }
@@ -651,6 +704,8 @@ static int pxy_table_finish_close(int fd, uint32_t generation) {
   slot->state = PXY_SLOT_EMPTY;
   slot->fd = -1;
   slot->cloexec = 0;
+  slot->dev = 0;
+  slot->ino = 0;
   slot->obj = NULL;
   /* Keep the old nonzero generation; the next install gets a fresh one. */
   if (obj)
@@ -914,9 +969,7 @@ rollback:
  * object, or close another descriptor's state. Full descriptor semantics
  * (all dup variants, options and exec) remain Stage 12. */
 int close(int fd) {
-  struct pxy_fd_entry *slot;
-  struct pxy_socket *obj;
-  int result, saved, free_obj;
+  int result, saved;
   pthread_once(&once, initialize);
   if (pxy_internal_depth > 0 || fd < 0)
     return real_close(fd);
@@ -925,18 +978,10 @@ int close(int fd) {
     pthread_mutex_unlock(&table.lock);
     return real_close(fd);
   }
-  slot = &table.fds[fd];
-  obj = slot->obj;
   result = real_close(fd);
   saved = errno;
-  slot->state = PXY_SLOT_EMPTY;
-  slot->fd = -1;
-  slot->cloexec = 0;
-  slot->obj = NULL;
-  free_obj = pxy_object_unref_locked(obj);
+  pxy_slot_drop_locked(fd);
   pthread_mutex_unlock(&table.lock);
-  if (free_obj)
-    pxy_socket_free(obj);
   if (result < 0)
     errno = saved;
   return result;
@@ -981,9 +1026,11 @@ int dup(int oldfd) {
 }
 
 int dup2(int oldfd, int newfd) {
-  struct pxy_socket *src, *oldtarget = NULL;
+  struct pxy_socket *src;
   struct pxy_fd_entry *slot;
-  int result, saved = 0, free_old = 0;
+  dev_t src_dev;
+  ino_t src_ino;
+  int result, saved = 0;
   pthread_once(&once, initialize);
   if (pxy_internal_depth > 0 || oldfd < 0 || newfd < 0)
     return real_dup2(oldfd, newfd);
@@ -991,24 +1038,17 @@ int dup2(int oldfd, int newfd) {
   if (!pxy_slot_is_covered_locked(oldfd)) {
     result = real_dup2(oldfd, newfd);
     saved = errno;
-    if (result >= 0 && oldfd != newfd &&
-        pxy_slot_is_covered_locked(newfd)) {
-      oldtarget = table.fds[newfd].obj;
-      slot = &table.fds[newfd];
-      slot->state = PXY_SLOT_EMPTY;
-      slot->fd = -1;
-      slot->cloexec = 0;
-      slot->obj = NULL;
-      free_old = pxy_object_unref_locked(oldtarget);
-    }
+    if (result >= 0 && oldfd != newfd)
+      pxy_slot_drop_locked(newfd);
     pthread_mutex_unlock(&table.lock);
-    if (free_old)
-      pxy_socket_free(oldtarget);
     if (result < 0)
       errno = saved;
     return result;
   }
-  src = table.fds[oldfd].obj;
+  slot = &table.fds[oldfd];
+  src = slot->obj;
+  src_dev = slot->dev;
+  src_ino = slot->ino;
   if (oldfd != newfd) {
     if (src->refs == UINT_MAX) {
       pthread_mutex_unlock(&table.lock);
@@ -1030,21 +1070,20 @@ int dup2(int oldfd, int newfd) {
     return -1;
   }
   if (oldfd != newfd) {
+    /* The kernel already moved newfd to oldfd's open file description;
+     * drop any old or stale target slot before installing a fresh one. */
+    pxy_slot_drop_locked(newfd);
     slot = &table.fds[newfd];
-    if (pxy_slot_is_covered_locked(newfd))
-      oldtarget = slot->obj;
     slot->state = PXY_SLOT_COVERED;
     slot->fd = newfd;
     slot->generation = pxy_next_generation_locked();
     slot->cloexec = 0; /* dup2 clears FD_CLOEXEC on the target */
+    slot->dev = src_dev;
+    slot->ino = src_ino;
     slot->obj = src;
     src->refs++;
-    if (oldtarget)
-      free_old = pxy_object_unref_locked(oldtarget);
   }
   pthread_mutex_unlock(&table.lock);
-  if (free_old)
-    pxy_socket_free(oldtarget);
   return result;
 }
 

@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -225,6 +226,103 @@ static void udp_threads(void) {
 	CHECK(count_fds() == baseline);
 }
 
+static void check_devnull(int fd) {
+	struct stat st;
+	CHECK(fstat(fd, &st) == 0);
+	CHECK(S_ISCHR(st.st_mode));
+}
+
+static void udp_reuse(void) {
+	int baseline = count_fds();
+
+	/* Ordinary close followed by reuse of the same fd number. */
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	int number = fd;
+	CHECK(close(fd) == 0);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+
+	/* Bypass close via raw syscall, then reuse by another covered socket. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	number = fd;
+	CHECK(syscall(SYS_close, fd) == 0);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+
+	/* Bypass close, then reuse by a non-socket file; stale UDP state must not
+	 * make libc close/dup treat the new file as covered. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	number = fd;
+	CHECK(syscall(SYS_close, fd) == 0);
+	int file = open("/dev/null", O_RDONLY);
+	CHECK(file == number);
+	check_devnull(file);
+	int copy = dup(file);
+	CHECK(copy >= 0);
+	check_devnull(copy);
+	CHECK(close(file) == 0);
+	check_devnull(copy);
+	CHECK(close(copy) == 0);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+
+	/* Raw dup2 over a covered socket leaves a stale slot at the target.
+	 * Reusing the number later must not fail or inherit the old object. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	number = fd;
+	int devnull = open("/dev/null", O_RDONLY);
+	CHECK(devnull >= 0);
+	CHECK(syscall(SYS_dup2, devnull, fd) == fd);
+	check_devnull(fd);
+	copy = dup(fd);
+	CHECK(copy >= 0);
+	check_devnull(copy);
+	CHECK(close(fd) == 0);
+	int reused = open("/dev/null", O_RDONLY);
+	CHECK(reused == number);
+	check_devnull(reused);
+	CHECK(syscall(SYS_close, copy) == 0);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == copy);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+	CHECK(close(reused) == 0);
+	CHECK(close(devnull) == 0);
+
+	/* libc dup2 over a covered socket with a non-covered file clears the
+	 * slot so the number can be reused by a new covered socket. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	number = fd;
+	devnull = open("/dev/null", O_RDONLY);
+	CHECK(devnull >= 0);
+	CHECK(dup2(devnull, fd) == fd);
+	check_devnull(fd);
+	CHECK(close(fd) == 0);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+	CHECK(close(devnull) == 0);
+
+	CHECK(count_fds() == baseline);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -289,6 +387,8 @@ int main(int argc, char **argv) {
 		udp_sockets();
 	} else if (!strcmp(mode, "udp-threads")) {
 		udp_threads();
+	} else if (!strcmp(mode, "udp-reuse")) {
+		udp_reuse();
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

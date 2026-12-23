@@ -582,6 +582,13 @@ func TestUDPConcurrentActivationCloseDup2(t *testing.T) {
 	}
 }
 
+func TestUDPFDReuse(t *testing.T) {
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-reuse", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name, socket string
