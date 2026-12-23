@@ -3525,3 +3525,42 @@ live application that stops reading can apply backpressure until a teardown
 event closes the socket. These tests do not prove scheduling-independent
 correctness for arbitrary future changes or indefinitely blocking external
 operations.
+
+## Stage 7.6: `Serve` shutdown ordering
+
+On context cancellation, the listener-close callback and each accepted
+connection's close callback run asynchronously. They can run in either order
+and race with `AcceptUnix`; a connection already accepted during cancellation
+may still get a handler, whose connection and context are then canceled. Once
+the accept loop exits, `Serve` cancels its derived context, waits for every
+handler it started, snapshots and closes registered associations, and finally
+waits for `assocWG` before returning. A handler may finish before acceptance
+stops, and an association can independently close earlier on EOF or error:
+the ordering describes `Serve`'s own teardown, not a global event sequence.
+Closing the listener externally also ends acceptance and triggers this same
+derived-context cancellation and cleanup. Cancellation or `net.ErrClosed`
+returns nil; another accept error is returned after cleanup.
+
+Waiting for handlers before the association snapshot includes initial relay
+setup, rollback, and registration. Lazy reader registration is covered by the
+already-counted `readApp` and resource-lock rules in Stage 7.4. A successful
+return means the accepted handlers and tracked association goroutines have
+finished and the registered associations were closed; it does not join the
+`context.AfterFunc` callbacks themselves. The contract assumes one `Serve`
+owner and no independent callers creating associations concurrently with
+shutdown. It offers no fixed shutdown deadline: a handler, logger, or other
+dependency that does not respond to cancellation can delay cleanup.
+
+`TestServeShutdownOrdering` uses a blocked real handler and a separate tracked
+goroutine as barriers: it checks listener closure, handler-before-association
+cleanup, endpoint closure, registry removal and the final group wait.
+`TestServeShutdownConcurrentRequests` sends 16 local `ConnectUDP` requests,
+then races 16 more with cancellation. Existing `TestUDPRelayBrokerShutdownClosesSockets` and
+`TestUDPRelayBrokerCancellationDuringHandshake` cover both context and listener
+shutdown, live relay/direct sockets and an in-flight handshake. All use local
+sockets without external services. Linux can report EOF or `ECONNRESET` when
+the peer closes with unread seqpacket data.
+
+Verification with `LD_PRELOAD` unset and downloads disabled:
+`go test -race ./internal/broker -run '^TestServeShutdown' -count=100`,
+`go test ./...`, `go test -race ./...`, and `go vet ./...`.
