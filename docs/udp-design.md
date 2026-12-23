@@ -3686,3 +3686,26 @@ Other OS implementations may differ and are not supported by this project.
 Verification with `LD_PRELOAD` unset and downloads disabled:
 `go test -race ./internal/broker -run '^TestUDPAssociation(FDExhaustion|QueueExhaustion)$' -count=10 -timeout=120s`,
 `go test ./...`, `go test -race ./...`, and `go vet ./...`.
+
+## Stage 7.9: concurrent shutdown and relay creation
+
+`TestUDPShutdownConcurrentRepeatedClose` holds `relayMu` after a close has
+canceled the association, starts 16 more closes and a registry-wide close,
+then cancels `Serve` and closes its listener before releasing the lock. It
+checks completion of all callers, repeated close after shutdown, `assocWG`,
+registry and resource fields, EOF on the TCP control and application endpoint,
+and closure of the relay and direct UDP sockets.
+
+`TestUDPShutdownDuringLazyRelayHandshake` uses an already registered
+association and pauses its `readApp` during SOCKS5 negotiation on the first
+proxied datagram. Separately canceling `Serve` and closing its listener must
+finish shutdown, close the control TCP connection and in-flight relay UDP
+socket, close an already active direct UDP socket and the application endpoint,
+empty the registry, and join `assocWG`. The UDP socket is identified by its
+Linux `/proc/self/fd` inode while the handshake is paused.
+
+These supplement the existing repeated-close, lock-order and *initial* relay
+handshake tests; they do not prove every possible scheduling interleaving or
+exercise the not-yet-implemented UDP shim. Verification with `LD_PRELOAD`
+unset and downloads disabled: `go test -race ./internal/broker -run
+'^TestUDPShutdown' -count=100 -timeout=180s` and `task test`.
