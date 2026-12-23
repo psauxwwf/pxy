@@ -770,36 +770,90 @@ int socket(int domain, int type, int protocol) {
   /* Determine coverage from the caller's original arguments, before any
    * descriptor replacement can turn a socket into a Unix endpoint. Internal
    * RPC calls (Unix stream sockets) and ordinary TCP/Unix/IPv6 sockets stay on
-   * the native path. Early ConnectUDP activation is fail-closed: any RPC,
-   * status or missing-fd error closes the native socket and any received
-   * descriptor and returns -1 with the Stage 5.3 errno. Stage 10.6 still owns
-   * the successful fd swap, so for now the original native descriptor is kept
-   * and the temporary endpoint fd is closed without leaking it. */
+   * the native path. Early ConnectUDP activation is fail-closed: after a
+   * successful reply the not-yet-visible native fd is replaced by the broker's
+   * Unix SOCK_SEQPACKET endpoint, preserving O_NONBLOCK/FD_CLOEXEC, and the
+   * shim state is installed. Any failure closes the native and received fds,
+   * installs no shim state and returns -1 with the Stage 5.3 errno. */
   covered = pxy_internal_depth == 0 &&
             pxy_is_covered_udp(domain, type, protocol);
   fd = real_socket(domain, type, protocol);
   if (!covered || fd < 0)
     return fd;
   unsigned char reply[MESSAGE_SIZE];
+  struct pxy_socket *obj = NULL;
   int received = -1, saved = errno;
+  int error = 0, status_flags, fd_flags;
+
+  /* Read the native descriptor flags before replacement. Include the socket()
+   * type flags explicitly so both SOCK_NONBLOCK/SOCK_CLOEXEC and any fcntl
+   * state on the native fd are restored on the Unix endpoint. */
+  status_flags = real_fcntl(fd, F_GETFL);
+  if (status_flags < 0) {
+    error = errno;
+    goto rollback;
+  }
+  fd_flags = real_fcntl(fd, F_GETFD);
+  if (fd_flags < 0) {
+    error = errno;
+    goto rollback;
+  }
+  if (type & SOCK_NONBLOCK)
+    status_flags |= O_NONBLOCK;
+  if (type & SOCK_CLOEXEC)
+    fd_flags |= FD_CLOEXEC;
+
   if (udp_connect_request(reply, &received) < 0) {
-    saved = errno;
-    if (received >= 0)
-      real_close(received);
-    real_close(fd);
-    errno = saved;
-    return -1;
+    error = errno;
+    goto rollback;
   }
   if (status(reply) != STATUS_OK || received < 0) {
-    if (received >= 0)
-      real_close(received);
-    real_close(fd);
-    errno = ECONNREFUSED;
-    return -1;
+    error = ECONNREFUSED;
+    goto rollback;
   }
-  real_close(received);
+
+  /* Replace the not-yet-visible native fd number with the broker endpoint and
+   * restore its observable flags before the application can see it. */
+  if (received != fd) {
+    int swap_flags = (fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+    if (real_dup3(received, fd, swap_flags) < 0) {
+      error = errno;
+      goto rollback;
+    }
+  }
+  if (real_fcntl(fd, F_SETFL, status_flags) < 0) {
+    error = errno;
+    goto rollback;
+  }
+  if (real_fcntl(fd, F_SETFD, fd_flags) < 0) {
+    error = errno;
+    goto rollback;
+  }
+
+  obj = pxy_socket_create();
+  if (!obj) {
+    error = errno;
+    goto rollback;
+  }
+  obj->state = PXY_SOCKET_CREATED;
+  obj->transport = PXY_TRANSPORT_ACTIVATED;
+  obj->options.nonblock = (status_flags & O_NONBLOCK) ? 1 : 0;
+  if (pxy_table_install(fd, obj, (fd_flags & FD_CLOEXEC) ? 1 : 0, NULL) < 0) {
+    error = errno;
+    pxy_socket_destroy(obj);
+    goto rollback;
+  }
+  if (received >= 0)
+    real_close(received);
   errno = saved;
   return fd;
+
+rollback:
+  if (received >= 0)
+    real_close(received);
+  real_close(fd);
+  errno = error;
+  return -1;
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -53,6 +54,64 @@ static void exchange(struct sockaddr_in addr) {
 	CHECK(recv(fd, reply, sizeof(reply), MSG_WAITALL) == 4);
 	CHECK(memcmp(reply, "ping", 4) == 0);
 	close(fd);
+}
+
+static int count_fds(void) {
+	DIR *dir = opendir("/proc/self/fd");
+	CHECK(dir != NULL);
+	int count = 0;
+	struct dirent *entry;
+	while ((entry = readdir(dir)) != NULL) {
+		if (entry->d_name[0] != '.')
+			count++;
+	}
+	CHECK(closedir(dir) == 0);
+	return count;
+}
+
+static void check_flags(int fd, int nonblock, int cloexec) {
+	int flags = fcntl(fd, F_GETFL);
+	CHECK(flags >= 0);
+	CHECK(((flags & O_NONBLOCK) != 0) == nonblock);
+	int fdflags = fcntl(fd, F_GETFD);
+	CHECK(fdflags >= 0);
+	CHECK(((fdflags & FD_CLOEXEC) != 0) == cloexec);
+}
+
+static void udp_sockets(void) {
+	int types[] = {
+		SOCK_DGRAM,
+		SOCK_DGRAM | SOCK_NONBLOCK,
+		SOCK_DGRAM | SOCK_CLOEXEC,
+		SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+	};
+	int nonblock[] = {0, 1, 0, 1};
+	int cloexec[] = {0, 0, 1, 1};
+	int fds[4];
+	for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+		fds[i] = socket(AF_INET, types[i], 0);
+		CHECK(fds[i] >= 0);
+		check_flags(fds[i], nonblock[i], cloexec[i]);
+		int domain = 0, socktype = 0;
+		socklen_t size = sizeof(domain);
+		CHECK(getsockopt(fds[i], SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0);
+		CHECK(domain == AF_UNIX);
+		size = sizeof(socktype);
+		CHECK(getsockopt(fds[i], SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
+		CHECK(socktype == SOCK_SEQPACKET);
+	}
+	for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++)
+		CHECK(close(fds[i]) == 0);
+}
+
+static void udp_fail(int want_errno) {
+	int before = count_fds();
+	for (int i = 0; i < 16; i++) {
+		errno = 0;
+		CHECK(socket(AF_INET, SOCK_DGRAM, 0) == -1);
+		CHECK(errno == want_errno);
+	}
+	CHECK(count_fds() == before);
 }
 
 static void *worker(void *arg) {
@@ -115,6 +174,10 @@ int main(int argc, char **argv) {
 		CHECK(inet_ntop(AF_INET, &addr.sin_addr, numeric, sizeof(numeric)));
 		execl(argv[0], argv[0], "connect", numeric, port, (char *)NULL);
 		CHECK(0);
+	} else if (!strcmp(mode, "udp-socket")) {
+		udp_sockets();
+	} else if (!strcmp(mode, "udp-socket-fail")) {
+		udp_fail(atoi(host));
 	} else {
 		exchange(address(host, port));
 	}

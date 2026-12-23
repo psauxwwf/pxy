@@ -568,6 +568,37 @@ func TestMissingBrokerFailsClosed(t *testing.T) {
 	}
 }
 
+func TestUDPSocketActivation(t *testing.T) {
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-socket", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestUDPSocketActivationRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name, socket string
+		want         syscall.Errno
+	}{
+		{"unset", "", syscall.ECONNREFUSED},
+		{"missing", filepath.Join(t.TempDir(), "missing.sock"), syscall.ENOENT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, client, "udp-socket-fail", strconv.Itoa(int(tc.want)), "0")
+			env := append(cleanEnv(), "LD_PRELOAD="+shim)
+			if tc.socket != "" {
+				env = append(env, "PXY_SOCKET="+tc.socket)
+			}
+			cmd.Env = env
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("rollback failed: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
 func TestProxyResolv(t *testing.T) {
 	dns := listen(t, func(conn net.Conn) {
 		var length [2]byte
