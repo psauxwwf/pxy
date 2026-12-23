@@ -2614,3 +2614,115 @@ This Stage 5.2 decision is a documentation/contract record only; no code or
 protocol bytes change. Stages 5.3–5.6 align broker-unavailable errors,
 configuration/association failures, queue/frame limits and diagnostics with
 this asynchronous model and the Stage 4.6 reserved error-frame format.
+
+## Stage 5.3: broker-unavailable errors and no direct fallback
+
+**Decision: broker-unavailable failures are fail-closed and preserve the
+existing `rpc()` errno rules. No covered UDP call falls back to the original
+native `AF_INET` UDP socket or to direct networking.** This finalizes the
+broker-unavailable part of the errno matrix deferred by Stages 1, 4.3, 5.1 and
+5.2. It is a documentation/contract record only: UDP hooks are still Stage
+10/11 work, and no protocol or current TCP/DNS behavior changes.
+
+### Control RPC / broker-unavailable errno matrix
+
+The same rules apply to `ConnectUDP` activation and to later synchronous
+validation RPCs (for example the Stage 2.2 `connect(IPv4)` exchange):
+
+| Condition | Resulting `errno` |
+| --- | --- |
+| `PXY_SOCKET` unset (`NULL`) or its length is `>= sizeof(addr.sun_path)` | `ECONNREFUSED` (set directly by `rpc()` before any control socket is opened) |
+| Local control `socket(AF_UNIX, SOCK_STREAM)` or `fcntl()` fails | The kernel errno, unchanged (`EMFILE`, `ENFILE`, `ENOMEM`, ...) |
+| Control `connect()` fails | The kernel errno, unchanged: missing socket path is `ENOENT`; a dead/removed listener or stale-path refusal is `ECONNREFUSED`; permission/backlog errors remain theirs |
+| Request write fails because the broker closed or reset the control connection | The `send()` errno (`EPIPE`/`ECONNRESET`, ...); `MSG_NOSIGNAL` prevents `SIGPIPE`. It is not rewritten to `ECONNREFUSED` |
+| EOF/reset before a complete 264-byte reply (`recvmsg()` returns 0 or a receive error) | 0-byte EOF is mapped to `ECONNRESET`; other receive errors keep their errno |
+| Truncated reply data or ancillary data (`MSG_TRUNC`/`MSG_CTRUNC`) | `EPROTO` |
+| Complete reply with status `Failed`, or a `ConnectUDP`/`Connect` `OK` reply missing its required descriptor | `ECONNREFUSED` (operation-layer mapping). Any descriptor unexpectedly present is closed first |
+| Corrupt/missing-descriptor cmsg on an fd-bearing `OK` reply | `ECONNREFUSED` (missing descriptor); a truncated cmsg is `EPROTO` |
+| Broker-side timeout (5 s request-read deadline, request context deadline, or shutdown) | Observed as the broker closing the control connection (`ECONNRESET` on read/EOF, `EPIPE`/`ECONNRESET` on a failed write) or as a `Failed` reply (`ECONNREFUSED`). No shim-side deadline exists in current `rpc()`, so a live broker that never replies blocks the covered call, as TCP does today; `ETIMEDOUT` is not promised unless a shim deadline is added later, in which case it must also fail closed |
+
+There is no separate "broker unavailable" retry, second `ConnectUDP` probe,
+different opcode, or reinterpretation of `Failed` as success. A successful
+reply with `Failed` is an explicit operation error (`ECONNREFUSED`), not a
+signal to use a local socket.
+
+### Behavior of each covered UDP call while the broker is unavailable
+
+- **`socket(AF_INET, SOCK_DGRAM, ...)` early activation:** native socket
+  creation errors keep their libc errno. Once the native fd exists, activation
+  performs the `ConnectUDP` RPC; any failure above closes the not-yet-returned
+  native fd and any received descriptor, removes any shim entry, and returns
+  `-1` with the matrix errno. Thus missing/too-long `PXY_SOCKET` or refused
+  control connect is `ECONNREFUSED`, a missing control socket path is `ENOENT`,
+  broker death/EOF is `ECONNRESET`, truncated replies are `EPROTO`, and a
+  `Failed` reply is `ECONNREFUSED`. No fd and no association remain, and the
+  native UDP socket is never returned to the application.
+- **`connect(IPv4)` on an already activated socket:** the validation exchange
+  is a synchronous control RPC and uses the same matrix. On failure it returns
+  `-1` with that errno and leaves the previous logical state, committed peer,
+  association and any live relay unchanged. It never calls libc `connect()` on
+  a native UDP socket as a fallback, and it does not reconnect/create an
+  association. A success still does not prove remote reachability.
+- **Local-only calls (`bind`, `connect(AF_UNSPEC)`, `getsockname`,
+  `getpeername`, `close`):** they require no broker RPC and still succeed if
+  the broker has died (Stages 2.3/2.4). The next proxied `connect(IPv4)` or
+  send observes the failure per this matrix; local success is not a fallback.
+- **Send calls (`send`, `sendto`, `sendmsg`, `write`, `writev`) on an activated
+  socket:** no control RPC is made; the covered send writes one framed record
+  to the association socketpair with `MSG_NOSIGNAL`. If the broker endpoint is
+  already closed, the local write returns the kernel errno (`EPIPE`, or
+  `ECONNRESET` if reset) and the shim returns that errno unchanged. It is not
+  remapped to `ECONNREFUSED` or `ENETDOWN`, and no native/direct send is
+  attempted. Other local errors keep their Stage 5.1/5.2 errno (`EMSGSIZE`,
+  `EAGAIN`/`EWOULDBLOCK`, `ENOBUFS`, `ENOMEM`, ...). If the write succeeds
+  before broker death is visible, success means only local frame acceptance;
+  the datagram may be lost asynchronously (Stage 5.2) and there is no retry
+  over direct networking.
+- **Receive calls (`recv`, `recvfrom`, `recvmsg`, `read`, `readv`) on an
+  activated socket:** after broker death/association close, already queued
+  complete response frames may still be read; once the endpoint reaches
+  EOF/HUP, the shim maps that association death to `ECONNRESET` (a raw
+  `SOCK_SEQPACKET` read returns 0 at EOF, but a covered empty datagram is an
+  8-byte frame returning payload length 0, so the two must remain
+  distinguishable). A receive error such as `ECONNRESET` is returned
+  unchanged. The shim never reads from the hidden native reservation socket or
+  any fallback UDP socket.
+
+`ENETDOWN` is not used for local broker-death errors because no network
+interface failure is implied; `ECONNREFUSED` remains reserved for control
+connection refusal/missing/too-long `PXY_SOCKET`, `Failed` replies and missing
+required descriptors.
+
+### No direct fallback in the planned C hooks
+
+Current `src/libpxy.c` has no UDP hooks yet, and its existing `rpc()`/TCP
+`connect()` behavior already matches the control-side matrix. The Stage 10/11
+hooks must preserve these invariants:
+
+- The initial native `AF_INET` socket is temporary state for `socket()`
+  activation only. It is closed on every activation error and never returned
+  as a covered socket; the application-visible fd is only the broker-provided
+  `SOCK_SEQPACKET` endpoint after a complete `OK` handshake + `dup2()`.
+- Covered UDP paths never invoke libc `connect()`/`sendto()`/`send()`/`recv()`
+  on an `AF_INET` socket. All payload traffic uses the association socketpair.
+  A broker `direct` route is a deliberate `destination()` decision inside the
+  broker (Stage 1/8), never a shim fallback after proxy/relay/broker failure.
+- On a failed `connect(IPv4)` validation the old peer/association remains and
+  no native `connect()` is attempted. On a failed send or receive the error is
+  returned (or the association stays dead) without switching fds.
+- Hidden `bind()` reservation sockets hold ports only; they are never used to
+  send or receive as a fallback.
+
+### Planned verification
+
+Stage 15.9 adds the negative direct-bypass control (proxy off and no bypass
+rule: the destination must receive nothing). Stage 16.4 covers the
+broker-unavailable cases: unset `PXY_SOCKET`, overlong `PXY_SOCKET`, missing
+socket path (`ENOENT`), refused/stale control socket (`ECONNREFUSED`), broker
+death after successful `socket()` activation (send fails locally with
+`EPIPE`/`ECONNRESET`; receive drains queued frames then fails `ECONNRESET`),
+and broker timeout behavior. Each case asserts no native UDP fallback and no
+datagram reaching the destination directly. The existing TCP
+`TestMissingBrokerFailsClosed` is the model for the fail-closed negative
+control; no failing UDP integration test is added in Stage 5.3 because the UDP
+hooks do not exist yet.
