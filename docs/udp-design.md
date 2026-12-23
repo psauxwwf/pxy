@@ -1236,3 +1236,200 @@ Earlier sections have been updated consistently:
   the `exec` limitation applies to every inherited covered fd, even one that
   never sent. If Stage 6.8 later recreates an association with a new fd, the
   3.3 stale-registration caveat must be handled or avoided.
+
+## Stage 3.5: C shim state representation
+
+**Decision:** the shim keeps a per-process table indexed by fd number whose
+entries carry a generation and point to a reference-counted, lock-protected
+heap socket object. The table and objects are ordinary process memory, never
+`MAP_SHARED` memory. This representation is consistent with the shared-object
+semantics already fixed for `dup`/`dup2`, `fork`, `close`, `epoll` and early
+activation (2.9, 3.3, 3.4).
+
+### Data structures
+
+Conceptual C layout (names are illustrative; exact fields and locking helpers
+are implementation details of Stage 10):
+
+```c
+struct pxy_socket {              /* one logical covered UDP socket */
+    pthread_mutex_t lock;
+    unsigned refs;               /* number of fd entries in THIS process */
+    unsigned long long id;       /* process-local unique object id */
+    uint32_t endpoint_generation;/* bumped if endpoint is ever replaced */
+
+    /* kernel/shim-owned resources shared by all duplicates */
+    int reservation_fd;          /* -1 until bind/automatic bind; FD_CLOEXEC */
+    int reservation_bound;
+    struct sockaddr_in shadow_local;   /* logical bind for getsockname */
+    struct sockaddr_in peer;           /* default destination, if connected */
+    int connected;
+    /* shadow socket options, association identity/token, async error state */
+};
+
+struct pxy_fd_entry {            /* one slot per fd number */
+    unsigned char state;         /* EMPTY, COVERED, CLOSING */
+    uint32_t generation;         /* never 0; fresh on every install */
+    struct pxy_socket *obj;      /* valid only when state == COVERED */
+};
+
+struct pxy_table {
+    pthread_mutex_t lock;
+    struct pxy_fd_entry *fds;    /* sized from RLIMIT_NOFILE, growable */
+    size_t nfds;
+    struct pxy_socket **objects; /* registry for atfork and teardown */
+    size_t nobjects, cap_objects;
+};
+```
+
+- A table slot exists for every possible fd number (not only covered ones).
+  Non-covered fds are `EMPTY`, so hooks can distinguish "not ours" from
+  "ours" without intercepting every libc file operation. Slots are created on
+  demand or resized when `RLIMIT_NOFILE`/`open`-related growth is observed.
+- `refs` counts only `struct pxy_fd_entry` references in the current process;
+  it is **not** a cross-process or kernel open-file-description count. The
+  kernel owns reference counts on the Unix `SOCK_SEQPACKET` endpoint: every
+  application duplicate in every process points at one open file description,
+  and the broker sees EOF only when the last endpoint copy (including an
+  inherited fd retained across `exec`) is closed.
+- An object owns the hidden `AF_INET` reservation fd (if any), the logical
+  `connected`/`peer` and shadow bind/option state, and the broker association
+  identity. All application descriptors sharing the object share those logical
+  attributes and the same Unix endpoint. Kernel `O_NONBLOCK`/`FD_CLOEXEC`
+  flags are per-fd/open-file-description state managed by the kernel, not
+  shadowed in the entry (the shim restores them only during the internal
+  `socket()` swap).
+- `id` and `generation` exist to detect stale references: a pointer captured
+  for an old object or slot must be validated against the current entry and
+  object identity before it is used. The fd number alone is never sufficient
+  identification.
+
+### Thread synchronization and lock ordering
+
+- All table lookups, slot installs/removals and object refcount updates happen
+  under `table.lock`. Hooks perform a lookup under that lock, increment the
+  object's refcount (pinning it), release `table.lock`, then operate on the
+  pinned object under `obj->lock`. Unpinning decrements the refcount and frees
+  the object when it reaches zero.
+- `obj->lock` protects logical state (`connected`, `peer`, shadow bind/options,
+  reservation fd lifecycle, endpoint state). No broker RPC, blocking I/O or
+  user-callback/allocator operation (other than the explicitly allowed malloc)
+  is performed while holding `table.lock` or `obj->lock`. An operation that
+  must block or talk to the broker snapshots the needed state under the lock,
+  releases it, performs the RPC/syscall, then reacquires the lock to validate
+  the generation/id and commit. If the slot or object was closed/replaced
+  meanwhile, the booking is discarded without touching the new object.
+- Lock order is fixed: **`table.lock` → object locks in ascending address
+  (or `id`) order**. Operations touching two objects (`dup2`/`dup3` replacing a
+  covered target with another covered source) acquire both object locks in
+  sorted order, never by argument order, so concurrent opposite-direction
+  `dup2` calls cannot deadlock. Nesting `table.lock` inside an object lock is
+  forbidden, except that an object lock may be dropped before taking the table
+  lock; the atfork code also takes the table lock first and then all object
+  locks in the same sorted order. Per-object operations need only the object
+  lock after the lookup pin is taken. A thread-local re-entrancy flag makes
+  shim hooks recognize their own internal calls (including the broker RPC over
+  its hidden Unix socket and `close`/`dup*` used internally), so they bypass
+  lookup and do not recurse into covered-socket handling.
+
+### `dup`, `dup2`, `dup3` and `close` bookkeeping
+
+- `dup`/`F_DUPFD*`: after the kernel duplicates the descriptor, install a new
+  slot at the returned fd with a fresh generation pointing to the same object
+  and increment `refs`. If installing the entry fails, close the newly created
+  kernel fd and return the error; no stale slot remains.
+- `dup2(old, new)`/`dup3(old, new, flags)`:
+  - The kernel's `dup2`/`dup3` atomically closes `new` (if different) and makes
+    it refer to `old`'s open file description. The shim updates the table under
+    the lock: removes the target's old entry (decrementing the old object's
+    `refs`, freeing it and closing the object's reservation if that was the
+    last reference), installs a fresh generation entry for `new` pointing to
+    `old`'s object, and increments that object's `refs` by one. The source
+    entry and its generation are unchanged.
+  - `old == new` succeeds without changing object, refcount or generation
+    (`dup3` with equal fds still fails `EINVAL`, delegated unchanged).
+  - If the source fd is not covered, any covered state at `new` is removed and
+    `new` becomes `EMPTY` (it now refers to a non-covered file). If only the
+    target was covered, `new` becomes covered and points to the source object.
+  - If the target's old object is freed because it was the last reference, its
+    reservation fd is closed and the kernel endpoint copy is released only
+    after the kernel has already moved `new` off it; no other duplicate is
+    affected.
+  - Ordering around the kernel call is serialized with table/object locks so
+    concurrent hooks observe either the old or the new descriptor state, never
+    a mixed one. If the kernel `dup2` fails (`EBADF`, `EINVAL`, etc.), no table
+    state changes.
+- `close(fd)`: under `table.lock`, look up the slot; if `EMPTY`, delegate
+  unchanged. If `COVERED`, transition the slot to `CLOSING`/remove it (fresh
+  generation on future reuse), release `table.lock`, issue the real `close`
+  on that fd number, and finally drop the object reference under its lock;
+  the object drops its reservation fd when `refs` reaches zero. Marking the
+  slot before the syscall prevents a concurrent duplicate `close` from closing
+  the same fd twice and prevents a stale entry from being treated as live. If
+  `close` reports an error (e.g. `EIO`), the slot remains removed; closed fds
+  are not restored.
+- The hidden reservation fd is owned by the object, not an application slot;
+  it is closed when the object is freed or replaced during a failed bind
+  rollback, and it never participates in application fd-number refcounts.
+
+### Guard against fd-number reuse
+
+- Every slot install gets a new nonzero `generation` (32-bit counter that
+  skips 0; on the practically unreachable wrap it skips values still present
+  in delayed waiter records, or uses a 64-bit counter if simpler). An fd number
+  closed and later reused by another covered socket, a non-covered file or the
+  broker's own internal fd therefore has a different generation/entry state.
+- Hooks that block or perform asynchronous work (RPC validation, queue waiter,
+  pending `connect`/error completion, delayed endpoint replacement) capture a
+  reference to the object plus its `id` and the slot generation, then revalidate
+  under `table.lock` before applying a result. If the fd was closed, `dup2`'d
+  over, or the object freed, the result is dropped or applied to the pinned old
+  object only as appropriate; it never modifies an unrelated new socket or
+  non-socket file that inherited the same number.
+- Operations check slot state, not merely the fd number: `EMPTY` means delegate
+  to the real syscall (even if the fd is a covered endpoint that lost its shim
+  state across `exec`), `COVERED` means use `obj`, and `CLOSING` is serialized
+  with the close. Closing an unrelated fd never clears another slot's state.
+- A `dup2`/`dup3` target replacement and a concurrent covered operation use the
+  same table/object lock protocol so the operation sees a consistent
+  `(fd, generation, obj)` tuple. The old object survives while any duplicate
+  still pins/references it, matching kernel open file description lifetime.
+
+### `fork` and process boundaries
+
+- The shim registers `pthread_atfork` handlers. `prepare` acquires
+  `table.lock`, then every live object lock in sorted `id`/address order, so at
+  the instant of `fork` no other thread holds a shim lock and no activation,
+  `connect`, option update, `dup2` or `close` bookkeeping is in progress.
+  `parent` releases the object locks in reverse order and then `table.lock`.
+  `child` does not merely unlock inherited mutexes (which may be inconsistent
+  after `fork` in a multithreaded process): it reinitializes `table.lock` and
+  each object's `pthread_mutex_t`, rebuilds/keeps the registry, resets any
+  thread-local recursion flag for the sole child thread, and resumes only with
+  locks in the unlocked state.
+- After `fork`, each process has an independent COW copy of the table, entries,
+  objects and refcounts. The child's `refs` counts the descriptors inherited in
+  that child (equal to the parent's at fork time), not a shared count. Logical
+  changes made in one process afterward — `connect`/`AF_UNSPEC` disconnect,
+  shadow bind/options, async error state, refcounts, reservation ownership —
+  are not visible to the other process. The parent and child must not assume
+  shared logical state; only kernel objects are shared.
+- The kernel descriptor table is copied, so every inherited covered fd shares
+  the same Unix endpoint open file description and broker association. The
+  hidden reservation fd (always `FD_CLOEXEC`) is inherited too and keeps the
+  bound port reserved in the child until closed in that process (it is closed
+  automatically at `exec` in the child).
+- Broker lifetime is governed by kernel endpoint references, never by either
+  process's `refs`: all processes may close a duplicate, but the association
+  remains until the last endpoint copy across all processes is closed. When a
+  process exits, its kernel fds close and release endpoint copies in the
+  kernel; the child's shim table memory disappears without needing (and
+  without being able) to notify other processes. An inherited non-`FD_CLOEXEC`
+  application fd kept across `exec` still holds its endpoint copy and thus
+  keeps the association alive, even though the new image has no shim state for
+  it (2.9, Stage 3.4).
+- If a fork occurs while an object has a reservation fd, both processes own a
+  copy of that kernel fd number in their private tables; each closes its own
+  copy when its copied object is freed, and `FD_CLOEXEC` prevents accidental
+  survival across `exec`. No process closes a reservation fd owned only by
+  another process.
