@@ -217,12 +217,43 @@ type UDPRelay struct {
 	Server  *net.UDPAddr
 }
 
+// udpAssociateRequest encodes the SOCKS5 UDP ASSOCIATE request:
+// VER=5, CMD=3, RSV=0, ATYP=1, 4 IPv4 bytes, 2 big-endian port bytes. A nil
+// client, an empty/unspecified address or a zero port encodes as the wildcard
+// 0.0.0.0:0, telling the server to learn the client's UDP endpoint from the
+// source of its first datagram. Only IPv4 client addresses are supported.
+func udpAssociateRequest(client *net.UDPAddr) ([]byte, error) {
+	var address [4]byte
+	port := 0
+	if client != nil {
+		port = client.Port
+		if port < 0 || port > 65535 {
+			return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE client port %d out of range", port)
+		}
+		if len(client.IP) != 0 {
+			ip := client.IP.To4()
+			if ip == nil {
+				return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE client address is not IPv4: %q", client.IP)
+			}
+			copy(address[:], ip)
+		}
+	}
+	req := []byte{5, 3, 0, 1}
+	req = append(req, address[:]...)
+	req = binary.BigEndian.AppendUint16(req, uint16(port))
+	return req, nil
+}
+
 // UDPAssociate opens a SOCKS5 UDP ASSOCIATE session. Only one SOCKS5 proxy hop
 // can be used: standard UDP ASSOCIATE has no way to traverse HTTP, SOCKS4 or
 // additional TCP-tunnelled proxy hops.
 func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*UDPRelay, error) {
 	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
 		return nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
+	}
+	req, err := udpAssociateRequest(client)
+	if err != nil {
+		return nil, err
 	}
 	p := c.Proxies[0]
 	dialer := net.Dialer{Timeout: c.ConnectTimeout, KeepAlive: -1}
@@ -244,14 +275,6 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	if err := socks5Negotiate(conn, p); err != nil {
 		return nil, err
 	}
-	var address [4]byte
-	port := 0
-	if client != nil && client.IP != nil && client.IP.To4() != nil {
-		copy(address[:], client.IP.To4())
-		port = client.Port
-	}
-	req := append([]byte{5, 3, 0, 1}, address[:]...)
-	req = binary.BigEndian.AppendUint16(req, uint16(port))
 	if err := writeAll(conn, req); err != nil {
 		return nil, err
 	}

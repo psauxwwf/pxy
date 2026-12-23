@@ -297,6 +297,122 @@ func TestUDPAssociateAuthSuccess(t *testing.T) {
 	}
 }
 
+func TestUDPAssociateExactRequestBytesAfterAuth(t *testing.T) {
+	const (
+		user = "alice"
+		pass = "s3cr3t"
+	)
+	wantAuth := []byte{1, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', '3', 'c', 'r', '3', 't'}
+	for _, tc := range []struct {
+		name   string
+		client *net.UDPAddr
+		want   []byte
+	}{
+		{"nil-client", nil, []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}},
+		{"zero-address", &net.UDPAddr{}, []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}},
+		{"zero-ip-known-port", &net.UDPAddr{IP: net.IPv4zero, Port: 40000}, []byte{5, 3, 0, 1, 0, 0, 0, 0, 0x9c, 0x40}},
+		{"concrete-endpoint", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 0x1234}, []byte{5, 3, 0, 1, 192, 0, 2, 10, 0x12, 0x34}},
+		{"concrete-ip-zero-port", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 0}, []byte{5, 3, 0, 1, 192, 0, 2, 10, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			serverResult := make(chan error, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					serverResult <- err
+					return
+				}
+				defer conn.Close()
+				if err := readExpect(conn, []byte{5, 2, 0, 2}); err != nil {
+					serverResult <- err
+					return
+				}
+				if err := writeAll(conn, []byte{5, 2}); err != nil {
+					serverResult <- err
+					return
+				}
+				if err := readExpect(conn, wantAuth); err != nil {
+					serverResult <- err
+					return
+				}
+				if err := writeAll(conn, []byte{1, 0}); err != nil {
+					serverResult <- err
+					return
+				}
+				req, err := read(conn, 10)
+				if err != nil {
+					serverResult <- err
+					return
+				}
+				if !bytes.Equal(req, tc.want) {
+					serverResult <- fmt.Errorf("UDP ASSOCIATE request = %x, want %x", req, tc.want)
+					return
+				}
+				if err := writeAll(conn, []byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}); err != nil {
+					serverResult <- err
+					return
+				}
+				_, err = io.Copy(io.Discard, conn)
+				serverResult <- err
+			}()
+			c := config.Defaults()
+			c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, User: user, Password: pass}}
+			c.ConnectTimeout = time.Second
+			c.ReadTimeout = time.Second
+			relay, err := UDPAssociate(context.Background(), c, tc.client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if relay.Server.Port != 40000 {
+				relay.Control.Close()
+				t.Fatalf("unexpected relay address %v", relay.Server)
+			}
+			relay.Control.Close()
+			select {
+			case err := <-serverResult:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("mock SOCKS5 server did not finish")
+			}
+		})
+	}
+}
+
+func TestUDPAssociateRejectsInvalidClient(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		client  *net.UDPAddr
+		wantErr string
+	}{
+		{"ipv6-address", &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 53}, "not IPv4"},
+		{"negative-port", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: -1}, "out of range"},
+		{"port-too-large", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 65536}, "out of range"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := config.Defaults()
+			// Validation happens before dialing, so this closed port is never reached.
+			c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1}}
+			c.ConnectTimeout = time.Second
+			c.ReadTimeout = time.Second
+			relay, err := UDPAssociate(context.Background(), c, tc.client)
+			if err == nil {
+				relay.Control.Close()
+				t.Fatalf("accepted invalid client %v", tc.client)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestHTTPDoesNotConsumePayload(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
