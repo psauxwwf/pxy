@@ -1,5 +1,5 @@
 /* Offline checks for the UDP IPC frame and datagram helpers (Stages 11.1,
- * 11.4 and 11.7). Includes the shim source directly to reach its internal
+ * 11.4, 11.7 and 11.8). Includes the shim source directly to reach its internal
  * static helpers. */
 #define _GNU_SOURCE
 #include "../src/libpxy.c"
@@ -1249,6 +1249,649 @@ static void test_short_buffer_keeps_next_datagram(void) {
   CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
 }
 
+/* ---- Stage 11.8: unsupported flags and ancillary data. The Stage 2.8 matrix
+ * allows MSG_DONTWAIT, MSG_NOSIGNAL and MSG_TRUNC on send and MSG_DONTWAIT,
+ * MSG_PEEK, MSG_TRUNC, MSG_WAITALL and MSG_CMSG_CLOEXEC on receive. Every
+ * other flag fails with EOPNOTSUPP before anything is queued, consumed or
+ * changed, sendmsg refuses non-empty ancillary data instead of dropping it,
+ * and recvmsg never reports cmsgs. The public hooks are driven through a
+ * socketpair endpoint installed as a covered descriptor. ---- */
+
+/* Kernel flag values that not every glibc exports. */
+#ifndef MSG_PROXY
+#define MSG_PROXY 0x10
+#endif
+#ifndef MSG_FIN
+#define MSG_FIN 0x200
+#endif
+#ifndef MSG_SYN
+#define MSG_SYN 0x400
+#endif
+#ifndef MSG_CONFIRM
+#define MSG_CONFIRM 0x800
+#endif
+#ifndef MSG_RST
+#define MSG_RST 0x1000
+#endif
+#ifndef MSG_ERRQUEUE
+#define MSG_ERRQUEUE 0x2000
+#endif
+#ifndef MSG_WAITFORONE
+#define MSG_WAITFORONE 0x10000
+#endif
+#ifndef MSG_BATCH
+#define MSG_BATCH 0x40000
+#endif
+#ifndef MSG_ZEROCOPY
+#define MSG_ZEROCOPY 0x4000000
+#endif
+#ifndef MSG_FASTOPEN
+#define MSG_FASTOPEN 0x20000000
+#endif
+/* Not exported by glibc at all. */
+#define TEST_MSG_SOCK_DEVMEM 0x2000000
+#define TEST_MSG_VENDOR_BIT ((int)0x80000000u)
+
+#define UDP_FLAG_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+struct udp_flag_case {
+  int value;
+  const char *name;
+};
+
+/* Flags no covered UDP call supports: stream/TCP-only flags, sendmmsg and
+ * recvmmsg batching flags, kernel-internal bits, an undefined vendor bit and
+ * every bit at once. Linux silently ignores most of these on UDP, reports
+ * success but discards the data for MSG_PROXY (its MSG_PROBE) and holds the
+ * datagram back for MSG_MORE; the shim rejects them explicitly. */
+static const struct udp_flag_case udp_rejected_both[] = {
+    {MSG_OOB, "MSG_OOB"},
+    {MSG_DONTROUTE, "MSG_DONTROUTE"},
+    {MSG_CTRUNC, "MSG_CTRUNC"},
+    {MSG_PROXY, "MSG_PROXY"},
+    {MSG_EOR, "MSG_EOR"},
+    {MSG_FIN, "MSG_FIN"},
+    {MSG_SYN, "MSG_SYN"},
+    {MSG_CONFIRM, "MSG_CONFIRM"},
+    {MSG_RST, "MSG_RST"},
+    {MSG_ERRQUEUE, "MSG_ERRQUEUE"},
+    {MSG_MORE, "MSG_MORE"},
+    {MSG_WAITFORONE, "MSG_WAITFORONE"},
+    {MSG_BATCH, "MSG_BATCH"},
+    {TEST_MSG_SOCK_DEVMEM, "MSG_SOCK_DEVMEM"},
+    {MSG_ZEROCOPY, "MSG_ZEROCOPY"},
+    {MSG_FASTOPEN, "MSG_FASTOPEN"},
+    {TEST_MSG_VENDOR_BIT, "undefined bit 31"},
+    {-1, "all bits set"},
+};
+/* Receive-only flags are unsupported on send ... */
+static const struct udp_flag_case udp_rejected_send[] = {
+    {MSG_PEEK, "MSG_PEEK"},
+    {MSG_WAITALL, "MSG_WAITALL"},
+    {MSG_CMSG_CLOEXEC, "MSG_CMSG_CLOEXEC"},
+};
+/* ... and the send-only flag is unsupported on receive. */
+static const struct udp_flag_case udp_rejected_recv[] = {
+    {MSG_NOSIGNAL, "MSG_NOSIGNAL"},
+};
+/* A supported flag never makes an unsupported one acceptable. */
+static const struct udp_flag_case udp_rejected_mixed_send[] = {
+    {MSG_DONTWAIT | MSG_OOB, "MSG_DONTWAIT|MSG_OOB"},
+    {MSG_NOSIGNAL | MSG_EOR, "MSG_NOSIGNAL|MSG_EOR"},
+    {MSG_TRUNC | MSG_DONTROUTE, "MSG_TRUNC|MSG_DONTROUTE"},
+    {MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC | MSG_MORE,
+     "MSG_DONTWAIT|MSG_NOSIGNAL|MSG_TRUNC|MSG_MORE"},
+    {MSG_NOSIGNAL | MSG_PEEK, "MSG_NOSIGNAL|MSG_PEEK"},
+};
+static const struct udp_flag_case udp_rejected_mixed_recv[] = {
+    {MSG_PEEK | MSG_OOB, "MSG_PEEK|MSG_OOB"},
+    {MSG_TRUNC | MSG_DONTROUTE, "MSG_TRUNC|MSG_DONTROUTE"},
+    {MSG_WAITALL | MSG_CMSG_CLOEXEC | MSG_MORE,
+     "MSG_WAITALL|MSG_CMSG_CLOEXEC|MSG_MORE"},
+    {MSG_PEEK | MSG_NOSIGNAL, "MSG_PEEK|MSG_NOSIGNAL"},
+    {MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC |
+         MSG_ERRQUEUE,
+     "all receive flags|MSG_ERRQUEUE"},
+};
+
+#define NAMED_REJECT(call, name)                                               \
+  do {                                                                         \
+    ssize_t named_result_;                                                     \
+    errno = 0;                                                                 \
+    named_result_ = (call);                                                    \
+    if (named_result_ != -1 || errno != EOPNOTSUPP) {                          \
+      fprintf(stderr, "FAIL: %s [%s]: result %zd, errno %d (%s)\n", #call,     \
+              (name), named_result_, errno, strerror(errno));                  \
+      exit(1);                                                                 \
+    }                                                                          \
+  } while (0)
+#define FLAG_REJECT(call, flag) NAMED_REJECT(call, (flag)->name)
+
+/* Install a socketpair endpoint as a covered descriptor so the public send,
+ * sendto, sendmsg, recv, recvfrom and recvmsg hooks take the UDP path. The
+ * close() hook removes it again. */
+static struct pxy_socket *install_covered_endpoint(int fd) {
+  struct pxy_socket *obj = pxy_socket_create();
+  CHECK(obj != NULL);
+  CHECK(pxy_table_install(fd, obj, 0, NULL) == 0);
+  return obj;
+}
+
+/* Nothing may have reached the endpoint's peer. */
+static void expect_endpoint_empty(int fd) {
+  unsigned char raw[64];
+  errno = 0;
+  CHECK(real_recv(fd, raw, sizeof(raw), MSG_DONTWAIT) == -1 && IS_EAGAIN);
+}
+
+static void connect_test_socket(struct pxy_socket *obj,
+                                const struct sockaddr_in *dest) {
+  obj->state = PXY_SOCKET_CONNECTED;
+  obj->connected = 1;
+  obj->peer = *dest;
+}
+
+/* The three send calls reject the flag without queueing a frame. */
+static void expect_send_calls_reject(int fd, const struct udp_flag_case *f,
+                                     const struct sockaddr_in *dest,
+                                     struct msghdr *m, int peer) {
+  FLAG_REJECT(send(fd, "drop", 4, f->value), f);
+  FLAG_REJECT(sendto(fd, "drop", 4, f->value, (const struct sockaddr *)dest,
+                     sizeof(*dest)),
+              f);
+  FLAG_REJECT(sendmsg(fd, m, f->value), f);
+  expect_endpoint_empty(peer);
+}
+
+/* The three receive calls reject the flag while a datagram is queued: it
+ * stays queued and no caller buffer, address or msghdr field is written. */
+static void expect_recv_calls_reject(int fd, const struct udp_flag_case *f,
+                                     struct msghdr *rm, unsigned char *buf,
+                                     size_t buflen, struct sockaddr_in *got,
+                                     socklen_t *gotlen) {
+  unsigned char control[64];
+  socklen_t namelen = rm->msg_namelen;
+  size_t controllen = rm->msg_controllen;
+  int msg_flags = rm->msg_flags;
+  memset(control, 0x5A, sizeof(control));
+  memset(buf, 0xCC, buflen);
+  memset(got, 0xAA, sizeof(*got));
+  rm->msg_control = control;
+  rm->msg_controllen = sizeof(control);
+  FLAG_REJECT(recv(fd, buf, buflen, f->value), f);
+  FLAG_REJECT(recvfrom(fd, buf, buflen, f->value, (struct sockaddr *)got,
+                       gotlen),
+              f);
+  FLAG_REJECT(recvmsg(fd, rm, f->value), f);
+  for (size_t i = 0; i < buflen; i++)
+    CHECK(buf[i] == 0xCC);
+  for (size_t i = 0; i < sizeof(*got); i++)
+    CHECK(((const unsigned char *)got)[i] == 0xAA);
+  CHECK(rm->msg_namelen == namelen && rm->msg_flags == msg_flags);
+  CHECK(rm->msg_controllen == sizeof(control));
+  for (size_t i = 0; i < sizeof(control); i++)
+    CHECK(control[i] == 0x5A);
+  /* The queued "kept" datagram is still the next one. */
+  CHECK(recv(fd, buf, buflen, MSG_PEEK | MSG_DONTWAIT) == 4);
+  CHECK(memcmp(buf, "kept", 4) == 0);
+  rm->msg_control = NULL;
+  rm->msg_controllen = controllen;
+}
+
+static void expect_every_call_rejects(int fd, const struct udp_flag_case *f,
+                                       const struct sockaddr_in *dest,
+                                       struct msghdr *m, struct msghdr *rm,
+                                       unsigned char *buf, size_t buflen,
+                                       struct sockaddr_in *got,
+                                       socklen_t *gotlen, int peer) {
+  expect_send_calls_reject(fd, f, dest, m, peer);
+  expect_recv_calls_reject(fd, f, rm, buf, buflen, got, gotlen);
+}
+
+/* Every unsupported flag fails with EOPNOTSUPP on every covered call before
+ * anything is sent, received or changed, while each supported flag is
+ * accepted in its own direction, alone and combined. */
+static void test_unsupported_flags_rejected_before_io(void) {
+  const int all_send = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC;
+  const int all_recv =
+      MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC;
+  const struct udp_flag_case oob = {MSG_OOB, "MSG_OOB"};
+  const int send_variants[] = {MSG_DONTWAIT, MSG_NOSIGNAL, MSG_TRUNC, all_send};
+  int sv[2];
+  struct sockaddr_in dest, got;
+  socklen_t gotlen;
+  unsigned char frame[64], raw[64], buf[16];
+  struct iovec iov = {"drop", 4}, riov = {buf, sizeof(buf)};
+  struct msghdr m = {0}, rm = {0};
+  struct delayed_io job;
+  pthread_t thread;
+  ssize_t n;
+  size_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  struct pxy_socket *obj = install_covered_endpoint(sv[1]);
+  make_addr(&dest, "192.0.2.30", 3030);
+  /* The queued datagrams come from the committed peer, so the connected
+   * filter (Stage 2.7) admits them. */
+  connect_test_socket(obj, &dest);
+
+  m.msg_name = &dest;
+  m.msg_namelen = sizeof(dest);
+  m.msg_iov = &iov;
+  m.msg_iovlen = 1;
+  rm.msg_name = &got;
+  rm.msg_namelen = 12345;
+  rm.msg_iov = &riov;
+  rm.msg_iovlen = 1;
+  rm.msg_flags = 0x1234;
+  gotlen = sizeof(got);
+
+  /* One datagram stays queued across every rejected receive. */
+  len = make_response_frame(frame, &dest, "kept", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+
+  for (size_t i = 0; i < UDP_FLAG_COUNT(udp_rejected_both); i++)
+    expect_every_call_rejects(sv[1], &udp_rejected_both[i], &dest, &m, &rm,
+                              buf, sizeof(buf), &got, &gotlen, sv[0]);
+  for (size_t i = 0; i < UDP_FLAG_COUNT(udp_rejected_mixed_send); i++)
+    expect_send_calls_reject(sv[1], &udp_rejected_mixed_send[i], &dest, &m,
+                             sv[0]);
+  for (size_t i = 0; i < UDP_FLAG_COUNT(udp_rejected_mixed_recv); i++)
+    expect_recv_calls_reject(sv[1], &udp_rejected_mixed_recv[i], &rm, buf,
+                             sizeof(buf), &got, &gotlen);
+  /* Receive-only flags on send, send-only flag on receive. */
+  for (size_t i = 0; i < UDP_FLAG_COUNT(udp_rejected_send); i++)
+    expect_send_calls_reject(sv[1], &udp_rejected_send[i], &dest, &m, sv[0]);
+  for (size_t i = 0; i < UDP_FLAG_COUNT(udp_rejected_recv); i++)
+    expect_recv_calls_reject(sv[1], &udp_rejected_recv[i], &rm, buf,
+                             sizeof(buf), &got, &gotlen);
+  expect_endpoint_empty(sv[0]);
+
+  /* Flag validation comes before every other argument check and state
+   * lookup: the call reports EOPNOTSUPP where it would otherwise fail with
+   * EDESTADDRREQ, EMSGSIZE or EFAULT, and no payload address is read. */
+  obj->state = PXY_SOCKET_CREATED;
+  obj->connected = 0;
+  FLAG_REJECT(send(sv[1], "x", 1, MSG_OOB), &oob);
+  FLAG_REJECT(sendto(sv[1], (const void *)(uintptr_t)1, UDP_MAX_PAYLOAD + 1,
+                     MSG_OOB, (const struct sockaddr *)&dest, sizeof(dest)),
+              &oob);
+  m.msg_iovlen = (size_t)IOV_MAX + 1;
+  FLAG_REJECT(sendmsg(sv[1], &m, MSG_OOB), &oob);
+  m.msg_iovlen = 1;
+  rm.msg_iovlen = (size_t)IOV_MAX + 1;
+  FLAG_REJECT(recvmsg(sv[1], &rm, MSG_OOB), &oob);
+  rm.msg_iovlen = 1;
+  FLAG_REJECT(recv(sv[1], NULL, 1, MSG_OOB), &oob);
+  FLAG_REJECT(recvfrom(sv[1], buf, sizeof(buf), MSG_OOB,
+                       (struct sockaddr *)&got, NULL),
+              &oob);
+  connect_test_socket(obj, &dest);
+  expect_endpoint_empty(sv[0]);
+
+  /* Every supported send flag is accepted alone and together; each call
+   * still writes exactly one frame. */
+  for (size_t i = 0; i < UDP_FLAG_COUNT(send_variants); i++) {
+    CHECK(send(sv[1], "one", 3, send_variants[i]) == 3);
+    n = real_recv(sv[0], raw, sizeof(raw), 0);
+    CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 3);
+    CHECK(raw[0] == UDP_FLAG_DEST && memcmp(raw + UDP_FRAME_HEADER_SIZE,
+                                            "one", 3) == 0);
+    CHECK(sendto(sv[1], "two", 3, send_variants[i],
+                 (const struct sockaddr *)&dest, sizeof(dest)) == 3);
+    n = real_recv(sv[0], raw, sizeof(raw), 0);
+    CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 3);
+    CHECK(memcmp(raw + UDP_FRAME_HEADER_SIZE, "two", 3) == 0);
+    CHECK(sendmsg(sv[1], &m, send_variants[i]) == 4);
+    n = real_recv(sv[0], raw, sizeof(raw), 0);
+    CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 4);
+    CHECK(memcmp(raw + UDP_FRAME_HEADER_SIZE, "drop", 4) == 0);
+    expect_endpoint_empty(sv[0]);
+  }
+
+  /* MSG_WAITALL returns the single queued datagram without waiting to fill
+   * the buffer, MSG_CMSG_CLOEXEC changes nothing, and all receive flags
+   * combine with MSG_PEEK so the datagram stays queued. */
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_WAITALL | MSG_PEEK) == 4);
+  CHECK(memcmp(buf, "kept\xCC", 5) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_CMSG_CLOEXEC | MSG_PEEK) == 4);
+  CHECK(recv(sv[1], buf, sizeof(buf), all_recv) == 4);
+  CHECK(recvmsg(sv[1], &rm, all_recv) == 4);
+  CHECK(rm.msg_flags == 0 && rm.msg_controllen == 0);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), all_recv, (struct sockaddr *)&got,
+                 &gotlen) == 4);
+  CHECK(gotlen == sizeof(got) && got.sin_port == dest.sin_port);
+
+  /* The same flag sets without MSG_PEEK consume the datagram. */
+  CHECK(recv(sv[1], buf, sizeof(buf), all_recv & ~MSG_PEEK) == 4);
+  CHECK(memcmp(buf, "kept", 4) == 0);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf),
+             MSG_WAITALL | MSG_CMSG_CLOEXEC | MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* Without MSG_DONTWAIT, MSG_WAITALL waits for the next datagram like a
+   * plain call and still returns only that datagram. */
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &dest, "late", 4, 0, 0);
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  long long started = monotonic_ms();
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_WAITALL) == 4);
+  CHECK(monotonic_ms() - started >= 150);
+  CHECK(memcmp(buf, "late", 4) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+
+  /* Consuming recvmsg and recvfrom with every receive flag deliver the
+   * datagram once, with its source and without control data. */
+  len = make_response_frame(frame, &dest, "last", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(recvmsg(sv[1], &rm, all_recv & ~MSG_PEEK) == 4);
+  CHECK(memcmp(buf, "last", 4) == 0);
+  CHECK(rm.msg_flags == 0 && rm.msg_controllen == 0);
+  send_test_record(sv[0], frame, len);
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), all_recv & ~MSG_PEEK,
+                 (struct sockaddr *)&got, &gotlen) == 4);
+  CHECK(memcmp(buf, "last", 4) == 0 && got.sin_port == dest.sin_port);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), all_recv & ~MSG_PEEK) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* close() removes the covered descriptor again. */
+  CHECK(close(sv[1]) == 0);
+  struct pxy_fd_ref ref;
+  CHECK(pxy_table_pin(sv[1], &ref) == 0 && ref.obj == NULL);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* MSG_NOSIGNAL is honoured and in fact implied: every send reports a dead
+ * endpoint as EPIPE/ECONNRESET instead of raising SIGPIPE, which UDP sockets
+ * never do on Linux either. The process would be killed if one did. Flags are
+ * still validated before the endpoint is touched. */
+static void test_send_never_raises_sigpipe(void) {
+  const struct udp_flag_case oob = {MSG_OOB, "MSG_OOB"};
+  const struct udp_flag_case mixed = {MSG_NOSIGNAL | MSG_OOB,
+                                      "MSG_NOSIGNAL|MSG_OOB"};
+  const int variants[] = {MSG_NOSIGNAL, 0, MSG_DONTWAIT | MSG_NOSIGNAL,
+                          MSG_NOSIGNAL | MSG_TRUNC};
+  int sv[2];
+  struct sockaddr_in dest;
+  struct iovec iov = {"x", 1};
+  struct msghdr m = {0};
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  struct pxy_socket *obj = install_covered_endpoint(sv[1]);
+  make_addr(&dest, "192.0.2.32", 3232);
+  connect_test_socket(obj, &dest);
+  m.msg_iov = &iov;
+  m.msg_iovlen = 1;
+  CHECK(real_close(sv[0]) == 0);
+
+  for (size_t i = 0; i < UDP_FLAG_COUNT(variants); i++) {
+    errno = 0;
+    CHECK(send(sv[1], "x", 1, variants[i]) == -1);
+    CHECK(errno == EPIPE || errno == ECONNRESET);
+    errno = 0;
+    CHECK(sendto(sv[1], "x", 1, variants[i], (const struct sockaddr *)&dest,
+                 sizeof(dest)) == -1);
+    CHECK(errno == EPIPE || errno == ECONNRESET);
+    errno = 0;
+    CHECK(sendmsg(sv[1], &m, variants[i]) == -1);
+    CHECK(errno == EPIPE || errno == ECONNRESET);
+  }
+  FLAG_REJECT(send(sv[1], "x", 1, MSG_OOB), &oob);
+  FLAG_REJECT(send(sv[1], "x", 1, MSG_NOSIGNAL | MSG_OOB), &mixed);
+
+  CHECK(close(sv[1]) == 0);
+}
+
+struct ancillary_case {
+  const char *name;
+  int level;
+  int type;
+  size_t cmsg_len;   /* written into the first cmsghdr */
+  size_t controllen; /* msg_controllen */
+  int two_cmsgs;     /* append a second, well-formed SCM_RIGHTS cmsg */
+};
+
+/* sendmsg refuses every non-empty control buffer with EOPNOTSUPP: options
+ * Linux would honour, ones it would ignore, and malformed headers it would
+ * reject with EINVAL. Nothing is parsed, sent or consumed. */
+static void test_sendmsg_refuses_ancillary_data(void) {
+  static const struct ancillary_case cases[] = {
+      {"IP_PKTINFO", IPPROTO_IP, IP_PKTINFO,
+       CMSG_LEN(sizeof(struct in_pktinfo)),
+       CMSG_SPACE(sizeof(struct in_pktinfo)), 0},
+      {"IP_TTL", IPPROTO_IP, IP_TTL, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"IP_TOS", IPPROTO_IP, IP_TOS, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"SCM_RIGHTS", SOL_SOCKET, SCM_RIGHTS, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"SCM_CREDENTIALS", SOL_SOCKET, SCM_CREDENTIALS,
+       CMSG_LEN(sizeof(struct ucred)), CMSG_SPACE(sizeof(struct ucred)), 0},
+      {"unknown SOL_SOCKET type", SOL_SOCKET, 0x7FFF, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"IPPROTO_UDP level", IPPROTO_UDP, 1, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"unknown IPPROTO_IP type", IPPROTO_IP, 999, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"IPPROTO_TCP level", IPPROTO_TCP, 1, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)), 0},
+      {"cmsg_len 0", IPPROTO_IP, IP_TTL, 0, CMSG_SPACE(sizeof(int)), 0},
+      {"cmsg_len below CMSG_LEN(0)", IPPROTO_IP, IP_TTL,
+       sizeof(struct cmsghdr) - 1, CMSG_SPACE(sizeof(int)), 0},
+      {"cmsg_len beyond controllen", IPPROTO_IP, IP_TTL,
+       CMSG_SPACE(sizeof(int)) + 8, CMSG_SPACE(sizeof(int)), 0},
+      {"controllen 1", IPPROTO_IP, IP_TTL, CMSG_LEN(sizeof(int)), 1, 0},
+      {"controllen below header", IPPROTO_IP, IP_TTL, CMSG_LEN(sizeof(int)),
+       sizeof(struct cmsghdr) - 1, 0},
+      {"controllen equal to header", IPPROTO_IP, IP_TTL,
+       CMSG_LEN(sizeof(int)), sizeof(struct cmsghdr), 0},
+      {"second cmsg", IPPROTO_IP, IP_TTL, CMSG_LEN(sizeof(int)),
+       2 * CMSG_SPACE(sizeof(int)), 1},
+      {"garbage after cmsg", IPPROTO_IP, IP_TTL, CMSG_LEN(sizeof(int)),
+       CMSG_SPACE(sizeof(int)) + 8, 0},
+  };
+  int sv[2], devnull;
+  struct sockaddr_in dest;
+  unsigned char raw[64], ctrl[4 * CMSG_SPACE(sizeof(struct in_pktinfo))];
+  struct iovec iov = {"drop", 4};
+  struct msghdr m = {0};
+  struct cmsghdr *first = (struct cmsghdr *)ctrl;
+  ssize_t n;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  struct pxy_socket *obj = install_covered_endpoint(sv[1]);
+  make_addr(&dest, "192.0.2.33", 3333);
+  connect_test_socket(obj, &dest);
+  m.msg_name = &dest;
+  m.msg_namelen = sizeof(dest);
+  m.msg_iov = &iov;
+  m.msg_iovlen = 1;
+  devnull = open("/dev/null", O_RDONLY);
+  CHECK(devnull >= 0);
+
+  for (size_t i = 0; i < UDP_FLAG_COUNT(cases); i++) {
+    const struct ancillary_case *c = &cases[i];
+    memset(ctrl, 0, sizeof(ctrl));
+    first->cmsg_level = c->level;
+    first->cmsg_type = c->type;
+    first->cmsg_len = c->cmsg_len;
+    if (c->cmsg_len >= CMSG_LEN(sizeof(int)))
+      memcpy(CMSG_DATA(first), &devnull, sizeof(devnull));
+    if (c->two_cmsgs) {
+      struct cmsghdr *second =
+          (struct cmsghdr *)(ctrl + CMSG_SPACE(sizeof(int)));
+      second->cmsg_level = SOL_SOCKET;
+      second->cmsg_type = SCM_RIGHTS;
+      second->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(second), &devnull, sizeof(devnull));
+    }
+    m.msg_control = ctrl;
+    m.msg_controllen = c->controllen;
+    NAMED_REJECT(sendmsg(sv[1], &m, 0), c->name);
+    expect_endpoint_empty(sv[0]);
+    CHECK(fcntl(devnull, F_GETFD) >= 0);
+  }
+
+  /* A NULL msg_control with a non-zero length is EFAULT as on Linux. */
+  m.msg_control = NULL;
+  m.msg_controllen = CMSG_SPACE(sizeof(int));
+  errno = 0;
+  CHECK(sendmsg(sv[1], &m, 0) == -1);
+  CHECK(errno == EFAULT);
+  expect_endpoint_empty(sv[0]);
+
+  /* An empty control buffer is accepted whatever msg_control points to. */
+  m.msg_controllen = 0;
+  CHECK(sendmsg(sv[1], &m, 0) == 4);
+  n = real_recv(sv[0], raw, sizeof(raw), 0);
+  CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 4);
+  CHECK(memcmp(raw + UDP_FRAME_HEADER_SIZE, "drop", 4) == 0);
+  m.msg_control = ctrl;
+  CHECK(sendmsg(sv[1], &m, MSG_NOSIGNAL) == 4);
+  n = real_recv(sv[0], raw, sizeof(raw), 0);
+  CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 4);
+  expect_endpoint_empty(sv[0]);
+
+  /* Ancillary data is refused before the iovec, destination and payload are
+   * examined, and after the flags. */
+  memset(ctrl, 0, sizeof(ctrl));
+  first->cmsg_level = IPPROTO_IP;
+  first->cmsg_type = IP_TTL;
+  first->cmsg_len = CMSG_LEN(sizeof(int));
+  m.msg_controllen = CMSG_SPACE(sizeof(int));
+  m.msg_iovlen = (size_t)IOV_MAX + 1;
+  NAMED_REJECT(sendmsg(sv[1], &m, 0), "control with oversized iovcnt");
+  m.msg_iovlen = 1;
+  m.msg_iov = NULL;
+  NAMED_REJECT(sendmsg(sv[1], &m, 0), "control with NULL iov");
+  m.msg_iov = &iov;
+  obj->state = PXY_SOCKET_CREATED;
+  obj->connected = 0;
+  NAMED_REJECT(sendmsg(sv[1], &m, 0), "control on a socket without peer");
+  connect_test_socket(obj, &dest);
+  NAMED_REJECT(sendmsg(sv[1], &m, MSG_OOB), "control with MSG_OOB");
+  expect_endpoint_empty(sv[0]);
+
+  /* The socket is unchanged and still usable without control data. */
+  m.msg_controllen = 0;
+  CHECK(sendmsg(sv[1], &m, 0) == 4);
+  n = real_recv(sv[0], raw, sizeof(raw), 0);
+  CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 4);
+  expect_endpoint_empty(sv[0]);
+
+  CHECK(close(devnull) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* recvmsg accepts any control buffer and always reports it as empty: the
+ * buffer is never written, msg_controllen is 0 and msg_flags holds at most
+ * MSG_TRUNC, never MSG_CTRUNC, with or without MSG_CMSG_CLOEXEC and with a
+ * short iovec. */
+static void test_recvmsg_reports_no_ancillary_data(void) {
+  static const size_t sizes[] = {
+      1, sizeof(struct cmsghdr), CMSG_SPACE(sizeof(int)),
+      CMSG_SPACE(sizeof(struct in_pktinfo)), 256};
+  static const int flagsets[] = {0, MSG_CMSG_CLOEXEC,
+                                 MSG_PEEK | MSG_CMSG_CLOEXEC,
+                                 MSG_TRUNC | MSG_CMSG_CLOEXEC};
+  int sv[2];
+  struct sockaddr_in src, got;
+  unsigned char frame[64], buf[16], ctrl[256], fill[256];
+  struct iovec riov = {buf, sizeof(buf)}, shortiov = {buf, 4};
+  struct msghdr rm = {0};
+  ssize_t n;
+  size_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  make_addr(&src, "192.0.2.34", 3434);
+  memset(fill, 0x5A, sizeof(fill));
+  rm.msg_name = &got;
+  rm.msg_namelen = sizeof(got);
+  rm.msg_iov = &riov;
+  rm.msg_iovlen = 1;
+
+  for (size_t s = 0; s < UDP_FLAG_COUNT(sizes); s++) {
+    for (size_t f = 0; f < UDP_FLAG_COUNT(flagsets); f++) {
+      int flags = flagsets[f];
+      len = make_response_frame(frame, &src, "plain", 5, 0, 0);
+      send_test_record(sv[0], frame, len);
+      memset(ctrl, 0x5A, sizeof(ctrl));
+      memset(buf, 0xCC, sizeof(buf));
+      memset(&got, 0xAA, sizeof(got));
+      rm.msg_control = ctrl;
+      rm.msg_controllen = sizes[s];
+      rm.msg_flags = 0x5A5A5A5A;
+      errno = 0;
+      CHECK(recvmsg(sv[1], &rm, flags) == 5);
+      CHECK(errno == 0);
+      CHECK(memcmp(buf, "plain\xCC", 6) == 0);
+      CHECK(rm.msg_controllen == 0 && rm.msg_flags == 0);
+      CHECK(!(rm.msg_flags & MSG_CTRUNC));
+      CHECK(rm.msg_namelen == sizeof(got) && got.sin_port == src.sin_port);
+      CHECK(memcmp(ctrl, fill, sizeof(ctrl)) == 0);
+      if (flags & MSG_PEEK) {
+        CHECK(recvmsg(sv[1], &rm, 0) == 5);
+        CHECK(rm.msg_controllen == 0 && rm.msg_flags == 0);
+      }
+      errno = 0;
+      CHECK(recvmsg(sv[1], &rm, MSG_CMSG_CLOEXEC | MSG_DONTWAIT) == -1);
+      CHECK(IS_EAGAIN);
+    }
+  }
+
+  /* A truncated datagram sets MSG_TRUNC only, even with a one-byte control
+   * buffer that could not hold any cmsg. */
+  rm.msg_iov = &shortiov;
+  for (int pass = 0; pass < 2; pass++) {
+    len = make_response_frame(frame, &src, "0123456789", 10, 0, 0);
+    send_test_record(sv[0], frame, len);
+    memset(ctrl, 0x5A, sizeof(ctrl));
+    rm.msg_control = ctrl;
+    rm.msg_controllen = 1;
+    rm.msg_flags = 0x5A5A5A5A;
+    n = recvmsg(sv[1], &rm, pass ? MSG_TRUNC | MSG_CMSG_CLOEXEC
+                                 : MSG_CMSG_CLOEXEC);
+    CHECK(n == (pass ? 10 : 4));
+    CHECK(memcmp(buf, "0123", 4) == 0);
+    CHECK(rm.msg_flags == MSG_TRUNC && rm.msg_controllen == 0);
+    CHECK(memcmp(ctrl, fill, sizeof(ctrl)) == 0);
+  }
+  rm.msg_iov = &riov;
+
+  /* A NULL control buffer with a non-zero length is accepted and reported
+   * as empty too. */
+  len = make_response_frame(frame, &src, "plain", 5, 0, 0);
+  send_test_record(sv[0], frame, len);
+  rm.msg_control = NULL;
+  rm.msg_controllen = 7;
+  rm.msg_flags = 0x5A5A5A5A;
+  CHECK(recvmsg(sv[1], &rm, MSG_CMSG_CLOEXEC) == 5);
+  CHECK(rm.msg_controllen == 0 && rm.msg_flags == 0);
+
+  /* On EAGAIN the msghdr and the control buffer stay untouched. */
+  memset(ctrl, 0x5A, sizeof(ctrl));
+  rm.msg_control = ctrl;
+  rm.msg_controllen = 32;
+  rm.msg_flags = 0x5A5A5A5A;
+  errno = 0;
+  CHECK(recvmsg(sv[1], &rm, MSG_CMSG_CLOEXEC | MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(rm.msg_controllen == 32 && rm.msg_flags == 0x5A5A5A5A);
+  CHECK(memcmp(ctrl, fill, sizeof(ctrl)) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -1265,6 +1908,10 @@ int main(void) {
   test_dontwait_independent_of_nonblock();
   test_zero_length_datagrams();
   test_short_buffer_keeps_next_datagram();
+  test_unsupported_flags_rejected_before_io();
+  test_send_never_raises_sigpipe();
+  test_sendmsg_refuses_ancillary_data();
+  test_recvmsg_reports_no_ancillary_data();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

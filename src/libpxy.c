@@ -961,7 +961,17 @@ static int pxy_udp_send_frame(int fd, const unsigned char *frame,
   }
 }
 
-/* Supported flag sets from the Stage 2.8 matrix. */
+/* Supported flag sets from the Stage 2.8 matrix (Stage 11.8). Send accepts
+ * MSG_DONTWAIT (passed to the endpoint write), MSG_NOSIGNAL (always added by
+ * the frame writer) and MSG_TRUNC (ignored on send as on Linux). Receive
+ * accepts MSG_DONTWAIT, MSG_PEEK and MSG_TRUNC, plus MSG_WAITALL (ignored:
+ * one call returns one datagram) and MSG_CMSG_CLOEXEC (ignored: no cmsgs are
+ * ever produced). Each set applies to its own direction only, so a
+ * receive-only flag on a send call or the reverse is unsupported as well.
+ * Every other flag, including undefined and vendor bits, fails with
+ * EOPNOTSUPP before any other argument is examined, before a frame is queued
+ * or consumed and before any socket state changes: a flag the shim cannot
+ * honour is never stripped silently. read/readv/write/writev take no flags. */
 #define PXY_UDP_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC)
 #define PXY_UDP_RECV_FLAGS                                                   \
   (MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC)
@@ -1180,14 +1190,22 @@ static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
  * msg_iov gather/scatter supports multiple vectors, empty elements, zero-length
  * datagrams and a total capacity shorter than the datagram. msg_iovlen above
  * IOV_MAX fails with EMSGSIZE and a NULL msg_iov with a non-zero count with
- * EFAULT, matching Linux. On send, a non-empty msg_control is rejected with
- * EOPNOTSUPP per Stage 2.8; msg_name/msg_namelen follow sendto (NULL or zero
- * length selects the default peer, an explicit IPv4 destination is a temporary
- * per-datagram override, and no peer gives EDESTADDRREQ). On receive,
- * msg_control is ignored and msg_controllen is set to 0 on success; msg_name
- * NULL leaves msg_namelen untouched, while a non-NULL short name buffer copies
- * only its capacity and still reports sizeof(struct sockaddr_in). msg_flags is
- * replaced with 0 plus MSG_TRUNC when the datagram was truncated; with input
+ * EFAULT, matching Linux. On send, any msg_controllen > 0 is unsupported
+ * (Stage 2.8/11.8): a non-NULL msg_control fails with EOPNOTSUPP and a NULL
+ * one with EFAULT as on Linux. The shim does not parse cmsg headers, so a
+ * malformed, unknown, honoured-on-Linux (IP_PKTINFO, IP_TTL, ...) or
+ * ignored-on-Linux cmsg is all rejected the same way rather than dropped or
+ * half-applied, and the check precedes the iovec, destination and payload
+ * checks. msg_controllen 0 is accepted whatever msg_control points to.
+ * msg_name/msg_namelen follow sendto (NULL or zero length selects the default
+ * peer, an explicit IPv4 destination is a temporary per-datagram override, and
+ * no peer gives EDESTADDRREQ). On receive, msg_control is ignored, the control
+ * buffer is never written and msg_controllen is set to 0 on success, so no
+ * cmsg is ever reported (IP_PKTINFO, timestamps, credentials and the like are
+ * unsupported); msg_name NULL leaves msg_namelen untouched, while a non-NULL
+ * short name buffer copies only its capacity and still reports
+ * sizeof(struct sockaddr_in). msg_flags is replaced with 0 plus MSG_TRUNC
+ * when the datagram was truncated; MSG_CTRUNC is never reported. With input
  * MSG_TRUNC the full datagram length is returned, otherwise the copied length. */
 static ssize_t pxy_udp_sendmsg_message(int fd, struct pxy_socket *obj,
                                        const struct msghdr *msg, int flags) {
