@@ -286,7 +286,13 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 			tmp.Close()
 		}
 	}
-	relay, err := chain.UDPAssociate(ctx, c, client)
+	// A caller's request context can outlive the association. Teardown must
+	// still interrupt an in-flight handshake before waiting for relayMu.
+	handshakeCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	defer cancel()
+	relay, err := chain.UDPAssociate(handshakeCtx, c, client)
 	if err != nil {
 		relayUDP.Close()
 		return nil, nil, fmt.Errorf("proxy %s: %w", c.Proxies[0].Address(), err)

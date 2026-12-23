@@ -197,8 +197,8 @@ func (s *Server) proxyAddresses() string {
 	return strings.Join(proxies, ",")
 }
 
-// Serve handles requests concurrently. Closing the listener stops acceptance;
-// canceling ctx also closes active control sockets and cancels outgoing dials.
+// Serve handles requests concurrently. Closing the listener or canceling ctx
+// stops acceptance and cancels active requests and outgoing dials.
 func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
 	var wg sync.WaitGroup
 	// Defers run in reverse: wait for handlers, then close their UDP
@@ -206,6 +206,8 @@ func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
 	defer s.assocWG.Wait()
 	defer s.closeUDPAssociations()
 	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 	for {

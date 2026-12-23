@@ -3336,3 +3336,32 @@ association can establish a fresh relay while the old endpoint remains dead.
 Verification: `env -u LD_PRELOAD task test` and ten repeated targeted broker
 test runs with `-race`. The environment's proxychains preload must be excluded
 because it interferes with unrelated local DNS tests.
+
+## Stage 6.9: control and relay socket cleanup
+
+`UDPAssociate` owns TCP until successful handoff: every error after dialing
+uses the same deferred close. `ensureRelay` owns the UDP socket until the
+handshake succeeds, closes it on handshake failure, and closes both sockets if
+the association has already ended before installation. A live association's
+idempotent `close` owns both sockets thereafter. Its handshake context now ends
+when either the request or association ends; otherwise `close` could wait for
+the handshake timeout while blocked on `relayMu`. `Serve` also cancels active
+requests on *any* return, including an independently closed listener, before
+waiting for handlers and tearing down associations.
+
+`internal/broker/udp_lifecycle_test.go` uses loopback-only SOCKS5 mocks and
+checks TCP EOF and the actual relay UDP socket's Linux `/proc/self/fd` inode:
+method and authentication rejection, rejected or invalid replies, truncated
+address, zero port, unsupported domain, handshake timeout, request
+cancellation and association close during handshake. It also checks early
+setup failures, broker cancellation and listener closure both during handshake
+and with a live relay; live shutdown closes the direct UDP socket as well,
+terminates the application endpoint and waits for the association goroutines.
+The existing control EOF/RST tests cover remote loss after handoff.
+
+The common cleanup paths were reviewed for the remaining errors, including
+socket allocation, write and deadline failures; individual kernel resource
+exhaustion and `SetDeadline` failures were not fault-injected. Broader
+association ownership, partial IPC replies and shutdown races remain Stage 7.
+Verification: `env -u LD_PRELOAD task test` and ten repetitions of the targeted
+`TestUDPRelay...` tests with `-race`.
