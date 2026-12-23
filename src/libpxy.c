@@ -12,6 +12,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1839,11 +1840,13 @@ rollback:
   return -1;
 }
 
-/* Minimal Stage 10.7 close/dup/dup2 bookkeeping for covered UDP descriptors:
- * serialize the kernel syscall with table slot and refcount updates so a
- * concurrent close/dup2 cannot observe a half-updated slot, double-free an
- * object, or close another descriptor's state. Full descriptor semantics
- * (all dup variants, options and exec) remain Stage 12. */
+/* Stage 10.7/12.4 close/dup/dup2/dup3/fcntl(F_DUPFD*) bookkeeping for covered
+ * UDP descriptors: serialize the kernel syscall with table slot and refcount
+ * updates so a concurrent close/dup2 cannot observe a half-updated slot,
+ * double-free an object, or close another descriptor's state. All dup variants
+ * and F_DUPFD* share the socket object with per-fd fd number, generation and
+ * FD_CLOEXEC flag (2.9/12.4); close releases one object reference (association
+ * teardown stays Stage 12.5) and fork/exec remain Stage 12.6/12.7. */
 int close(int fd) {
   int result, saved;
   pthread_once(&once, initialize);
@@ -1958,6 +1961,136 @@ int dup2(int oldfd, int newfd) {
     slot->ino = src_ino;
     slot->obj = src;
     src->refs++;
+  }
+  pthread_mutex_unlock(&table.lock);
+  return result;
+}
+
+/* Stage 12.4: dup3 on a covered descriptor follows dup2, plus the O_CLOEXEC
+ * flag rule: the fresh target entry records FD_CLOEXEC only when O_CLOEXEC
+ * was passed, matching the kernel. dup3 with equal fds fails EINVAL without
+ * touching state (the kernel answer is passed through), and the kernel checks
+ * invalid flags before any descriptor work, so a rejected call leaves the
+ * table unchanged. */
+int dup3(int oldfd, int newfd, int flags) {
+  struct pxy_socket *src;
+  struct pxy_fd_entry *slot;
+  dev_t src_dev;
+  ino_t src_ino;
+  int result, saved = 0;
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth > 0 || oldfd < 0 || newfd < 0)
+    return real_dup3(oldfd, newfd, flags);
+  pthread_mutex_lock(&table.lock);
+  if (!pxy_slot_is_covered_locked(oldfd)) {
+    result = real_dup3(oldfd, newfd, flags);
+    saved = errno;
+    if (result >= 0 && oldfd != newfd)
+      pxy_slot_drop_locked(newfd);
+    pthread_mutex_unlock(&table.lock);
+    if (result < 0)
+      errno = saved;
+    return result;
+  }
+  slot = &table.fds[oldfd];
+  src = slot->obj;
+  src_dev = slot->dev;
+  src_ino = slot->ino;
+  if (oldfd != newfd) {
+    if (src->refs == UINT_MAX) {
+      pthread_mutex_unlock(&table.lock);
+      errno = EOVERFLOW;
+      return -1;
+    }
+    if (pxy_table_reserve_locked((size_t)newfd + 1) < 0) {
+      saved = errno;
+      pthread_mutex_unlock(&table.lock);
+      errno = saved;
+      return -1;
+    }
+  }
+  result = real_dup3(oldfd, newfd, flags);
+  if (result < 0) {
+    saved = errno;
+    pthread_mutex_unlock(&table.lock);
+    errno = saved;
+    return -1;
+  }
+  if (oldfd != newfd) {
+    /* The kernel already moved newfd to oldfd's open file description and
+     * applied the FD_CLOEXEC rule above; drop any old or stale target slot
+     * before installing a fresh one. */
+    pxy_slot_drop_locked(newfd);
+    slot = &table.fds[newfd];
+    slot->state = PXY_SLOT_COVERED;
+    slot->fd = newfd;
+    slot->generation = pxy_next_generation_locked();
+    slot->cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+    slot->dev = src_dev;
+    slot->ino = src_ino;
+    slot->obj = src;
+    src->refs++;
+  }
+  pthread_mutex_unlock(&table.lock);
+  return result;
+}
+
+/* Stage 12.4: fcntl(F_DUPFD) and fcntl(F_DUPFD_CLOEXEC) on a covered
+ * descriptor allocate the new fd by the kernel's own lowest-free rules and
+ * register a fresh per-fd entry (own fd number, generation and FD_CLOEXEC
+ * shadow: cleared for F_DUPFD, set for F_DUPFD_CLOEXEC) pointing at the
+ * shared socket object, whose reference count grows by one. The libc call
+ * runs under table.lock so a concurrent close cannot observe or reclaim the
+ * freshly allocated number before its slot exists, and a failed call (EBADF,
+ * EINVAL, EMFILE, EINTR) changes no state. Every other command is forwarded
+ * to the endpoint fd unchanged: FD_CLOEXEC and O_NONBLOCK live on the kernel
+ * descriptor shared by all duplicates, so F_GETFD/F_SETFD/F_GETFL/F_SETFL and
+ * the lock commands need no bookkeeping. Non-covered descriptors keep the
+ * libc path entirely. */
+int fcntl(int fd, int cmd, ...) {
+  va_list ap;
+  unsigned long arg;
+  struct pxy_socket *src;
+  int result, saved = 0;
+  pthread_once(&once, initialize);
+  /* The third fcntl argument is absent for F_GETFD/F_GETFL-style commands.
+   * Reading one pointer-sized variadic word regardless is the standard
+   * interposition practice: the register/stack slot exists on the supported
+   * ABIs and libc and the kernel ignore the value for commands without it. */
+  va_start(ap, cmd);
+  arg = va_arg(ap, unsigned long);
+  va_end(ap);
+  if (pxy_internal_depth > 0 || (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC))
+    return real_fcntl(fd, cmd, arg);
+  pthread_mutex_lock(&table.lock);
+  if (!pxy_slot_is_covered_locked(fd)) {
+    result = real_fcntl(fd, cmd, arg);
+    saved = errno;
+    pthread_mutex_unlock(&table.lock);
+    if (result < 0)
+      errno = saved;
+    return result;
+  }
+  src = table.fds[fd].obj;
+  if (src->refs == UINT_MAX) {
+    pthread_mutex_unlock(&table.lock);
+    errno = EOVERFLOW;
+    return -1;
+  }
+  result = real_fcntl(fd, cmd, arg);
+  if (result < 0) {
+    saved = errno;
+    pthread_mutex_unlock(&table.lock);
+    errno = saved;
+    return -1;
+  }
+  if (pxy_table_install_locked(result, src, cmd == F_DUPFD_CLOEXEC, NULL) <
+      0) {
+    saved = errno;
+    real_close(result);
+    pthread_mutex_unlock(&table.lock);
+    errno = saved;
+    return -1;
   }
   pthread_mutex_unlock(&table.lock);
   return result;

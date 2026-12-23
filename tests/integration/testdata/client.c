@@ -328,6 +328,65 @@ static void udp_reuse(void) {
 	CHECK(count_fds() == baseline);
 }
 
+/* Stage 12.4: dup, dup2, dup3 and fcntl(F_DUPFD*) on broker-activated
+ * sockets share one socket object: identity and shadow options are the same
+ * through every copy, FD_CLOEXEC follows the POSIX per-call rule, and an
+ * occupied target number is overwritten with the old object surviving on
+ * its remaining duplicates. */
+static void udp_dup(void) {
+	int baseline = count_fds();
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	int copy = dup(fd);
+	CHECK(copy >= 0);
+	check_udp_endpoint(copy);
+	check_same_description(fd, copy);
+	int on = 1, got = 0;
+	socklen_t size = sizeof(got);
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+	CHECK(getsockopt(copy, SOL_SOCKET, SO_REUSEADDR, &got, &size) == 0);
+	CHECK(size == sizeof(got) && got == 1);
+	check_flags(copy, 0, 0);
+
+	/* dup2(fd, fd) is a no-op; dup2 onto an occupied number clears
+	 * FD_CLOEXEC; dup3 sets it only with O_CLOEXEC. */
+	CHECK(dup2(fd, fd) == fd);
+	check_flags(fd, 0, 0);
+	int busy = open("/dev/null", O_RDONLY);
+	CHECK(busy >= 0);
+	CHECK(dup2(fd, busy) == busy);
+	check_udp_endpoint(busy);
+	check_same_description(fd, busy);
+	check_flags(busy, 0, 0);
+	CHECK(dup3(fd, busy, O_CLOEXEC) == busy);
+	check_flags(busy, 0, 1);
+	CHECK(close(busy) == 0);
+
+	/* fcntl(F_DUPFD) clears FD_CLOEXEC and F_DUPFD_CLOEXEC sets it. */
+	int dupfd = fcntl(fd, F_DUPFD, 0);
+	CHECK(dupfd >= 0);
+	check_udp_endpoint(dupfd);
+	check_flags(dupfd, 0, 0);
+	int dupfd_cloexec = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	CHECK(dupfd_cloexec >= 0);
+	check_udp_endpoint(dupfd_cloexec);
+	check_flags(dupfd_cloexec, 0, 1);
+
+	/* The object outlives the original descriptor and every duplicate is
+	 * a usable covered socket on its own. */
+	CHECK(close(fd) == 0);
+	check_udp_endpoint(copy);
+	check_udp_endpoint(dupfd);
+	check_udp_endpoint(dupfd_cloexec);
+	CHECK(close(copy) == 0);
+	CHECK(close(dupfd) == 0);
+	CHECK(close(dupfd_cloexec) == 0);
+
+	CHECK(count_fds() == baseline);
+}
+
 static struct sockaddr_in udp_addr(const char *host, unsigned short port) {
 	struct sockaddr_in addr = {0};
 	addr.sin_family = AF_INET;
@@ -2117,6 +2176,8 @@ int main(int argc, char **argv) {
 		udp_threads();
 	} else if (!strcmp(mode, "udp-reuse")) {
 		udp_reuse();
+	} else if (!strcmp(mode, "udp-dup")) {
+		udp_dup();
 	} else if (!strcmp(mode, "udp-connect")) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-names")) {

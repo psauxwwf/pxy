@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "../src/libpxy.c"
 #include <signal.h>
+#include <sys/resource.h>
 
 static void fail(const char *what) {
   fprintf(stderr, "FAIL: %s (errno=%d: %s)\n", what, errno, strerror(errno));
@@ -2887,6 +2888,336 @@ static void test_sockopts_dispatch_and_bad_fds(void) {
   CHECK(close(plain[0]) == 0 && close(plain[1]) == 0);
 }
 
+/* Stage 12.4 helpers: table-level counters and slot snapshots for the dup
+ * tests. Every field read here is table-lock protected like the hooks. */
+static int count_covered_slots(void) {
+  int count = 0;
+  pthread_mutex_lock(&table.lock);
+  for (size_t fd = 0; fd < table.nfds; fd++)
+    if (table.fds[fd].state == PXY_SLOT_COVERED)
+      count++;
+  pthread_mutex_unlock(&table.lock);
+  return count;
+}
+
+static size_t count_objects(void) {
+  size_t objects;
+  pthread_mutex_lock(&table.lock);
+  objects = table.nobjects;
+  pthread_mutex_unlock(&table.lock);
+  return objects;
+}
+
+static struct pxy_fd_entry slot_snapshot(int fd) {
+  struct pxy_fd_entry slot;
+  pthread_mutex_lock(&table.lock);
+  slot = table.fds[fd];
+  pthread_mutex_unlock(&table.lock);
+  return slot;
+}
+
+/* Stage 12.4: dup/dup3/fcntl(F_DUPFD*) on a covered descriptor produce a new
+ * per-fd entry pointing at the same shared socket object. Shared logical
+ * state is visible through every duplicate (an option set through one fd
+ * reads back through another), while fd number, entry generation and
+ * FD_CLOEXEC stay per descriptor: dup/F_DUPFD clear, dup3 sets only with
+ * O_CLOEXEC, F_DUPFD_CLOEXEC sets. Closing one copy keeps the object alive
+ * for the remaining ones and the last close frees it. */
+static void test_dup_shares_object(void) {
+  int sv[2], busy, on = 1, value = 0x5A5A5A5A;
+  int dupfd, dupfdfd, dupfdclexec;
+  struct pxy_socket *obj;
+  struct pxy_fd_entry src_slot, new_slot;
+  struct sockaddr_in peer, got;
+  socklen_t len;
+  size_t objects_base;
+
+  objects_base = count_objects();
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  src_slot = slot_snapshot(sv[1]);
+  CHECK(src_slot.state == PXY_SLOT_COVERED && src_slot.obj == obj);
+  CHECK(fcntl(sv[1], F_GETFD) & FD_CLOEXEC);
+
+  /* dup(): same object, fresh generation, FD_CLOEXEC cleared on the copy. */
+  dupfd = dup(sv[1]);
+  CHECK(dupfd >= 0 && dupfd != sv[1]);
+  new_slot = slot_snapshot(dupfd);
+  CHECK(new_slot.state == PXY_SLOT_COVERED && new_slot.fd == dupfd);
+  CHECK(new_slot.obj == src_slot.obj);
+  CHECK(new_slot.generation != src_slot.generation);
+  CHECK(new_slot.cloexec == 0);
+  CHECK((fcntl(dupfd, F_GETFD) & FD_CLOEXEC) == 0);
+
+  /* The shared logical state is observable from both descriptors: an option
+   * recorded through the duplicate reads back through the original, the
+   * emulated identity is the same, and the committed peer is reported to
+   * both. A kernel-value answer (AF_UNIX/SOCK_SEQPACKET) would fail. */
+  CHECK(setsockopt(dupfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == 1);
+  len = sizeof(value);
+  CHECK(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+  make_addr(&peer, "192.0.2.7", 4311);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(dupfd, (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(got) && memcmp(&got, &peer, sizeof(got)) == 0);
+
+  /* dup3(O_CLOEXEC) onto an occupied non-covered number overwrites it,
+   * serves the same object with a fresh generation and records FD_CLOEXEC
+   * independently of the other entries. */
+  busy = open("/dev/null", O_RDONLY);
+  CHECK(busy >= 0);
+  CHECK(dup3(sv[1], busy, O_CLOEXEC) == busy);
+  new_slot = slot_snapshot(busy);
+  CHECK(new_slot.obj == src_slot.obj);
+  CHECK(new_slot.generation != src_slot.generation);
+  CHECK(new_slot.cloexec == 1);
+  CHECK(fcntl(busy, F_GETFD) & FD_CLOEXEC);
+  CHECK(close(busy) == 0);
+
+  /* fcntl(F_DUPFD) clears FD_CLOEXEC and F_DUPFD_CLOEXEC sets it; both
+   * create their own entry on the shared object and honor the requested
+   * minimum number. */
+  dupfdfd = fcntl(sv[1], F_DUPFD, 100);
+  CHECK(dupfdfd >= 100);
+  new_slot = slot_snapshot(dupfdfd);
+  CHECK(new_slot.obj == src_slot.obj && new_slot.cloexec == 0);
+  CHECK(new_slot.generation != src_slot.generation);
+  CHECK((fcntl(dupfdfd, F_GETFD) & FD_CLOEXEC) == 0);
+  dupfdclexec = fcntl(sv[1], F_DUPFD_CLOEXEC, 200);
+  CHECK(dupfdclexec >= 200);
+  new_slot = slot_snapshot(dupfdclexec);
+  CHECK(new_slot.obj == src_slot.obj && new_slot.cloexec == 1);
+  CHECK(fcntl(dupfdclexec, F_GETFD) & FD_CLOEXEC);
+  CHECK(slot_snapshot(sv[1]).cloexec == 0);
+  CHECK(slot_snapshot(dupfd).cloexec == 0);
+
+  /* Closing the original keeps the object alive: the option value and the
+   * logical name still come from the shared state, not from a dead entry. */
+  CHECK(close(sv[1]) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(dupfd, SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == 1);
+  len = sizeof(got);
+  CHECK(getpeername(dupfd, (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &peer, sizeof(got)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(dupfd, (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+  /* The last duplicate frees the object. */
+  CHECK(close(dupfd) == 0);
+  CHECK(close(dupfdfd) == 0);
+  CHECK(close(dupfdclexec) == 0);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Stage 12.4: dup2/dup3 overwriting an occupied descriptor releases the
+ * target entry first (its object survives on the remaining duplicates), then
+ * the number serves the source object with a fresh generation and the POSIX
+ * FD_CLOEXEC rule. dup2(fd, fd) is a no-op, dup3 with equal fds fails
+ * EINVAL, and every failing call preserves errno without table changes. */
+static void test_dup2_dup3_semantics(void) {
+  int sv[2], tv[2], busy, busy2, keep, on = 1, value;
+  struct pxy_socket *src_obj, *old_obj;
+  struct pxy_fd_entry before, after;
+  struct rlimit rl;
+  struct stat st;
+  socklen_t len;
+  int slots_base;
+  size_t objects_base;
+
+  slots_base = count_covered_slots();
+  objects_base = count_objects();
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  src_obj = install_covered_endpoint(sv[1]);
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tv) == 0);
+  old_obj = install_covered_endpoint(tv[1]);
+  keep = dup(tv[1]);
+  CHECK(keep >= 0);
+  CHECK(count_covered_slots() == slots_base + 3);
+  CHECK(count_objects() == objects_base + 2);
+
+  /* dup2 onto an occupied covered fd releases the target's old reference
+   * and re-points the number at the source object with a fresh generation;
+   * dup2 always clears FD_CLOEXEC on the target. */
+  before = slot_snapshot(tv[1]);
+  CHECK(dup2(sv[1], tv[1]) == tv[1]);
+  after = slot_snapshot(tv[1]);
+  CHECK(after.state == PXY_SLOT_COVERED && after.fd == tv[1]);
+  CHECK(after.obj == src_obj);
+  CHECK(after.generation != before.generation);
+  CHECK(after.cloexec == 0);
+  CHECK((fcntl(tv[1], F_GETFD) & FD_CLOEXEC) == 0);
+  /* The old object keeps exactly its remaining duplicate and the two
+   * numbers now serve different objects. */
+  pthread_mutex_lock(&table.lock);
+  CHECK(old_obj->refs == 1 && src_obj->refs == 2);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(setsockopt(keep, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(tv[1], SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(value == 0); /* tv[1] reads the source object, not the old one */
+
+  /* dup2(fd, fd) succeeds without changing object, generation or the
+   * kernel FD_CLOEXEC. */
+  before = slot_snapshot(sv[1]);
+  CHECK(dup2(sv[1], sv[1]) == sv[1]);
+  after = slot_snapshot(sv[1]);
+  CHECK(after.generation == before.generation && after.obj == before.obj &&
+        after.cloexec == before.cloexec);
+  CHECK(fcntl(sv[1], F_GETFD) & FD_CLOEXEC);
+
+  /* Overwriting a non-covered busy file covers the number with the source
+   * object and the kernel file at that number is gone. */
+  busy = open("/dev/null", O_RDONLY);
+  CHECK(busy >= 0);
+  CHECK(dup2(sv[1], busy) == busy);
+  len = sizeof(value);
+  CHECK(getsockopt(busy, SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+  CHECK(value == AF_INET);
+  CHECK(close(busy) == 0);
+
+  /* dup3 records FD_CLOEXEC only with O_CLOEXEC. */
+  busy2 = open("/dev/null", O_RDONLY);
+  CHECK(busy2 >= 0);
+  CHECK(dup3(sv[1], busy2, 0) == busy2);
+  after = slot_snapshot(busy2);
+  CHECK(after.obj == src_obj && after.cloexec == 0);
+  CHECK((fcntl(busy2, F_GETFD) & FD_CLOEXEC) == 0);
+  CHECK(dup3(sv[1], busy2, O_CLOEXEC) == busy2);
+  after = slot_snapshot(busy2);
+  CHECK(after.obj == src_obj && after.cloexec == 1);
+  CHECK(fcntl(busy2, F_GETFD) & FD_CLOEXEC);
+  CHECK(close(busy2) == 0);
+
+  /* Failure cases: errno preserved, source slot and target untouched. */
+  before = slot_snapshot(sv[1]);
+  errno = 0;
+  CHECK(dup2(-1, 200) == -1 && errno == EBADF);
+  errno = 0;
+  CHECK(dup3(-1, 200, O_CLOEXEC) == -1 && errno == EBADF);
+  errno = 0;
+  CHECK(dup3(sv[1], sv[1], 0) == -1 && errno == EINVAL);
+  errno = 0;
+  CHECK(dup3(sv[1], sv[1], O_CLOEXEC) == -1 && errno == EINVAL);
+  busy2 = open("/dev/null", O_RDONLY);
+  CHECK(busy2 >= 0);
+  errno = 0;
+  CHECK(dup3(sv[1], busy2, O_CLOEXEC | O_NONBLOCK) == -1 && errno == EINVAL);
+  CHECK(fstat(busy2, &st) == 0 && S_ISCHR(st.st_mode));
+  CHECK(slot_snapshot(busy2).state == PXY_SLOT_EMPTY);
+  /* An out-of-range target fails per the kernel (EMFILE on Linux). */
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+      rl.rlim_cur <= 65536) {
+    int beyond = (int)rl.rlim_cur;
+    errno = 0;
+    CHECK(dup2(sv[1], beyond) == -1 && errno == EMFILE);
+    errno = 0;
+    CHECK(dup3(sv[1], beyond, O_CLOEXEC) == -1 && errno == EMFILE);
+    errno = 0;
+    CHECK(fcntl(sv[1], F_DUPFD, beyond) == -1 && errno == EMFILE);
+  }
+  after = slot_snapshot(sv[1]);
+  CHECK(after.generation == before.generation && after.obj == before.obj);
+  CHECK(close(busy2) == 0);
+
+  /* Closed and unknown numbers keep the plain libc EBADF. The overwritten
+   * tv[1] released src_obj's reference when its number was closed. */
+  CHECK(close(tv[1]) == 0);
+  errno = 0;
+  CHECK(dup2(tv[1], 200) == -1 && errno == EBADF);
+  errno = 0;
+  CHECK(dup3(tv[1], 200, 0) == -1 && errno == EBADF);
+  errno = 0;
+  CHECK(fcntl(tv[1], F_DUPFD, 0) == -1 && errno == EBADF);
+
+  /* Every reference was released by the closes above. */
+  CHECK(close(keep) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Stage 12.4: concurrent dup/dup2/dup3/F_DUPFD and close on one covered
+ * source. The table lock serializes each libc call with its slot update, so
+ * every thread observes complete slots, allocated numbers are never shared
+ * between threads, and the object survives until its last reference closes. */
+struct dup_stress_arg {
+  int shared;
+  int target;
+  int iterations;
+};
+
+static void *dup_stress_dup_worker(void *arg) {
+  const struct dup_stress_arg *work = arg;
+  for (int i = 0; i < work->iterations; i++) {
+    int fd = dup(work->shared), value;
+    socklen_t len = sizeof(value);
+    CHECK(fd >= 0);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+    CHECK(close(fd) == 0);
+  }
+  return NULL;
+}
+
+static void *dup_stress_retarget_worker(void *arg) {
+  const struct dup_stress_arg *work = arg;
+  for (int i = 0; i < work->iterations; i++) {
+    int fd, value;
+    socklen_t len;
+    CHECK(dup2(work->shared, work->target) == work->target);
+    CHECK(dup3(work->shared, work->target, O_CLOEXEC) == work->target);
+    CHECK(fcntl(work->target, F_GETFD) & FD_CLOEXEC);
+    fd = fcntl(work->shared, F_DUPFD, 0);
+    CHECK(fd >= 0);
+    len = sizeof(value);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+    CHECK(len == sizeof(value) && value == AF_INET);
+    CHECK(close(fd) == 0);
+  }
+  return NULL;
+}
+
+static void test_dup_concurrency(void) {
+  int sv[2], target, value, slots_base;
+  size_t objects_base;
+  socklen_t len = sizeof(value);
+  struct dup_stress_arg work;
+  pthread_t duper, retargeter;
+
+  slots_base = count_covered_slots();
+  objects_base = count_objects();
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  target = open("/dev/null", O_RDONLY);
+  CHECK(target >= 0);
+  work.shared = sv[1];
+  work.target = target;
+  work.iterations = 240;
+
+  CHECK(pthread_create(&duper, NULL, dup_stress_dup_worker, &work) == 0);
+  CHECK(pthread_create(&retargeter, NULL, dup_stress_retarget_worker, &work) ==
+        0);
+  CHECK(pthread_join(duper, NULL) == 0);
+  CHECK(pthread_join(retargeter, NULL) == 0);
+
+  /* The repeatedly overwritten target still serves the shared object and
+   * every worker reference was released. */
+  CHECK(getsockopt(target, SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == AF_INET);
+  CHECK(close(target) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -2921,6 +3252,9 @@ int main(void) {
   test_sockopts_shadowed_bind_options();
   test_sockopts_unsupported_explicit_errors();
   test_sockopts_dispatch_and_bad_fds();
+  test_dup_shares_object();
+  test_dup2_dup3_semantics();
+  test_dup_concurrency();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

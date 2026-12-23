@@ -607,6 +607,16 @@ func TestUDPFDReuse(t *testing.T) {
 	}
 }
 
+func TestUDPDup(t *testing.T) {
+	// No UDP proxy is contacted: dup/dup2/dup3 and fcntl(F_DUPFD*) only
+	// re-register descriptors on the shared socket object, and the checked
+	// options are answered from shadow state in the current scaffold.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-dup", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestUDPConnectState(t *testing.T) {
 	// No UDP proxy is contacted: connect is local in the current scaffold,
 	// even for a proxied destination with an unreachable SOCKS5 proxy.
