@@ -227,7 +227,14 @@ func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
 	}
 }
 
-func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
+type controlConn interface {
+	io.Reader
+	io.Writer
+	SetDeadline(time.Time) error
+	WriteMsgUnix([]byte, []byte, *net.UnixAddr) (int, int, error)
+}
+
+func (s *Server) handle(parent context.Context, conn controlConn) {
 	// Bound stalled/malformed clients separately from network timeouts.
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	var req, reply [MessageSize]byte
@@ -315,11 +322,17 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 	s.log(err)
 	if file != nil {
 		// SCM_RIGHTS copies a reference; it does not close this sender's file.
-		// For UDP, close the broker end as well if the first write fails.
+		// For UDP, close the broker end if any part of the reply fails.
 		defer file.Close()
 		n, _, err := conn.WriteMsgUnix(reply[:], syscall.UnixRights(int(file.Fd())), nil)
-		if err == nil && n < len(reply) {
-			conn.Write(reply[n:])
+		if err == nil && n == 0 {
+			err = io.ErrShortWrite
+		} else if err == nil && n < len(reply) {
+			var written int
+			written, err = conn.Write(reply[n:])
+			if err == nil && written != len(reply)-n {
+				err = io.ErrShortWrite
+			}
 		}
 		if err != nil && association != nil {
 			association.close()

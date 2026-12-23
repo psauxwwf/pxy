@@ -98,6 +98,23 @@ type udpAssociation struct {
 // On success the caller owns the returned application-end file; the association
 // owns the independent broker-end connection until close. See Stage 7.1.
 func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int, request context.Context) (*udpAssociation, *os.File, error) {
+	return s.newUDPAssociationWithSocketOps(parent, ip, port, request, udpSocketOps{
+		socketpair: syscall.Socketpair,
+		bind:       syscall.Bind,
+		newFile:    os.NewFile,
+		fileConn:   net.FileConn,
+	})
+}
+
+// udpSocketOps keeps setup failure injection local to a single association.
+type udpSocketOps struct {
+	socketpair func(int, int, int) ([2]int, error)
+	bind       func(int, syscall.Sockaddr) error
+	newFile    func(uintptr, string) *os.File
+	fileConn   func(*os.File) (net.Conn, error)
+}
+
+func (s *Server) newUDPAssociationWithSocketOps(parent context.Context, ip [4]byte, port int, request context.Context, ops udpSocketOps) (*udpAssociation, *os.File, error) {
 	hasDefault := port != 0
 	if hasDefault {
 		host, targetPort, direct, err := s.destination(ip, port)
@@ -119,7 +136,7 @@ func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int,
 	id := s.nextID
 	s.mu.Unlock()
 
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET, 0)
+	fds, err := ops.socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -127,16 +144,16 @@ func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int,
 		syscall.Close(fds[0])
 		syscall.Close(fds[1])
 	}
-	if err := syscall.Bind(fds[0], &syscall.SockaddrUnix{Name: fmt.Sprintf("@pxy-u-%s-%d-a", s.token, id)}); err != nil {
+	if err := ops.bind(fds[0], &syscall.SockaddrUnix{Name: fmt.Sprintf("@pxy-u-%s-%d-a", s.token, id)}); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	if err := syscall.Bind(fds[1], &syscall.SockaddrUnix{Name: fmt.Sprintf("@pxy-u-%s-%d-b", s.token, id)}); err != nil {
+	if err := ops.bind(fds[1], &syscall.SockaddrUnix{Name: fmt.Sprintf("@pxy-u-%s-%d-b", s.token, id)}); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	appFile := os.NewFile(uintptr(fds[0]), "pxy-udp-app")
-	brokerFile := os.NewFile(uintptr(fds[1]), "pxy-udp-broker")
+	appFile := ops.newFile(uintptr(fds[0]), "pxy-udp-app")
+	brokerFile := ops.newFile(uintptr(fds[1]), "pxy-udp-broker")
 	if appFile == nil || brokerFile == nil {
 		if appFile != nil {
 			appFile.Close()
@@ -150,7 +167,7 @@ func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int,
 		}
 		return nil, nil, errors.New("cannot create UDP socketpair files")
 	}
-	conn, err := net.FileConn(brokerFile)
+	conn, err := ops.fileConn(brokerFile)
 	brokerFile.Close()
 	if err != nil {
 		appFile.Close()

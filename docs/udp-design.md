@@ -1845,8 +1845,11 @@ but cannot keep the broker association alive.
 ### Reply framing, partial reads and descriptor ownership
 
 The broker sends the first part with `WriteMsgUnix(reply[:], ...)`. If that
-call succeeds with `n < 264`, it sends the remaining `reply[n:]` with a plain
-`Write` (no descriptor on the remainder) and then returns. The descriptor is
+call succeeds with `0 < n < 264`, it sends the remaining `reply[n:]` with a plain
+`Write` (no descriptor on the remainder) and then returns. If the first write
+reports zero bytes, either write fails, or the remainder is short, the
+broker closes the UDP association. Any descriptor already delivered remains
+the receiver's responsibility. The descriptor is
 therefore attached to the first segment of a possibly split stream reply; the
 shim does not assume one `recvmsg()` returns the whole reply.
 
@@ -3385,9 +3388,9 @@ Before successful return, validation or initial relay setup failures close the
 owned file/connection(s); no ownership is handed to `handle`. These are separate
 from failure of the reply write after registration. A successful first write
 does not itself prove that the entire stream reply was received or accepted:
-the later plain write and partial-reply handling are Stage 7.2, not resolved
-here. Similarly, application duplicates and inherited descriptors are Stage
-7.7. The shim's generic RPC receive path closes a received descriptor on RPC
+the later plain write and partial-reply handling are covered in Stage 7.2.
+Application duplicates and inherited descriptors are Stage 7.7. The shim's
+generic RPC receive path closes a received descriptor on RPC
 failure; the current C shim does not yet invoke it for `ConnectUDP`, so the UDP
 receiver/installation is a planned integration rather than an implemented
 handoff.
@@ -3398,3 +3401,25 @@ forced reply write failure. It checks the association registry as well as
 descriptor cleanup; the successful receive is in the test process.
 Verification: `env -u LD_PRELOAD task test` and 50 repetitions of this targeted
 test with `-race`.
+
+## Stage 7.2: setup and partial reply failures
+
+`newUDPAssociation` closes both raw fds on either bind failure, closes each
+successfully wrapped file (or its raw fd if wrapping failed), and closes the
+broker file after `net.FileConn` duplicates it. On conversion/type, initial
+relay, or cancellation failure it also closes the remaining application file
+and any connection, without registering an association. Socket operation
+injection is private to an individual setup call and does not use global state.
+
+After a partial `WriteMsgUnix`, a failed or short remainder closes the association
+and the sender's file. A received SCM_RIGHTS copy remains valid but its broker
+peer is closed; the receiving RPC must close its copy on incomplete reply.
+Successful completion retains the association. Completion of the writes does
+not guarantee that the client actually received or accepted the full reply.
+
+`TestUDPAssociationSetupFailures` covers allocation, both binds, file wrapping,
+conversion/type, cancelled setup and failed initial relay. It checks raw fd
+closure, named endpoint counts and the registry. `TestUDPAssociationPartialReply`
+uses a real Unix stream and SCM_RIGHTS, injecting a split first write, first
+write error, zero write, failed remainder and short remainder; it checks both
+endpoint ownership and receiver-visible EOF.
