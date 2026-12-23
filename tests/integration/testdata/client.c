@@ -171,7 +171,12 @@ struct udp_dup_race_arg {
 static void *udp_dup_race_worker(void *arg) {
 	struct udp_dup_race_arg *work = arg;
 	for (int i = 0; i < work->iterations; i++) {
-		CHECK(dup2(work->shared, work->target) == work->target);
+		/* A concurrent close may claim the target number while its kernel
+		 * close is in flight (Stage 12.5): the post-close EBADF is the
+		 * expected serialized outcome, any success must re-point the
+		 * number at the shared object. */
+		if (dup2(work->shared, work->target) != work->target)
+			CHECK(errno == EBADF);
 		struct stat shared_stat, target_stat;
 		CHECK(fstat(work->shared, &shared_stat) == 0);
 		if (fstat(work->target, &target_stat) == 0) {
@@ -393,6 +398,110 @@ static struct sockaddr_in udp_addr(const char *host, unsigned short port) {
 	addr.sin_port = htons(port);
 	CHECK(inet_pton(AF_INET, host, &addr.sin_addr) == 1);
 	return addr;
+}
+
+/* Stage 12.5: close() on covered sockets releases exactly one object
+ * reference per descriptor. The shared object and its shadow state survive
+ * on remaining duplicates in any close order, a double close and a close
+ * after a raw bypassed close fail EBADF without leaking the endpoint, and a
+ * duplicate closed while a sender loops on another duplicate lets every
+ * in-flight send complete or fail with a clean errno. */
+struct udp_close_io_arg {
+	int fd;
+	int iterations;
+};
+
+static void *udp_close_send_worker(void *arg) {
+	struct udp_close_io_arg *work = arg;
+	for (int i = 0; i < work->iterations; i++) {
+		if (send(work->fd, "ping", 4, MSG_DONTWAIT) < 0) {
+			/* A concurrent close of a sibling duplicate must never
+			 * crash or corrupt the pinned object: the sender sees its
+			 * own send results only, and EBADF once its own number is
+			 * closed. Broker-side association errors surface as
+			 * EPIPE/ECONNRESET on the endpoint. */
+			CHECK(errno == EBADF || errno == EAGAIN ||
+			      errno == EWOULDBLOCK || errno == EDESTADDRREQ ||
+			      errno == EPIPE || errno == ECONNRESET);
+		}
+	}
+	return NULL;
+}
+
+static void udp_close(const char *host, const char *port) {
+	int baseline = count_fds();
+
+	/* Closing the original keeps the object alive on the duplicates: the
+	 * shared shadow option and identity still answer through the copy,
+	 * and the number can be re-pointed at the survivor. */
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	int copy = dup(fd);
+	CHECK(copy >= 0);
+	check_udp_endpoint(copy);
+	check_same_description(fd, copy);
+	int on = 1, got = 0;
+	socklen_t size = sizeof(got);
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+	CHECK(close(fd) == 0);
+	size = sizeof(got);
+	CHECK(getsockopt(copy, SOL_SOCKET, SO_REUSEADDR, &got, &size) == 0);
+	CHECK(size == sizeof(got) && got == 1);
+	check_udp_endpoint(copy);
+	CHECK(dup2(copy, fd) == fd);
+	check_same_description(copy, fd);
+	CHECK(close(fd) == 0);
+	CHECK(close(copy) == 0);
+	CHECK(count_fds() == baseline);
+
+	/* Double close of a released number fails EBADF and the number is
+	 * immediately reusable by a fresh covered socket (Stage 2.9). */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+	errno = 0;
+	CHECK(close(fd) == -1 && errno == EBADF);
+	int number = fd;
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+
+	/* A close that bypasses the shim leaves stale state; the next close
+	 * of the number reaps it, keeps the kernel EBADF and leaks nothing. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(syscall(SYS_close, fd) == 0);
+	errno = 0;
+	CHECK(close(fd) == -1 && errno == EBADF);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd == number);
+	check_udp_endpoint(fd);
+	CHECK(close(fd) == 0);
+	CHECK(count_fds() == baseline);
+
+	/* Close a duplicate while a sender loops on another duplicate of the
+	 * same object: every pinned send completes or fails cleanly, the
+	 * survivor keeps answering, and the last close balances the counts. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	copy = dup(fd);
+	CHECK(copy >= 0);
+	struct sockaddr_in peer = udp_addr(host, atoi(port));
+	CHECK(connect(copy, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+	struct udp_close_io_arg work = {copy, 5000};
+	pthread_t sender;
+	CHECK(pthread_create(&sender, NULL, udp_close_send_worker, &work) == 0);
+	usleep(1000);
+	CHECK(close(fd) == 0);
+	CHECK(pthread_join(sender, NULL) == 0);
+	check_udp_endpoint(copy);
+	CHECK(close(copy) == 0);
+	CHECK(count_fds() == baseline);
 }
 
 static void udp_connect_state(void) {
@@ -2178,6 +2287,8 @@ int main(int argc, char **argv) {
 		udp_reuse();
 	} else if (!strcmp(mode, "udp-dup")) {
 		udp_dup();
+	} else if (!strcmp(mode, "udp-close")) {
+		udp_close(host, port);
 	} else if (!strcmp(mode, "udp-connect")) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-names")) {

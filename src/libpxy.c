@@ -206,6 +206,11 @@ static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
 static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref)
     PXY_INTERNAL_UNUSED;
 static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
+/* Begin/finish-close serialization (Stage 3.5/10.7/12.5): begin marks a
+ * covered slot CLOSING under table.lock (1 = claimed, 0 = nothing live to
+ * close, -1 = a close is already in flight and the caller must fail EBADF),
+ * the kernel close runs without the table lock, and finish drops the slot
+ * and releases the object reference exactly once. */
 static int pxy_table_begin_close(int fd, uint32_t expected_generation,
                                  uint32_t *generation) PXY_INTERNAL_UNUSED;
 static int pxy_table_finish_close(int fd, uint32_t generation)
@@ -668,12 +673,27 @@ static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) {
   errno = saved;
 }
 
+/* True while a close() has claimed fd and its kernel close is still running
+ * (Stage 3.5/12.5): the CLOSING slot belongs to the pending close, so other
+ * hooks must neither use nor replace that descriptor number. */
+static int pxy_slot_closing_locked(int fd) {
+  return fd >= 0 && (size_t)fd < table.nfds &&
+         table.fds[fd].state == PXY_SLOT_CLOSING;
+}
+
 static int pxy_table_begin_close(int fd, uint32_t expected_generation,
                                  uint32_t *generation) {
   struct pxy_fd_entry *slot;
   if (fd < 0)
     return 0;
   pthread_mutex_lock(&table.lock);
+  if (pxy_slot_closing_locked(fd)) {
+    /* Another close claimed this number and its kernel close is in flight:
+     * report the post-close state instead of issuing a second close, which
+     * could hit a descriptor created at the reused number (Stage 12.5). */
+    pthread_mutex_unlock(&table.lock);
+    return -1;
+  }
   if (!pxy_slot_is_covered_locked(fd)) {
     pthread_mutex_unlock(&table.lock);
     return 0;
@@ -1840,27 +1860,39 @@ rollback:
   return -1;
 }
 
-/* Stage 10.7/12.4 close/dup/dup2/dup3/fcntl(F_DUPFD*) bookkeeping for covered
- * UDP descriptors: serialize the kernel syscall with table slot and refcount
- * updates so a concurrent close/dup2 cannot observe a half-updated slot,
- * double-free an object, or close another descriptor's state. All dup variants
- * and F_DUPFD* share the socket object with per-fd fd number, generation and
- * FD_CLOEXEC flag (2.9/12.4); close releases one object reference (association
- * teardown stays Stage 12.5) and fork/exec remain Stage 12.6/12.7. */
+/* Stage 12.5 close bookkeeping for covered UDP descriptors (Stage 3.5/2.9):
+ * under table.lock the covered slot is marked CLOSING (fresh generation on
+ * the next install), the kernel endpoint descriptor is closed without the
+ * table lock held, and finish drops the slot and releases exactly one object
+ * reference. The shared socket object, its shadow state and its reservation
+ * fd survive while any duplicate or in-flight pinned reference remains; the
+ * last release frees the object, and the broker association ends by itself
+ * when the kernel closes the last endpoint copy (broker EOF, Stage 7.7) —
+ * the shim never manages association teardown here and never closes the
+ * descriptor twice. All dup variants and F_DUPFD* share the socket object
+ * with per-fd fd number, generation and FD_CLOEXEC flag (2.9/12.4), and
+ * fork/exec remain Stage 12.6/12.7. */
 int close(int fd) {
-  int result, saved;
+  int result, saved, begun;
+  uint32_t generation = 0;
   pthread_once(&once, initialize);
   if (pxy_internal_depth > 0 || fd < 0)
     return real_close(fd);
-  pthread_mutex_lock(&table.lock);
-  if (!pxy_slot_is_covered_locked(fd)) {
-    pthread_mutex_unlock(&table.lock);
-    return real_close(fd);
+  begun = pxy_table_begin_close(fd, 0, &generation);
+  if (begun < 0) {
+    /* A concurrent close already claimed the number: its slot is CLOSING and
+     * the descriptor is logically closed, so POSIX double close fails EBADF
+     * without a second kernel close (which could hit a reused number). */
+    errno = EBADF;
+    return -1;
   }
+  if (begun == 0)
+    return real_close(fd);
   result = real_close(fd);
   saved = errno;
-  pxy_slot_drop_locked(fd);
-  pthread_mutex_unlock(&table.lock);
+  /* Drop the CLOSING slot and release the object reference; on a close
+   * error (e.g. EIO) the slot stays removed, closed fds are not restored. */
+  (void)pxy_table_finish_close(fd, generation);
   if (result < 0)
     errno = saved;
   return result;
@@ -1874,6 +1906,14 @@ int dup(int oldfd) {
     return real_dup(oldfd);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(oldfd)) {
+    if (pxy_slot_closing_locked(oldfd)) {
+      /* A close is in flight on this number (Stage 12.5): serializing with
+       * it reports the post-close state, EBADF, instead of duplicating a
+       * descriptor whose object is being released. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
+      return -1;
+    }
     newfd = real_dup(oldfd);
     saved = errno;
     pthread_mutex_unlock(&table.lock);
@@ -1915,6 +1955,21 @@ int dup2(int oldfd, int newfd) {
     return real_dup2(oldfd, newfd);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(oldfd)) {
+    if (pxy_slot_closing_locked(oldfd)) {
+      /* Source is being closed (Stage 12.5): report the post-close EBADF
+       * instead of duplicating a descriptor that is being released. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
+      return -1;
+    }
+    if (oldfd != newfd && pxy_slot_closing_locked(newfd)) {
+      /* The kernel dup2 would close and replace a number whose covered
+       * close is still in flight; the pending close would then destroy the
+       * fresh duplicate. Serialize to the post-close EBADF (Stage 12.5). */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
+      return -1;
+    }
     result = real_dup2(oldfd, newfd);
     saved = errno;
     if (result >= 0 && oldfd != newfd)
@@ -1932,6 +1987,14 @@ int dup2(int oldfd, int newfd) {
     if (src->refs == UINT_MAX) {
       pthread_mutex_unlock(&table.lock);
       errno = EOVERFLOW;
+      return -1;
+    }
+    if (pxy_slot_closing_locked(newfd)) {
+      /* Target's covered close is in flight (Stage 12.5): the kernel dup2
+       * would be undone by the pending close, so report the post-close
+       * EBADF and change no state. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
       return -1;
     }
     if (pxy_table_reserve_locked((size_t)newfd + 1) < 0) {
@@ -1983,6 +2046,19 @@ int dup3(int oldfd, int newfd, int flags) {
     return real_dup3(oldfd, newfd, flags);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(oldfd)) {
+    if (pxy_slot_closing_locked(oldfd)) {
+      /* Source is being closed (Stage 12.5): post-close EBADF. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
+      return -1;
+    }
+    if (oldfd != newfd && pxy_slot_closing_locked(newfd)) {
+      /* Target's covered close is in flight (Stage 12.5): post-close EBADF
+       * instead of a duplicate the pending close would destroy. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
+      return -1;
+    }
     result = real_dup3(oldfd, newfd, flags);
     saved = errno;
     if (result >= 0 && oldfd != newfd)
@@ -2000,6 +2076,13 @@ int dup3(int oldfd, int newfd, int flags) {
     if (src->refs == UINT_MAX) {
       pthread_mutex_unlock(&table.lock);
       errno = EOVERFLOW;
+      return -1;
+    }
+    if (pxy_slot_closing_locked(newfd)) {
+      /* Target's covered close is in flight (Stage 12.5): post-close EBADF
+       * and no state change. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
       return -1;
     }
     if (pxy_table_reserve_locked((size_t)newfd + 1) < 0) {
@@ -2064,6 +2147,13 @@ int fcntl(int fd, int cmd, ...) {
     return real_fcntl(fd, cmd, arg);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(fd)) {
+    if (pxy_slot_closing_locked(fd)) {
+      /* A close is in flight on this number (Stage 12.5): report the
+       * post-close EBADF instead of duplicating a released descriptor. */
+      pthread_mutex_unlock(&table.lock);
+      errno = EBADF;
+      return -1;
+    }
     result = real_fcntl(fd, cmd, arg);
     saved = errno;
     pthread_mutex_unlock(&table.lock);

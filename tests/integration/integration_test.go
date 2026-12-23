@@ -617,6 +617,18 @@ func TestUDPDup(t *testing.T) {
 	}
 }
 
+func TestUDPClose(t *testing.T) {
+	// No UDP proxy is contacted successfully (port 1 is unreachable):
+	// close() bookkeeping is local to the shim. The mode closes originals
+	// and duplicates in varied orders, fails double closes with EBADF,
+	// reaps stale state from bypassed closes, and closes a duplicate while
+	// a sender loops on another duplicate of the same broker association.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-close", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestUDPConnectState(t *testing.T) {
 	// No UDP proxy is contacted: connect is local in the current scaffold,
 	// even for a proxied destination with an unreachable SOCKS5 proxy.

@@ -3218,6 +3218,316 @@ static void test_dup_concurrency(void) {
   CHECK(count_objects() == objects_base);
 }
 
+/* Stage 12.5: close() releases exactly one object reference per descriptor.
+ * Closing the original of several duplicates removes only its own slot and
+ * kernel descriptor: the object, its shadow state and the shared Unix
+ * endpoint stay alive for the remaining duplicates, and the last close frees
+ * the object (counters back to baseline). Double close fails EBADF, a raw
+ * bypassed close leaves no stale state behind, and a number reused by a
+ * fresh covered socket gets a fresh generation whose close never touches the
+ * old object's bookkeeping. */
+static void test_close_shared_object_lifecycle(void) {
+  int sv[2], tv[2], keep, dupfd, dupfd2, value;
+  struct pxy_socket *obj, *other;
+  struct pxy_fd_entry reused;
+  struct sockaddr_in peer, got;
+  socklen_t len;
+  uint32_t first_gen;
+  ssize_t n;
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 4];
+  unsigned char gotbuf[UDP_FRAME_HEADER_SIZE + 4];
+  size_t frame_len = 0;
+  int slots_base;
+  size_t objects_base;
+  const unsigned char payload[4] = {'l', 'i', 'v', 'e'};
+
+  slots_base = count_covered_slots();
+  objects_base = count_objects();
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  CHECK(obj->reservation_fd == -1); /* nothing to release before bind exists */
+  keep = dup(sv[1]);
+  CHECK(keep >= 0);
+  dupfd = fcntl(sv[1], F_DUPFD, 0);
+  CHECK(dupfd >= 0);
+  dupfd2 = dup(sv[1]);
+  CHECK(dupfd2 >= 0);
+  CHECK(count_covered_slots() == slots_base + 4);
+  CHECK(count_objects() == objects_base + 1);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 4);
+  pthread_mutex_unlock(&table.lock);
+
+  /* Closing the original drops only its own slot and reference. */
+  CHECK(close(sv[1]) == 0);
+  CHECK(slot_snapshot(sv[1]).state == PXY_SLOT_EMPTY);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 3);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(count_objects() == objects_base + 1);
+
+  /* The shared logical state still answers through every remaining
+   * duplicate, and a duplicate's kernel endpoint is still connected to
+   * sv[0]: a frame sent through one duplicate arrives on the peer intact
+   * (the broker-visible endpoint of the survivor is untouched). */
+  make_addr(&peer, "192.0.2.9", 4310);
+  CHECK(connect(dupfd, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+  CHECK(pxy_udp_build_frame(frame, sizeof(frame),
+                            (const struct sockaddr *)&peer, sizeof(peer),
+                            payload, sizeof(payload), &frame_len) == 0);
+  CHECK(send(keep, payload, sizeof(payload), 0) == 4);
+  n = real_recv(sv[0], gotbuf, sizeof(gotbuf), MSG_DONTWAIT);
+  CHECK(n == (ssize_t)frame_len);
+  CHECK(memcmp(gotbuf, frame, frame_len) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(dupfd2, (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(got) && memcmp(&got, &peer, sizeof(got)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+
+  /* The object frees exactly at the last close, in any order. */
+  CHECK(close(dupfd2) == 0);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 2);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(count_objects() == objects_base + 1);
+  CHECK(close(dupfd) == 0);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 1);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(count_objects() == objects_base + 1);
+  len = sizeof(got);
+  CHECK(getsockname(keep, (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+  CHECK(close(keep) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+  CHECK(close(sv[0]) == 0);
+
+  /* Double close of a released non-reused number: plain libc EBADF. */
+  errno = 0;
+  CHECK(close(sv[1]) == -1 && errno == EBADF);
+
+  /* A raw close that bypasses the shim leaves the slot stale; the next
+   * close() reaps it, keeps the kernel EBADF and leaks nothing. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  CHECK(real_close(sv[1]) == 0);
+  errno = 0;
+  CHECK(close(sv[1]) == -1 && errno == EBADF);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+  CHECK(close(sv[0]) == 0);
+
+  /* A number reused by a fresh covered socket serves the new object with a
+   * fresh generation, and closing it never touches the old object, whose
+   * bookkeeping is already gone (Stage 2.9). The tv pair is created before
+   * the number is freed, so dup2 onto the freed number cannot collide. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  first_gen = slot_snapshot(sv[1]).generation;
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tv) == 0);
+  other = install_covered_endpoint(tv[1]);
+  CHECK(close(sv[1]) == 0);
+  CHECK(count_objects() == objects_base + 1); /* tv[1] keeps its object */
+  errno = 0;
+  CHECK(close(sv[1]) == -1 && errno == EBADF);
+  CHECK(dup2(tv[1], sv[1]) == sv[1]); /* the number is reused */
+  reused = slot_snapshot(sv[1]);
+  CHECK(reused.state == PXY_SLOT_COVERED && reused.obj == other);
+  CHECK(reused.generation != first_gen);
+  CHECK(close(sv[1]) == 0);
+  pthread_mutex_lock(&table.lock);
+  CHECK(other->refs == 1); /* the reused number served only the new object */
+  pthread_mutex_unlock(&table.lock);
+  CHECK(close(tv[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+  CHECK(close(tv[0]) == 0);
+  CHECK(close(sv[0]) == 0);
+}
+
+/* Stage 12.5: close() racing covered send/recv on duplicates of one object,
+ * and close racing dup2 over the same target number. Pinned references keep
+ * the object alive under in-flight calls, the CLOSING mark keeps the kernel
+ * close single-shot and stops dup2 from replacing a number whose close is in
+ * flight, so every worker observes only completed operations or clean errnos
+ * (EBADF, EAGAIN) — never a crash or a double free. */
+struct close_io_arg {
+  int fd;
+  int shared;
+  int iterations;
+};
+
+static void *close_io_send_worker(void *arg) {
+  const struct close_io_arg *work = arg;
+  for (int i = 0; i < work->iterations; i++) {
+    ssize_t n = send(work->fd, "ping", 4, MSG_DONTWAIT);
+    if (n < 0)
+      CHECK(errno == EBADF || IS_EAGAIN);
+    else
+      CHECK(n == 4);
+  }
+  return NULL;
+}
+
+static void *close_io_recv_worker(void *arg) {
+  const struct close_io_arg *work = arg;
+  char buf[8];
+  for (int i = 0; i < work->iterations; i++) {
+    ssize_t n = recv(work->fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n < 0)
+      CHECK(errno == EBADF || IS_EAGAIN);
+  }
+  return NULL;
+}
+
+static void *close_io_close_worker(void *arg) {
+  const struct close_io_arg *work = arg;
+  for (int i = 0; i < work->iterations; i++) {
+    if (close(work->fd) != 0)
+      CHECK(errno == EBADF);
+  }
+  return NULL;
+}
+
+static void *close_io_dup2_worker(void *arg) {
+  const struct close_io_arg *work = arg;
+  for (int i = 0; i < work->iterations; i++) {
+    if (dup2(work->shared, work->fd) != work->fd)
+      CHECK(errno == EBADF); /* the closer claimed the number first */
+  }
+  return NULL;
+}
+
+static void drain_endpoint(int fd) {
+  unsigned char raw[64];
+  while (real_recv(fd, raw, sizeof(raw), MSG_DONTWAIT) > 0)
+    ;
+}
+
+static void test_close_concurrent_io(void) {
+  struct close_io_arg send_work, recv_work, close_work, dup2_work;
+  struct timespec pause = {0, 300000}; /* let workers enter their calls */
+  pthread_t sender, receiver, closer, retargeter;
+  int slots_base;
+  size_t objects_base;
+  enum { ROUNDS = 48, PUMP = 64, WORK = 4000 };
+
+  slots_base = count_covered_slots();
+  objects_base = count_objects();
+
+  for (int round = 0; round < ROUNDS; round++) {
+    int sv[2], dupfd, target, value;
+    struct pxy_socket *obj;
+    struct sockaddr_in peer;
+    unsigned char pump[UDP_FRAME_HEADER_SIZE + 4];
+    socklen_t vlen = sizeof(value);
+
+    /* Close a sibling duplicate while send/recv run on other duplicates:
+     * the pinned object must survive and keep answering. */
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    obj = install_covered_endpoint(sv[1]);
+    make_addr(&peer, "192.0.2.31", 3131);
+    connect_test_socket(obj, &peer);
+    /* Real receive traffic: committed-peer frames the recv filter admits. */
+    for (int i = 0; i < PUMP; i++) {
+      size_t plen = make_response_frame(pump, &peer, "pump", 4, 0, 0);
+      send_test_record(sv[0], pump, plen);
+    }
+    dupfd = dup(sv[1]);
+    CHECK(dupfd >= 0);
+    send_work.fd = sv[1];
+    send_work.iterations = WORK;
+    recv_work.fd = dupfd;
+    recv_work.iterations = WORK;
+    close_work.fd = dupfd;
+    close_work.iterations = 1;
+    CHECK(pthread_create(&sender, NULL, close_io_send_worker, &send_work) ==
+          0);
+    CHECK(pthread_create(&receiver, NULL, close_io_recv_worker,
+                         &recv_work) == 0);
+    nanosleep(&pause, NULL);
+    CHECK(pthread_create(&closer, NULL, close_io_close_worker,
+                         &close_work) == 0);
+    CHECK(pthread_join(sender, NULL) == 0);
+    CHECK(pthread_join(receiver, NULL) == 0);
+    CHECK(pthread_join(closer, NULL) == 0);
+    drain_endpoint(sv[0]);
+    CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &vlen) == 0);
+    CHECK(vlen == sizeof(value) && value == SOCK_DGRAM);
+    CHECK(close(sv[1]) == 0);
+    if (close(dupfd) != 0)
+      CHECK(errno == EBADF);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+
+    /* Close the descriptor under an active receiver on the same number
+     * while a sender keeps the object alive through its own duplicate. */
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    obj = install_covered_endpoint(sv[1]);
+    connect_test_socket(obj, &peer);
+    for (int i = 0; i < PUMP; i++) {
+      size_t plen = make_response_frame(pump, &peer, "pump", 4, 0, 0);
+      send_test_record(sv[0], pump, plen);
+    }
+    dupfd = dup(sv[1]);
+    CHECK(dupfd >= 0);
+    send_work.fd = dupfd;
+    send_work.iterations = WORK;
+    recv_work.fd = sv[1];
+    recv_work.iterations = WORK;
+    close_work.fd = sv[1];
+    close_work.iterations = 1;
+    CHECK(pthread_create(&sender, NULL, close_io_send_worker, &send_work) ==
+          0);
+    CHECK(pthread_create(&receiver, NULL, close_io_recv_worker,
+                         &recv_work) == 0);
+    nanosleep(&pause, NULL);
+    CHECK(pthread_create(&closer, NULL, close_io_close_worker,
+                         &close_work) == 0);
+    CHECK(pthread_join(sender, NULL) == 0);
+    CHECK(pthread_join(receiver, NULL) == 0);
+    CHECK(pthread_join(closer, NULL) == 0);
+    drain_endpoint(sv[0]);
+    CHECK(getsockopt(dupfd, SOL_SOCKET, SO_DOMAIN, &value, &vlen) == 0);
+    CHECK(value == AF_INET);
+    CHECK(close(dupfd) == 0);
+    if (close(sv[1]) != 0)
+      CHECK(errno == EBADF);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+
+    /* close() racing dup2 over the same target number: each call succeeds
+     * or reports the post-close EBADF, and the counters still balance. */
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    CHECK(install_covered_endpoint(sv[1]) != NULL);
+    target = open("/dev/null", O_RDONLY);
+    CHECK(target >= 0);
+    dup2_work.shared = sv[1];
+    dup2_work.fd = target;
+    dup2_work.iterations = WORK;
+    close_work.fd = target;
+    close_work.iterations = WORK;
+    CHECK(pthread_create(&retargeter, NULL, close_io_dup2_worker,
+                         &dup2_work) == 0);
+    CHECK(pthread_create(&closer, NULL, close_io_close_worker,
+                         &close_work) == 0);
+    CHECK(pthread_join(retargeter, NULL) == 0);
+    CHECK(pthread_join(closer, NULL) == 0);
+    if (close(target) != 0)
+      CHECK(errno == EBADF);
+    CHECK(close(sv[1]) == 0);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+  }
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -3255,6 +3565,8 @@ int main(void) {
   test_dup_shares_object();
   test_dup2_dup3_semantics();
   test_dup_concurrency();
+  test_close_shared_object_lifecycle();
+  test_close_concurrent_io();
   printf("udp frame helper tests: ok\n");
   return 0;
 }
