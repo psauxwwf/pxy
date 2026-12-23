@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -156,7 +157,7 @@ func (s *Server) destination(ip [4]byte, port int) (host string, newPort int, di
 		return name, port, false, nil
 	}
 	if s.config.ProxyDNS && ip[0] == s.config.RemoteSubnet {
-		return "", port, false, errors.New("unknown synthetic DNS address")
+		return "", port, false, fmt.Errorf("unknown synthetic DNS address %s", net.IP(ip[:]))
 	}
 	host = net.IP(ip[:]).String()
 	if local {
@@ -170,6 +171,24 @@ func (s *Server) log(err error) {
 	if err != nil && !s.config.Quiet {
 		s.logger.Warn("[pxy] request failed", "error", err)
 	}
+}
+
+// logDatagram records one asynchronous datagram failure. It logs the effective
+// destination, route and (for proxied routes) configured proxy addresses, never
+// payload bytes or credentials.
+func (s *Server) logDatagram(err error, host string, port int, route string) {
+	if err == nil || s.config.Quiet {
+		return
+	}
+	attrs := []any{"error", err, "destination", net.JoinHostPort(host, strconv.Itoa(port)), "route", route}
+	if route == "proxy" {
+		proxies := make([]string, 0, len(s.config.Proxies))
+		for _, p := range s.config.Proxies {
+			proxies = append(proxies, p.Address())
+		}
+		attrs = append(attrs, "proxy", strings.Join(proxies, ","))
+	}
+	s.logger.Warn("[pxy] datagram failed", attrs...)
 }
 
 // Serve handles requests concurrently. Closing the listener stops acceptance;

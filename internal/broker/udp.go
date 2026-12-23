@@ -255,7 +255,7 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 	relay, err := chain.UDPAssociate(ctx, c, client)
 	if err != nil {
 		relayUDP.Close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("proxy %s: %w", c.Proxies[0].Address(), err)
 	}
 	a.relay, a.relayUDP = relay, relayUDP
 	go a.readRelay(relayUDP)
@@ -300,17 +300,17 @@ func (a *udpAssociation) readApp() {
 			if err == nil {
 				err = errors.New("UDP destination has port zero")
 			}
-			a.server.log(err)
+			a.server.logDatagram(err, net.IP(ip[:]).String(), port, "routing")
 			continue
 		}
 		if direct {
 			if err := a.sendDirect(host, targetPort, payload); err != nil {
-				a.server.log(err)
+				a.server.logDatagram(err, host, targetPort, "direct")
 			}
 			continue
 		}
 		if err := a.sendProxied(host, targetPort, payload); err != nil {
-			a.server.log(err)
+			a.server.logDatagram(err, host, targetPort, "proxy")
 		}
 	}
 }

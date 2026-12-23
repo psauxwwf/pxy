@@ -2973,3 +2973,89 @@ syntax check on `src/libpxy.c`
 (`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c`).
 No code behavior changes in Stage 5.5; queue/error frames, shim hooks and
 resource-limit tests are Stage 11/14/15/16 and Stage 7.8 work.
+
+## Stage 5.6: diagnostics in `quiet` and normal modes
+
+**Decision: `quiet: true` (also `-q`/`--quiet` or `PXY_QUIET_MODE=1`)
+suppresses all broker warnings/errors. In normal mode (`quiet` false) the broker
+logs one `WARN` line through `Server.log`/`logDatagram` for each failed control
+request and each dropped datagram; it never logs successful traffic. Log lines
+contain the error category/message and the destination and proxy address where
+applicable, and never contain usernames, passwords, payload bytes or raw packet
+contents.** This is a diagnostics contract and a small logging adjustment; it
+does not change the protocol, frame format or error-signaling behavior of Stages
+4.6 and 5.1–5.5.
+
+### What is logged in each mode
+
+The broker logger is the daemon's `slog` text handler on stderr. Both logging
+helpers check `config.Quiet`, so `quiet` suppresses every broker warning/error
+regardless of category. The launcher's `[pxy] config: ...` startup line is also
+suppressed by `quiet`; it is not a broker diagnostic. Shim-local failures are
+not logged by the broker at all: the shim returns the local `errno` to the
+covered call, and whether the application prints it is outside pxy's control
+(Stage 5.1–5.3/11.9). The opt-in `--debug` strace log is a separate target/child
+syscall trace, not the broker logger; its wording and scope are reviewed in
+Stage 17.6.
+
+| Event | Normal mode (`quiet: false`) | `quiet: true` |
+| --- | --- | --- |
+| Control request error in `handle()` (unsupported protocol version, unknown opcode, `Lookup`/`Reverse` error, `Connect` destination/dial error, `ConnectUDP` destination/association/relay-setup error) | One `WARN` `[pxy] request failed` with `error=<message>`. Emitted before the reply and only for errors reported as a non-nil `error`; a partial/EOF request read, a destination rewritten to port 0 in `Connect`, and a reply-write failure are silent in the current scaffold. | No line. |
+| Datagram routing or send failure in `readApp()` (`destination()` error such as unknown synthetic DNS, target port 0 after rewrite, `sendDirect()`/`sendProxied()` encode, size, lazy relay/direct setup, `ensureRelay`/`UDP ASSOCIATE` or `WriteToUDP` error) | One `WARN` `[pxy] datagram failed` with `error`, `destination`, `route` and, for proxied routes, `proxy`. The datagram is dropped and the association stays open. | No line. |
+| Malformed application frame (`readApp()` validation: short record, non-zero reserved byte, unknown flags, explicit zero port, flags 0 without a default) | Dropped silently with no warning, as fixed in Stage 4.5/5.1. | Silent. |
+| Association lifecycle (`readApp()` EOF/read error, `readRelay()`/`readDirect()` UDP read error/closure, `writeResponse()` failure closing the association, broker shutdown) | Silent; normal teardown and loop exit are not logged. Any future association-error logging policy belongs to Stages 6.7/7.4/7.5. | Silent. |
+| Shim-local error (`socket`/`connect`/`send*`/`recv*`/control RPC `errno`) | Returned synchronously to the application; no broker log. | Same (unsuppressed, because it is not a broker log). |
+| `--debug` syscall trace | Separate `/tmp/pxy-debug-*.log` plus its `[pxy] diagnostic log:` line; not part of the broker logger and not changed here (Stage 17.6). | Separate diagnostic mechanism; not a broker warning. |
+
+### Log content
+
+- **Categories.** The message text is the error category: `[pxy] request failed`
+  for control requests and `[pxy] datagram failed` for asynchronous datagram
+  failures. The `error` field carries the Go/syscall error message (for example
+  `unknown synthetic DNS address 224.0.0.1`, `message too large`, `connection
+  refused`, or `proxy <addr>: SOCKS5 authentication failed`). UDP relay setup
+  errors from `ensureRelay()` include the proxy `host:port`; chain dial errors
+  already report the proxy address in their error text.
+- **Datagram destination and route.** `logDatagram()` adds
+  `destination=<host:port>` and `route=<routing|direct|proxy>`. For a routing
+  failure before `destination()` succeeds, `destination` is the requested
+  `IP:port`; for direct/proxied send failures it is the effective post-`DNAT`
+  destination host/IP and port. `route=proxy` also adds `proxy=<host:port>`
+  (comma-separated configured proxy addresses if there are several; only the
+  addresses, never credentials). `route=direct` and routing errors have no proxy
+  field.
+- **What may appear.** Error messages, opcodes/protocol versions, destination
+  hostname or IP and port, proxy address and the underlying errno/message text.
+  A destination hostname is a normal identifier even when it came from DNS; no
+  raw DNS query/response packet bytes are logged.
+- **What must not appear.** No username, password or encoded credential
+  (SOCKS5 username/password bytes, HTTP `Proxy-Authorization` value), no payload
+  bytes, no SOCKS5 datagram header bytes, and no received/pending application
+  frame contents. `Proxy.Address()` contains only `host:port`, `socks5Negotiate`
+  errors never format `Proxy.User`/`Proxy.Password`, and `logDatagram()` is not
+  given the payload. The diagnostics test configures a username/password and a
+  secret payload, fails SOCKS5 authentication, and checks that neither appears
+  in the log.
+
+### Log policy and rate
+
+Normal mode logs **exactly one warning per failed request or failed datagram
+processing attempt**: each `readApp()` error branch logs once and continues, and
+`handle()` logs once for a failed request. There are no success logs.
+Malformed frames produce no line by design. There is no deduplication, rate
+limiting or summarization: a failing application (or repeated retries of
+`ensureRelay()` on each proxied datagram) can produce one warning per datagram,
+so normal mode is deterministic but does not guarantee flood control. A future
+rate limit would need to preserve this one-line-per-failure contract or update
+this section explicitly.
+
+### Code alignment and verification
+
+`Server.log()` and `Server.logDatagram()` both honor `config.Quiet`;
+`readApp()` now attributes routing/direct/proxy datagram failures with
+destination, route and proxy fields instead of using the generic request
+logger, and `destination()`/`ensureRelay()` include the synthetic IP or proxy
+address in their error text. `internal/broker/diagnostics_test.go` verifies
+normal versus quiet request and datagram logging, destination/proxy content and
+the absence of username, password and payload. No C shim or protocol behavior
+changes; `--debug` wording remains Stage 17.6 scope.
