@@ -70,8 +70,8 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * the shim must treat as an activation failure (never direct fallback). New
  * brokers log an unsupported version or unknown opcode unless quiet; do not
  * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
- * window. Only the early ConnectUDP request uses these so far; UDP data hooks
- * are not implemented yet. */
+ * window. Only ConnectUDP and the outbound send hooks use these so far; UDP
+ * receive hooks are not implemented yet. */
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,
@@ -955,6 +955,59 @@ static int pxy_udp_send_frame(int fd, const unsigned char *frame,
   }
 }
 
+/* Validate and send one covered UDP datagram (Stage 11.3). The supported
+ * send-side flag set is fixed by the Stage 2.8 matrix: MSG_DONTWAIT is passed
+ * to the local socketpair write, MSG_NOSIGNAL is always added by the frame
+ * writer, and MSG_TRUNC is accepted and ignored on send as on Linux. Any other
+ * flag returns EOPNOTSUPP instead of being silently dropped. With no explicit
+ * destination (NULL address or zero length, and always for send()), the
+ * committed connected peer is snapshotted under obj->lock; a socket without a
+ * peer fails with EDESTADDRREQ. The frame always carries an explicit
+ * UDP_FLAG_DEST destination because early-activated associations have no
+ * broker-side default, and pxy_udp_build_frame validates family/length/port and
+ * payload size before touching payload memory. Success returns the user
+ * payload length, never the IPC frame length (zero for an empty datagram);
+ * local write errors such as EAGAIN/EMSGSIZE/EPIPE are returned unchanged. */
+static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
+                                    const void *payload, size_t payload_len,
+                                    int flags, const struct sockaddr *addr,
+                                    socklen_t addrlen) {
+  const int supported = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC;
+  struct sockaddr_in peer;
+  const struct sockaddr *dest = addr;
+  socklen_t dest_len = addrlen;
+  unsigned char frame[UDP_MAX_FRAME];
+  size_t frame_len = 0;
+  int connected;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if ((flags & ~supported) != 0) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (!dest || dest_len == 0) {
+    pthread_mutex_lock(&obj->lock);
+    connected = obj->state == PXY_SOCKET_CONNECTED && obj->connected;
+    if (connected)
+      peer = obj->peer;
+    pthread_mutex_unlock(&obj->lock);
+    if (!connected) {
+      errno = EDESTADDRREQ;
+      return -1;
+    }
+    dest = (const struct sockaddr *)&peer;
+    dest_len = (socklen_t)sizeof(peer);
+  }
+  if (pxy_udp_build_frame(frame, sizeof(frame), dest, dest_len, payload,
+                          payload_len, &frame_len) < 0)
+    return -1;
+  if (pxy_udp_send_frame(fd, frame, frame_len, flags & MSG_DONTWAIT) < 0)
+    return -1;
+  return (ssize_t)payload_len;
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
@@ -1302,6 +1355,45 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
   if (fcntl(fd, F_SETFL, flags) < 0 || fcntl(fd, F_SETFD, fdflags) < 0)
     return -1;
   return 0;
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+               const struct sockaddr *addr, socklen_t addrlen) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_send_message(fd, ref.obj, buf, len, flags, addr,
+                                            addrlen);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_sendto(fd, buf, len, flags, addr, addrlen);
+}
+
+ssize_t send(int fd, const void *buf, size_t len, int flags) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result =
+          pxy_udp_send_message(fd, ref.obj, buf, len, flags, NULL, 0);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_send(fd, buf, len, flags);
 }
 
 static int resolve(const char *name, struct in_addr *ip) {

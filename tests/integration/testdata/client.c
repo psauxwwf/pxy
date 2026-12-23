@@ -6,6 +6,7 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -407,6 +408,128 @@ static void udp_connect_state(void) {
 	CHECK(close(fd) == 0);
 }
 
+static struct sockaddr_in udp_hostport(const char *spec) {
+	const char *colon = strrchr(spec, ':');
+	CHECK(colon != NULL && colon != spec);
+	char host[32];
+	size_t len = (size_t)(colon - spec);
+	CHECK(len < sizeof(host));
+	memcpy(host, spec, len);
+	host[len] = 0;
+	return udp_addr(host, (unsigned short)strtoul(colon + 1, NULL, 10));
+}
+
+static void udp_send_ops(const char *host, const char *port) {
+	struct sockaddr_in primary =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	const char *alt_spec = getenv("PXY_TEST_UDP_ALT");
+	CHECK(alt_spec != NULL);
+	struct sockaddr_in alt = udp_hostport(alt_spec);
+	struct sockaddr_in6 ipv6 = {0};
+	ipv6.sin6_family = AF_INET6;
+	struct sockaddr_in zero = primary;
+	zero.sin_port = 0;
+	const void *bad_ptr = (const void *)(uintptr_t)1;
+
+	/* Unconnected: explicit sendto builds an explicit-destination frame. */
+	int unconn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(unconn >= 0);
+	check_udp_endpoint(unconn);
+	CHECK(sendto(unconn, "unconn-sendto", 13, 0,
+	             (struct sockaddr *)&primary, sizeof(primary)) == 13);
+	CHECK(sendto(unconn, "unconn-flags", 12,
+	             MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC,
+	             (struct sockaddr *)&primary, sizeof(primary)) == 12);
+	/* Empty payload is a valid zero-length datagram. */
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&primary,
+	             sizeof(primary)) == 0);
+
+	/* No peer: send and null-destination sendto fail with EDESTADDRREQ. */
+	errno = 0;
+	CHECK(send(unconn, "x", 1, 0) == -1 && errno == EDESTADDRREQ);
+	errno = 0;
+	CHECK(sendto(unconn, "x", 1, 0, NULL, 0) == -1 &&
+	      errno == EDESTADDRREQ);
+
+	/* Unsupported flags fail explicitly; nothing is silently dropped. */
+	errno = 0;
+	CHECK(sendto(unconn, "bad-flag", 8, MSG_OOB, (struct sockaddr *)&primary,
+	             sizeof(primary)) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(sendto(unconn, "bad-flag", 8, MSG_DONTROUTE,
+	             (struct sockaddr *)&primary, sizeof(primary)) == -1 &&
+	      errno == EOPNOTSUPP);
+
+	/* Address, length, port and size checks happen before payload memory. */
+	errno = 0;
+	CHECK(sendto(unconn, "x", 1, 0, (struct sockaddr *)&ipv6,
+	             sizeof(ipv6)) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(sendto(unconn, "x", 1, 0, (struct sockaddr *)&primary,
+	             sizeof(primary) - 1) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(sendto(unconn, "x", 1, 0, (struct sockaddr *)&zero,
+	             sizeof(zero)) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(sendto(unconn, NULL, 1, 0, (struct sockaddr *)&primary,
+	             sizeof(primary)) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(sendto(unconn, bad_ptr, 65508, 0, (struct sockaddr *)&primary,
+	             sizeof(primary)) == -1 && errno == EMSGSIZE);
+
+	/* Connected: send and null-destination sendto use the default peer;
+	 * explicit sendto is a temporary per-datagram override. */
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(connect(fd, (struct sockaddr *)&primary, sizeof(primary)) == 0);
+	CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
+	CHECK(send(fd, "connected-send", 14, 0) == 14);
+	CHECK(send(fd, "connected-flags", 15,
+	           MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC) == 15);
+	CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
+	CHECK(sendto(fd, "null-peer", 9, 0, NULL, 0) == 9);
+	CHECK(sendto(fd, "zero-len-addr", 13, 0,
+	             (struct sockaddr *)&alt, 0) == 13);
+	CHECK(sendto(fd, "explicit-override", 17, 0,
+	             (struct sockaddr *)&alt, sizeof(alt)) == 17);
+	CHECK(send(fd, "after-override", 14, 0) == 14);
+
+	errno = 0;
+	CHECK(send(fd, "bad-flag", 8, MSG_OOB) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(send(fd, bad_ptr, 65508, 0) == -1 && errno == EMSGSIZE);
+	errno = 0;
+	CHECK(sendto(fd, bad_ptr, 65508, 0, (struct sockaddr *)&alt,
+	             sizeof(alt)) == -1 && errno == EMSGSIZE);
+	errno = 0;
+	CHECK(sendto(fd, "x", 1, 0, (struct sockaddr *)&zero,
+	             sizeof(zero)) == -1 && errno == EINVAL);
+	CHECK(send(fd, "still-primary", 13, 0) == 13);
+	CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
+
+	/* Disconnected socket has no peer for send or null-destination sendto. */
+	int disc = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(disc >= 0);
+	CHECK(connect(disc, (struct sockaddr *)&primary, sizeof(primary)) == 0);
+	struct { sa_family_t family; } unspec = {AF_UNSPEC};
+	CHECK(connect(disc, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	errno = 0;
+	CHECK(send(disc, "x", 1, 0) == -1 && errno == EDESTADDRREQ);
+	errno = 0;
+	CHECK(sendto(disc, "x", 1, 0, NULL, 0) == -1 && errno == EDESTADDRREQ);
+	CHECK(close(disc) == 0);
+
+	/* Keep both sockets and the broker alive until the test has observed the
+	 * datagrams at the local UDP servers; closing earlier could reset the
+	 * socketpair while queued frames or unread echoes remain. */
+	char byte;
+	while (read(STDIN_FILENO, &byte, 1) < 0 && errno == EINTR)
+		;
+	CHECK(close(fd) == 0);
+	CHECK(close(unconn) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -475,6 +598,8 @@ int main(int argc, char **argv) {
 		udp_reuse();
 	} else if (!strcmp(mode, "udp-connect")) {
 		udp_connect_state();
+	} else if (!strcmp(mode, "udp-send")) {
+		udp_send_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

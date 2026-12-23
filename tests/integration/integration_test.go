@@ -616,6 +616,112 @@ func TestUDPConnectState(t *testing.T) {
 	}
 }
 
+type udpEchoServer struct {
+	port     string
+	received chan string
+}
+
+func localUDPEcho(t *testing.T) *udpEchoServer {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &udpEchoServer{
+		port:     strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port),
+		received: make(chan string, 64),
+	}
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, addr, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			s.received <- string(buf[:n])
+			_, _ = conn.WriteToUDP(buf[:n], addr)
+		}
+	}()
+	t.Cleanup(func() { conn.Close() })
+	return s
+}
+
+func waitUDPPayloads(t *testing.T, s *udpEchoServer, want []string) {
+	t.Helper()
+	remaining := make(map[string]int)
+	for _, payload := range want {
+		remaining[payload]++
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for len(remaining) > 0 {
+		select {
+		case got := <-s.received:
+			if remaining[got] > 0 {
+				remaining[got]--
+				if remaining[got] == 0 {
+					delete(remaining, got)
+				}
+			}
+		case <-timer.C:
+			t.Fatalf("local UDP echo timed out; missing payloads: %v", remaining)
+		}
+	}
+}
+
+func TestUDPSendAndSendto(t *testing.T) {
+	primary := localUDPEcho(t)
+	alt := localUDPEcho(t)
+	conf := "localnet: [{network: 127.0.0.1/32}]\n" +
+		"proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path,
+		client, "udp-send", "127.0.0.1", primary.port)
+	cmd.Env = append(cleanEnv(), "PXY_TEST_UDP_ALT=127.0.0.1:"+alt.port)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			stdin.Close()
+		}
+	}
+	defer release()
+	waitUDPPayloads(t, primary, []string{
+		"unconn-sendto",
+		"unconn-flags",
+		"",
+		"connected-send",
+		"connected-flags",
+		"null-peer",
+		"zero-len-addr",
+		"after-override",
+		"still-primary",
+	})
+	waitUDPPayloads(t, alt, []string{"explicit-override"})
+	release()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP send client: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "OK") {
+		t.Fatalf("UDP send client did not complete: %s", out.String())
+	}
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name, socket string
