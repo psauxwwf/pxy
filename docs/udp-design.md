@@ -1996,3 +1996,132 @@ reported rather than rejected. `writeResponse()` fills the header and writes
 one frame under `writeMu`, so concurrent relay/direct readers cannot interleave
 frames. Payload starts at byte 8 and may be empty; a failed write closes the
 association.
+
+## Stage 4.5: frame validation, length and payload limits, zero ports and version handling
+
+This section closes the remaining validation side of the frame and control
+contract from Stage 4.4. It fixes the accepted header bit patterns, exact frame
+length rules, per-route payload limits, zero-port cases, and handling of unknown
+protocol versions and malformed control messages. No UDP shim hooks are added
+here; `src/libpxy.c` and `internal/broker/udp.go` carry matching constants and
+comments, and the broker send paths now enforce the documented payload limits.
+
+### Allowed flags and reserved byte
+
+- The only defined `flags` bit is bit 0 (`udpFlagDest` / `UDP_FLAG_DEST = 1`).
+- **Application → broker:** accepted `flags` values are exactly `0` and
+  `udpFlagDest` (`1`). Any other value, including `udpFlagDest` combined with
+  unknown bits, makes the frame malformed. The broker drops the frame before
+  routing; it does not reply, does not mutate the association default, and does
+  not close the association. A malformed frame is a datagram-level loss, not a
+  control failure.
+- **Broker → application:** `flags` is always `0`; no flag has a defined
+  meaning in this direction. A future shim parser must reject a frame with
+  non-zero `flags` (or non-zero `reserved`) as malformed and must not expose its
+  payload to the application (the app-visible error mapping is Stage 11.9).
+- **Both directions:** `reserved` (byte 1) must be `0`. A non-zero reserved byte
+  is malformed: the broker drops application → broker frames as above; the shim
+  rejects broker → application frames. The receiver does not attempt to
+  reinterpret reserved bits as future flags.
+- A valid frame is never rejected for an address value alone: `0.0.0.0` is an
+  ordinary IPv4 destination when `udpFlagDest` is set and the port is non-zero.
+
+### Exact frame lengths
+
+For a `SOCK_SEQPACKET` record of length `n` bytes, payload is `buf[8:n]` and has
+length `n - 8`:
+
+| Record length `n` | Meaning | Behavior |
+| --- | --- | --- |
+| `n < 8` | Truncated header | Dropped by the receiver; no partial header is interpreted. |
+| `n == 8` | Valid empty payload (zero-length datagram) | Accepted and routed like any other datagram; frame still occupies one record. |
+| `9 <= n <= 65515` | Valid frame with payload `1..65507` | Accepted; per-route payload limit still applies (below). |
+| `65516 <= n <= 65544` | Header valid, payload `65508..65536` | Exceeds every valid route payload limit; rejected with `EMSGSIZE` on send / dropped asynchronously (no truncation). |
+| `n > 65544` | Exceeds the receiver's documented read ceiling | Outside the contract; a plain `SOCK_SEQPACKET` read truncates to the buffer size (payload `65536`) and the route limit rejects it. Senders must not emit such frames. |
+
+The receiver buffer must therefore be at least `8 + 65536 = 65544` bytes, which
+covers the largest valid frame (`65515`) with 29 bytes of headroom. The broker's
+`readApp()` uses `udpHeaderSize + udpMaxDatagram = 65544`; relay and direct
+packet buffers use `udpMaxDatagram = 65536`; future shim receive paths use an
+equivalent full-size buffer (or `MSG_TRUNC` detection) so a valid frame is never
+silently shortened. `65536` remains a read/allocation ceiling, not a promised
+payload maximum.
+
+### Payload limits per route and `EMSGSIZE`
+
+The IPv4 UDP wire datagram limit is `65507` bytes; the SOCKS5 UDP request header
+consumes part of that budget (`RSV 2 + FRAG 1 + ATYP 1 + address + port 2`) and
+the 8-byte IPC header does not:
+
+| Route / address type | SOCKS5 header | Max application payload | Max IPC frame (`8 + payload`) |
+| --- | --- | --- | --- |
+| Direct IPv4 | `0` | `65507` | `65515` |
+| SOCKS5 IPv4 | `10` (`4+4+2`) | `65497` (`65507-10`) | `65505` |
+| SOCKS5 domain, `nameLen = N` (`1..255`) | `7+N` (`4+1+N+2`) | `65500-N` (`65499` down to `65245`) | `65508-N` (`65507` down to `65253`) |
+
+- `udp.go` defines `udpMaxPayload = 65507`; `src/libpxy.c` defines
+  `UDP_MAX_PAYLOAD = 65507` and `UDP_MAX_FRAME = 65515`.
+- The shim rejects payloads above `65507` (frame above `65515`) before writing
+  to the socketpair; the covered send call fails with `EMSGSIZE`. Enough
+  socketpair queuing is handled separately: even a valid `65515`-byte frame is
+  well below the default `SOCK_SEQPACKET` buffer, but local queue exhaustion can
+  still produce `EAGAIN` or `EMSGSIZE` (Stage 3.1/3.3).
+- The broker applies the exact route limit after `destination()` maps a
+  synthetic address or hostname: `sendDirect()` rejects payloads above `65507`,
+  and `sendProxied()` rejects `payload + headerLen > 65507` (so `65497` for
+  IPv4 and `65500-N` for a domain). A domain name longer than `255` bytes (or
+  empty) is rejected before encoding the one-byte length field instead of
+  wrapping. `sendProxied()` checks the limit before creating or using the relay.
+- Oversized proxied sends return `syscall.EMSGSIZE`; in the current asynchronous
+  `readApp()` loop the error is logged and the datagram is dropped (no
+  truncation, no synchronous error until the Stage 5 error mechanism). This is
+  the defined "oversized on send" behavior even when only the broker can detect
+  the domain-length case.
+- The reply direction follows the same wire limit: a relay reply after its
+  SOCKS5 header (normally IPv4, 10 bytes) carries at most `65497` payload bytes;
+  a direct reply carries at most `65507`; both fit in a `65515`-byte IPC frame.
+
+### Zero-port behavior
+
+- **Explicit destination (`udpFlagDest`) with `port == 0`:** invalid. The broker
+  drops the frame in `readApp()` before routing (`port` is parsed only when the
+  flag is set). It is not passed to `destination()` and not logged as a routing
+  error.
+- **Association default (`flags == 0`):** the header port/IPv4 are ignored and
+  the broker uses the association default. `ConnectUDP` with `port == 0` means
+  *no default destination* (Stage 4.2), not a valid default with port zero: a
+  `flags == 0` frame on such an association is dropped (no destination). Since
+  there is no valid default port zero, a destination port that becomes zero
+  after `DNAT`/rewrite is rejected (`ConnectUDP` fails during creation; later
+  per-frame routing is logged and dropped). A zero port is never a valid UDP
+  destination in this protocol.
+- **Response source port (`broker → application`) with `port == 0`:** accepted
+  and passed through unchanged in the frame header as reported by the relay or
+  direct peer; it is not treated as malformed or as a default fallback.
+
+### Unknown protocol version and malformed control messages
+
+- **Request version:** byte 0 must be `1` (`PROTOCOL_VERSION` / `Version`). If
+  `req[0] != 1`, the broker immediately writes a zero-filled 264-byte reply with
+  status `Failed` (`2`) in byte 3 and no descriptor, without parsing the opcode
+  or payload. An unknown opcode (including `ConnectUDP = 4` sent to an older
+  broker) also produces `Failed` with no fd.
+- **No reply version field:** the 264-byte reply layout has no version byte, so
+  the shim cannot distinguish a version mismatch, an unknown opcode or another
+  `Failed`; all become an operation failure (`ConnectUDP` without expected fd is
+  a failure, never a direct UDP fallback). If the protocol version is ever
+  incremented, `Version`/`PROTOCOL_VERSION`, request byte 0 handling and the
+  shim/reply compatibility contract must change together; a broker must reject
+  unknown versions rather than guess their layout. Compatibility with an old
+  installed `libpxy.so.4` is detailed in Stage 4.7.
+- **Malformed/partial control messages:** a request shorter than 264 bytes
+  (connection EOF before completion) yields no reply from the broker and the
+  shim observes EOF/`ECONNRESET` (`rpc()` maps short reply/EOF to a failed RPC).
+  A reply with `MSG_CTRUNC`/`MSG_TRUNC`, a malformed `SCM_RIGHTS` cmsg, a
+  missing descriptor on a `ConnectUDP` `OK` reply, or any truncated reply fails
+  the RPC/operation and closes any received descriptor; extra descriptors are
+  closed. The shim never reinterprets partial bytes as a valid reply and never
+  falls back to a native/direct UDP socket on failure (see Stage 4.3/5).
+
+Verification: `go test ./...` and the C11 syntax check on `src/libpxy.c`
+(`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c`).

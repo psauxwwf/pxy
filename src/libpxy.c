@@ -43,13 +43,21 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * mean the datagram source address/port reported by the relay or direct UDP
  * socket (no association-default fallback). Ports are unsigned 16-bit network
  * byte order in both directions; IPv4 is 4 address bytes in network order.
- * The matching read buffer/frame ceiling is UDP_FRAME_HEADER_SIZE +
- * UDP_MAX_DATAGRAM = 65544 bytes; UDP_MAX_DATAGRAM = 65536 is the
- * read/allocation ceiling, not a promised payload limit for every route (see
- * docs/udp-design.md Stage 3.2/4.5). No UDP hooks use these yet. */
+ * Frames shorter than 8 bytes are dropped; an 8-byte frame is a valid empty
+ * payload. The largest valid payload is UDP_MAX_PAYLOAD = 65507 (direct IPv4,
+ * frame UDP_MAX_FRAME = 65515); proxied routes are smaller (65497 for SOCKS5
+ * IPv4, 65500-nameLen for a domain), and oversized sends fail with EMSGSIZE
+ * rather than truncate. The receiver reads into a buffer of at least
+ * UDP_FRAME_HEADER_SIZE + UDP_MAX_DATAGRAM = 65544 bytes, covering the max
+ * frame with headroom; UDP_MAX_DATAGRAM = 65536 is a read/allocation ceiling,
+ * not a promised payload limit. Request version != 1 gets a Failed reply with
+ * no fd; malformed control replies fail the RPC without direct fallback (see
+ * docs/udp-design.md Stage 4.3/4.5). No UDP hooks use these yet. */
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,
+  UDP_MAX_PAYLOAD = 65507,
+  UDP_MAX_FRAME = 65515,
   UDP_MAX_DATAGRAM = 65536
 };
 static pthread_once_t once = PTHREAD_ONCE_INIT;

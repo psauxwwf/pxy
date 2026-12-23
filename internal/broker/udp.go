@@ -28,10 +28,19 @@ const (
 	// defined; any other flag bit makes an application frame malformed.
 	udpFlagDest = 1
 
+	// udpMaxPayload is the largest application payload for a direct IPv4 UDP
+	// datagram (65 507 bytes). The largest valid IPC frame is
+	// udpHeaderSize+udpMaxPayload = 65 515 bytes. Proxied routes have a smaller
+	// payload limit because the SOCKS5 UDP header consumes wire budget:
+	// 65 497 bytes for IPv4 and 65500-N for a domain name of N bytes (1..255).
+	// Oversized sends fail with EMSGSIZE rather than truncating.
+	udpMaxPayload = 65507
+
 	// udpMaxDatagram is the read/allocation ceiling for a payload or SOCKS5 UDP
 	// datagram, not a guaranteed payload limit for every route. The matching
-	// read buffer/frame ceiling is udpHeaderSize+udpMaxDatagram = 65544 bytes;
-	// exact per-route limits are documented in docs/udp-design.md (Stage 3.2).
+	// read buffer/frame ceiling is udpHeaderSize+udpMaxDatagram = 65544 bytes,
+	// exceeding the largest valid frame (65 515 bytes) with headroom; exact
+	// frame and per-route rules are documented in docs/udp-design.md (Stage 4.5).
 	udpMaxDatagram = 65536
 )
 
@@ -302,6 +311,9 @@ func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error
 	if ip == nil {
 		return fmt.Errorf("direct UDP destination is not IPv4: %q", host)
 	}
+	if len(payload) > udpMaxPayload {
+		return syscall.EMSGSIZE
+	}
 	a.directMu.Lock()
 	if a.directUDP == nil {
 		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
@@ -319,6 +331,16 @@ func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error
 }
 
 func (a *udpAssociation) sendProxied(host string, port int, payload []byte) error {
+	headerLen := 10 // RSV(2) + FRAG(1) + ATYP(1) + IPv4(4) + port(2)
+	if net.ParseIP(host).To4() == nil {
+		if len(host) == 0 || len(host) > 255 {
+			return fmt.Errorf("SOCKS5 UDP domain length %d out of range", len(host))
+		}
+		headerLen = 7 + len(host) // RSV(2) + FRAG(1) + ATYP(1) + len(1) + name + port(2)
+	}
+	if len(payload)+headerLen > udpMaxPayload {
+		return syscall.EMSGSIZE
+	}
 	relay, udp, err := a.ensureRelay(a.ctx)
 	if err != nil {
 		return err
