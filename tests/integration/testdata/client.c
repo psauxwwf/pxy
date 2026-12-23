@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -656,6 +657,277 @@ static void udp_recv_ops(const char *host, const char *port) {
 	CHECK(close(unconn) == 0);
 }
 
+static void udp_msg_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	const char *alt_spec = getenv("PXY_TEST_UDP_ALT");
+	CHECK(alt_spec != NULL);
+	struct sockaddr_in alt = udp_hostport(alt_spec);
+	char buf[128];
+	char ctrl[16];
+	struct sockaddr_in src;
+	ssize_t n;
+
+	int unconn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(unconn >= 0);
+	check_udp_endpoint(unconn);
+
+	/* No-peer sendmsg without msg_name fails EDESTADDRREQ; a non-NULL
+	 * msg_name with zero length also means no destination. */
+	struct iovec one = {"x", 1};
+	struct msghdr m = {0};
+	m.msg_iov = &one;
+	m.msg_iovlen = 1;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EDESTADDRREQ);
+	m.msg_name = &echo;
+	m.msg_namelen = 0;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EDESTADDRREQ);
+
+	/* msg_name length and iov validation happen before sending. */
+	m.msg_namelen = sizeof(echo) - 1;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EINVAL);
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = NULL;
+	m.msg_iovlen = 1;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EFAULT);
+	m.msg_iov = &one;
+	m.msg_iovlen = (size_t)IOV_MAX + 1;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EMSGSIZE);
+	m.msg_iovlen = 1;
+	struct iovec oversized = {(void *)(uintptr_t)1, 65508};
+	m.msg_iov = &oversized;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EMSGSIZE);
+	m.msg_iov = &one;
+
+	/* Non-empty control is rejected explicitly; empty control and
+	 * unsupported flags follow the Stage 2.8 matrix. */
+	memset(ctrl, 0, sizeof(ctrl));
+	m.msg_control = ctrl;
+	m.msg_controllen = sizeof(ctrl);
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EOPNOTSUPP);
+	m.msg_controllen = 0;
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, MSG_OOB) == -1 && errno == EOPNOTSUPP);
+	m.msg_control = NULL;
+	errno = 0;
+	CHECK(recvmsg(unconn, &m, MSG_OOB) == -1 && errno == EOPNOTSUPP);
+
+	/* Gather multiple iovecs with empty elements; scatter the echoed reply
+	 * across multiple iovecs and report the source. */
+	struct iovec gio[4] = {
+	    {"gather", 6}, {NULL, 0}, {"-msg", 4}, {"", 0},
+	};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = gio;
+	m.msg_iovlen = 4;
+	CHECK(sendmsg(unconn, &m, 0) == 10);
+
+	char r1[4] = {0}, r2[8] = {0};
+	struct iovec rio[4] = {
+	    {r1, 3}, {NULL, 0}, {buf, 0}, {r2, 7},
+	};
+	memset(&src, 0, sizeof(src));
+	memset(ctrl, 0x5A, sizeof(ctrl));
+	struct msghdr rm = {0};
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_iov = rio;
+	rm.msg_iovlen = 4;
+	rm.msg_control = ctrl;
+	rm.msg_controllen = sizeof(ctrl);
+	rm.msg_flags = 0x1234;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 10);
+	CHECK(memcmp(r1, "gat", 3) == 0);
+	CHECK(memcmp(r2, "her-msg", 7) == 0);
+	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+	CHECK(rm.msg_flags == 0);
+	CHECK(rm.msg_controllen == 0);
+
+	/* Short scatter buffer returns the copied prefix and sets MSG_TRUNC;
+	 * input MSG_TRUNC returns the full datagram length. */
+	struct iovec short_iov = {"abcdefghij", 10};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = &short_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(unconn, &m, 0) == 10);
+	char s1[2] = {0}, s2[2] = {0};
+	struct iovec sio[4] = {
+	    {s1, 2}, {NULL, 0}, {s2, 2}, {buf, 0},
+	};
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_iov = sio;
+	rm.msg_iovlen = 4;
+	rm.msg_flags = 0x1234;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 4);
+	CHECK(memcmp(s1, "ab", 2) == 0 && memcmp(s2, "cd", 2) == 0);
+	CHECK(rm.msg_flags == MSG_TRUNC);
+	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
+	char drain[4];
+	struct iovec diov = {drain, sizeof(drain)};
+	struct msghdr dm = {0};
+	dm.msg_iov = &diov;
+	dm.msg_iovlen = 1;
+	errno = 0;
+	CHECK(recvmsg(unconn, &dm, MSG_DONTWAIT) == -1);
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = &short_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(unconn, &m, 0) == 10);
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_iov = sio;
+	rm.msg_iovlen = 4;
+	n = recvmsg(unconn, &rm, MSG_TRUNC);
+	CHECK(n == 10);
+	CHECK(memcmp(s1, "ab", 2) == 0 && memcmp(s2, "cd", 2) == 0);
+	CHECK(rm.msg_flags == MSG_TRUNC);
+
+	/* Empty datagrams via all-empty iovecs and via zero iovecs. */
+	struct iovec eio[2] = {{NULL, 0}, {"", 0}};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = eio;
+	m.msg_iovlen = 2;
+	CHECK(sendmsg(unconn, &m, 0) == 0);
+	struct iovec rio1 = {buf, sizeof(buf)};
+	memset(buf, 0xCC, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	rm.msg_flags = 0x1234;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 0);
+	CHECK(buf[0] == (char)0xCC);
+	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(rm.msg_flags == 0);
+
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	CHECK(sendmsg(unconn, &m, 0) == 0);
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_flags = 0x1234;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 0);
+	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
+	CHECK(rm.msg_flags == 0);
+
+	/* msg_name NULL leaves msg_namelen untouched; a short name buffer
+	 * copies only its capacity and still reports sizeof(struct sockaddr_in). */
+	struct iovec noname_iov = {"noname", 6};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = &noname_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(unconn, &m, 0) == 6);
+	memset(buf, 0, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = NULL;
+	rm.msg_namelen = 12345;
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	rm.msg_flags = 0x1234;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 6 && memcmp(buf, "noname", 6) == 0);
+	CHECK(rm.msg_namelen == 12345);
+	CHECK(rm.msg_flags == 0);
+
+	struct iovec shortname_iov = {"shortname", 9};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = &shortname_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(unconn, &m, 0) == 9);
+	memset(&src, 0xAA, sizeof(src));
+	memset(buf, 0, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = 8;
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 9 && memcmp(buf, "shortname", 9) == 0);
+	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+	CHECK(((unsigned char *)&src)[8] == 0xAA);
+	CHECK(((unsigned char *)&src)[15] == 0xAA);
+
+	/* Connected sendmsg without msg_name uses the committed peer; an
+	 * explicit msg_name is a temporary override (2.7) and leaves the
+	 * default peer/filter intact. */
+	int conn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(conn >= 0);
+	check_udp_endpoint(conn);
+	CHECK(connect(conn, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	struct iovec conn_iov[2] = {{"conn-default", 12}, {NULL, 0}};
+	memset(&m, 0, sizeof(m));
+	m.msg_iov = conn_iov;
+	m.msg_iovlen = 2;
+	CHECK(sendmsg(conn, &m, 0) == 12);
+	memset(buf, 0, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	n = recvmsg(conn, &rm, 0);
+	CHECK(n == 12 && memcmp(buf, "conn-default", 12) == 0);
+
+	struct iovec alt_iov = {"sendmsg-override", 16};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &alt;
+	m.msg_namelen = sizeof(alt);
+	m.msg_iov = &alt_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(conn, &m, 0) == 16);
+
+	struct iovec still_iov = {"still-primary", 13};
+	memset(&m, 0, sizeof(m));
+	m.msg_iov = &still_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(conn, &m, 0) == 13);
+	memset(buf, 0, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	n = recvmsg(conn, &rm, 0);
+	CHECK(n == 13 && memcmp(buf, "still-primary", 13) == 0);
+
+	CHECK(close(conn) == 0);
+	CHECK(close(unconn) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -728,6 +1000,8 @@ int main(int argc, char **argv) {
 		udp_send_ops(host, port);
 	} else if (!strcmp(mode, "udp-recv")) {
 		udp_recv_ops(host, port);
+	} else if (!strcmp(mode, "udp-msg")) {
+		udp_msg_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

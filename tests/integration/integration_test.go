@@ -744,6 +744,30 @@ func TestUDPRecvAndRecvfrom(t *testing.T) {
 	}
 }
 
+func TestUDPSendmsgAndRecvmsg(t *testing.T) {
+	echo := localUDPEcho(t)
+	alt := localUDPEcho(t)
+	conf := "localnet: [{network: 127.0.0.1/32}]\n" +
+		"proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path,
+		client, "udp-msg", "127.0.0.1", echo.port)
+	cmd.Env = append(cleanEnv(), "PXY_TEST_UDP_ALT=127.0.0.1:"+alt.port)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("UDP sendmsg/recvmsg client: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "OK") {
+		t.Fatalf("UDP sendmsg/recvmsg client did not complete: %s", out)
+	}
+	waitUDPPayloads(t, alt, []string{"sendmsg-override"})
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name, socket string

@@ -70,8 +70,13 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * the shim must treat as an activation failure (never direct fallback). New
  * brokers log an unsupported version or unknown opcode unless quiet; do not
  * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
- * window. ConnectUDP, the outbound send hooks and recv/recvfrom use these;
- * the remaining UDP receive/vector hooks are not implemented yet. */
+ * window. ConnectUDP and the UDP send/recv hooks (send, sendto, recv,
+ * recvfrom, sendmsg, recvmsg) use these; read/write and the vector hooks are
+ * not implemented yet. */
+#ifndef IOV_MAX
+#define IOV_MAX 1024
+#endif
+
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,
@@ -955,6 +960,11 @@ static int pxy_udp_send_frame(int fd, const unsigned char *frame,
   }
 }
 
+/* Supported flag sets from the Stage 2.8 matrix. */
+#define PXY_UDP_SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC)
+#define PXY_UDP_RECV_FLAGS                                                   \
+  (MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC)
+
 /* Validate and send one covered UDP datagram (Stage 11.3). The supported
  * send-side flag set is fixed by the Stage 2.8 matrix: MSG_DONTWAIT is passed
  * to the local socketpair write, MSG_NOSIGNAL is always added by the frame
@@ -972,7 +982,7 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
                                     const void *payload, size_t payload_len,
                                     int flags, const struct sockaddr *addr,
                                     socklen_t addrlen) {
-  const int supported = MSG_DONTWAIT | MSG_NOSIGNAL | MSG_TRUNC;
+  const int supported = PXY_UDP_SEND_FLAGS;
   struct sockaddr_in peer;
   const struct sockaddr *dest = addr;
   socklen_t dest_len = addrlen;
@@ -1120,8 +1130,7 @@ static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
                                     size_t len, int flags,
                                     struct sockaddr *addr,
                                     socklen_t *addrlen) {
-  const int supported = MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL |
-                        MSG_CMSG_CLOEXEC;
+  const int supported = PXY_UDP_RECV_FLAGS;
   unsigned char frame[UDP_FRAME_HEADER_SIZE + UDP_MAX_DATAGRAM];
   struct pxy_udp_datagram datagram;
   size_t copied;
@@ -1161,6 +1170,133 @@ static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
   if (flags & MSG_TRUNC)
     return (ssize_t)datagram.payload_len;
   return (ssize_t)copied;
+}
+
+/* Covered UDP sendmsg/recvmsg (Stage 11.5) layered over the send/recv helpers.
+ * msg_iov gather/scatter supports multiple vectors, empty elements, zero-length
+ * datagrams and a total capacity shorter than the datagram. msg_iovlen above
+ * IOV_MAX fails with EMSGSIZE and a NULL msg_iov with a non-zero count with
+ * EFAULT, matching Linux. On send, a non-empty msg_control is rejected with
+ * EOPNOTSUPP per Stage 2.8; msg_name/msg_namelen follow sendto (NULL or zero
+ * length selects the default peer, an explicit IPv4 destination is a temporary
+ * per-datagram override, and no peer gives EDESTADDRREQ). On receive,
+ * msg_control is ignored and msg_controllen is set to 0 on success; msg_name
+ * NULL leaves msg_namelen untouched, while a non-NULL short name buffer copies
+ * only its capacity and still reports sizeof(struct sockaddr_in). msg_flags is
+ * replaced with 0 plus MSG_TRUNC when the datagram was truncated; with input
+ * MSG_TRUNC the full datagram length is returned, otherwise the copied length. */
+static ssize_t pxy_udp_sendmsg_message(int fd, struct pxy_socket *obj,
+                                       const struct msghdr *msg, int flags) {
+  unsigned char payload[UDP_MAX_PAYLOAD];
+  size_t total = 0, offset = 0;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (!msg) {
+    errno = EFAULT;
+    return -1;
+  }
+  if ((flags & ~PXY_UDP_SEND_FLAGS) != 0) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (msg->msg_controllen > 0) {
+    errno = msg->msg_control ? EOPNOTSUPP : EFAULT;
+    return -1;
+  }
+  if (msg->msg_iovlen > (size_t)IOV_MAX) {
+    errno = EMSGSIZE;
+    return -1;
+  }
+  if (msg->msg_iovlen > 0 && !msg->msg_iov) {
+    errno = EFAULT;
+    return -1;
+  }
+  for (size_t i = 0; i < msg->msg_iovlen; i++) {
+    size_t len = msg->msg_iov[i].iov_len;
+    if (len > UDP_MAX_PAYLOAD - total) {
+      errno = EMSGSIZE;
+      return -1;
+    }
+    total += len;
+  }
+  for (size_t i = 0; i < msg->msg_iovlen; i++) {
+    size_t len = msg->msg_iov[i].iov_len;
+    if (len == 0)
+      continue;
+    if (!msg->msg_iov[i].iov_base) {
+      errno = EFAULT;
+      return -1;
+    }
+    memcpy(payload + offset, msg->msg_iov[i].iov_base, len);
+    offset += len;
+  }
+  return pxy_udp_send_message(fd, obj, payload, total, flags,
+                              (const struct sockaddr *)msg->msg_name,
+                              msg->msg_namelen);
+}
+
+static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
+                                       struct msghdr *msg, int flags) {
+  unsigned char payload[UDP_MAX_DATAGRAM];
+  size_t capacity = 0, copied, offset = 0;
+  ssize_t full;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (!msg) {
+    errno = EFAULT;
+    return -1;
+  }
+  if ((flags & ~PXY_UDP_RECV_FLAGS) != 0) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (msg->msg_iovlen > (size_t)IOV_MAX) {
+    errno = EMSGSIZE;
+    return -1;
+  }
+  if (msg->msg_iovlen > 0 && !msg->msg_iov) {
+    errno = EFAULT;
+    return -1;
+  }
+  for (size_t i = 0; i < msg->msg_iovlen; i++) {
+    size_t len = msg->msg_iov[i].iov_len;
+    if (len > UDP_MAX_DATAGRAM - capacity)
+      capacity = UDP_MAX_DATAGRAM;
+    else
+      capacity += len;
+  }
+  full = pxy_udp_recv_message(
+      fd, obj, payload, capacity, flags | MSG_TRUNC,
+      msg->msg_name ? (struct sockaddr *)msg->msg_name : NULL,
+      msg->msg_name ? &msg->msg_namelen : NULL);
+  if (full < 0)
+    return -1;
+  copied = (size_t)full < capacity ? (size_t)full : capacity;
+  if (copied > 0) {
+    for (size_t i = 0; i < msg->msg_iovlen && copied > 0; i++) {
+      size_t len = msg->msg_iov[i].iov_len;
+      size_t chunk = len < copied ? len : copied;
+      if (chunk == 0)
+        continue;
+      if (!msg->msg_iov[i].iov_base) {
+        errno = EFAULT;
+        return -1;
+      }
+      memcpy(msg->msg_iov[i].iov_base, payload + offset, chunk);
+      offset += chunk;
+      copied -= chunk;
+    }
+  }
+  msg->msg_flags = (size_t)full > capacity ? MSG_TRUNC : 0;
+  msg->msg_controllen = 0;
+  return (flags & MSG_TRUNC) ? full
+                             : (ssize_t)((size_t)full < capacity
+                                             ? (size_t)full
+                                             : capacity);
 }
 
 static int status(const unsigned char *reply) {
@@ -1588,6 +1724,42 @@ ssize_t recv(int fd, void *buf, size_t len, int flags) {
     }
   }
   return real_recv(fd, buf, len, flags);
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_sendmsg_message(fd, ref.obj, msg, flags);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_sendmsg(fd, msg, flags);
+}
+
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_recvmsg_message(fd, ref.obj, msg, flags);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_recvmsg(fd, msg, flags);
 }
 
 static int resolve(const char *name, struct in_addr *ip) {
