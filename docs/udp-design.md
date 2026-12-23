@@ -3564,3 +3564,34 @@ the peer closes with unread seqpacket data.
 Verification with `LD_PRELOAD` unset and downloads disabled:
 `go test -race ./internal/broker -run '^TestServeShutdown' -count=100`,
 `go test ./...`, `go test -race ./...`, and `go vet ./...`.
+
+## Stage 7.7: last application descriptor
+
+With the broker and other teardown triggers still running normally, the
+application socketpair endpoint stays alive while any descriptor referring to
+it remains open. After the final reference is closed, `readApp` observes the
+peer closure; its deferred `close` cancels the association, closes its
+resources, removes its registry entry, and lets `assocWG` finish. This is an
+asynchronous consequence of the kernel socket lifetime, not a notification
+from the shim. Broker shutdown, a lost control connection, or a failed broker
+reply can terminate an association earlier.
+
+`TestUDPAssociationLastApplicationFD` exercises Linux `dup` and a child process
+in both close orders: the parent or the child holds the final reference. After
+each early close, a datagram through a remaining endpoint must reach a local UDP
+receiver and the exact association must remain registered. After the last
+close, the test waits for all association goroutines, checks the registry and
+context, counts both named socketpair fds in the broker process, and verifies
+the broker and direct UDP sockets are closed. Child commands and replies are
+pipe barriers with a bounded process context, not sleeps.
+
+The child is launched by fork+exec with the endpoint in `ExtraFiles`: it shares
+the same kernel open-file description, so it tests the broker's last-reference
+semantics across processes. It does **not** test shim memory, `pthread_atfork`
+handlers, or the behavior of an application between fork and exec. The original
+and duplicated parent fds are marked close-on-exec in the test so only the
+explicitly passed child fd survives exec.
+
+Verification with `LD_PRELOAD` unset and downloads disabled:
+`go test -race ./internal/broker -run '^TestUDPAssociationLastApplicationFD$' -count=20 -timeout=180s`,
+`go test ./...`, `go test -race ./...`, and `go vet ./...`.
