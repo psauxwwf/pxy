@@ -3766,3 +3766,34 @@ Verification with `LD_PRELOAD` unset and Go downloads disabled:
 `go test ./internal/broker -run '^TestUDPLookupSyntheticIPv4ToSOCKS5Domain$' -count=100 -timeout=120s`,
 the same test with `-race -count=30`, `go test ./...`, and
 `go test -race ./internal/broker`.
+
+## Stage 8.3: unknown synthetic IPv4
+
+With `ProxyDNS` enabled, an unmapped IPv4 in `RemoteSubnet` returns
+`unknown synthetic DNS address` before `local`, DNAT or localnet routing.
+An initial `ConnectUDP` default fails synchronously, without an fd or registered
+association. For an explicit datagram on an existing association, `readApp`
+logs a routing failure unless quiet, drops the datagram without an application
+error frame, and keeps the association open. With `ProxyDNS` disabled, the same
+unmapped IPv4 is an ordinary address and follows the usual routing rules; the
+subnet alone does not cause a rejection.
+
+`TestDestinationUnknownSyntheticIPv4` checks the error and precedence over
+local, DNAT and localnet, plus the disabled-`ProxyDNS` routes.
+`TestUDPUnknownSyntheticDefaultRejected` checks the setup error and the actual
+`ConnectUDP` reply, no association, proxy connection, or UDP packet.
+`TestUDPUnknownSyntheticDatagramRouting` sends frames through a real Unix
+association with an established mock SOCKS5 relay: it verifies the drop for
+both a matching localnet and a proxy route, quiet/normal diagnostics, no
+application error frame, and no packets at either the loopback direct target or
+relay. Positive disabled-`ProxyDNS` cases verify actual direct and proxy
+delivery. A subsequent relay marker is a processing barrier; bounded UDP and
+application read deadlines check for unexpected packets after that barrier.
+The tests use `127` as an artificial synthetic subnet to observe direct traffic
+on loopback and do not use external DNS or networks. No implementation change
+was needed.
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test -race ./internal/broker -run '^(TestDestinationUnknownSyntheticIPv4|TestUDPUnknownSyntheticDefaultRejected|TestUDPUnknownSyntheticDatagramRouting)$' -count=10 -timeout=120s`,
+`go test ./... -timeout=180s`, and
+`go test -race ./internal/broker -timeout=180s`.
