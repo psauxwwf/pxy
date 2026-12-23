@@ -768,6 +768,46 @@ func TestUDPSendmsgAndRecvmsg(t *testing.T) {
 	waitUDPPayloads(t, alt, []string{"sendmsg-override"})
 }
 
+func TestUDPReadWriteReadvWritev(t *testing.T) {
+	echo := localUDPEcho(t)
+	conf := "localnet: [{network: 127.0.0.1/32}]\n" +
+		"proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path,
+		client, "udp-rw", "127.0.0.1", echo.port)
+	cmd.Env = cleanEnv()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			stdin.Close()
+		}
+	}
+	defer release()
+	release()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP read/write client: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "OK") {
+		t.Fatalf("UDP read/write client did not complete: %s", out.String())
+	}
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name, socket string

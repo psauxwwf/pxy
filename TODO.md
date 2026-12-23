@@ -426,7 +426,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
 - [x] 11.5. Добавить `sendmsg()`/`recvmsg()`: проверить несколько `iovec`,
   пустые элементы, частичное заполнение, `msg_name`, `msg_namelen` и
   `msg_flags`.
-- [ ] 11.6. Для `read`/`write` и `readv`/`writev` определить поведение
+- [x] 11.6. Для `read`/`write` и `readv`/`writev` определить поведение
   connected и unconnected сокетов; обычные файлы, pipe и Unix RPC не менять.
 - [ ] 11.7. Реализовать и отдельно протестировать `MSG_PEEK`, `MSG_TRUNC`,
   `MSG_DONTWAIT`, нулевой payload и буфер меньшего размера, чем датаграмма.

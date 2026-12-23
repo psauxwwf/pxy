@@ -14,6 +14,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -657,6 +658,119 @@ static void udp_recv_ops(const char *host, const char *port) {
 	CHECK(close(unconn) == 0);
 }
 
+static void udp_rw_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[128];
+	char small[4];
+	ssize_t n;
+
+	/* Connected socket: read/write/readv/writev use the default peer. */
+	int conn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(conn >= 0);
+	check_udp_endpoint(conn);
+	CHECK(connect(conn, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+
+	/* write and read on connected socket. */
+	CHECK(write(conn, "conn-write", 10) == 10);
+	memset(buf, 0, sizeof(buf));
+	n = read(conn, buf, sizeof(buf));
+	CHECK(n == 10 && memcmp(buf, "conn-write", 10) == 0);
+
+	/* writev with multiple iovecs including empty elements. */
+	struct iovec wv1[3] = {{"conn-", 5}, {NULL, 0}, {"writev", 6}};
+	CHECK(writev(conn, wv1, 3) == 11);
+	memset(buf, 0, sizeof(buf));
+	n = read(conn, buf, sizeof(buf));
+	CHECK(n == 11 && memcmp(buf, "conn-writev", 11) == 0);
+
+	/* readv scatter into multiple iovecs. */
+	CHECK(write(conn, "conn-readv", 10) == 10);
+	memset(buf, 0, sizeof(buf));
+	memset(small, 0, sizeof(small));
+	struct iovec rv1[4] = {{buf, 3}, {NULL, 0}, {small, 4}, {buf + 3, 3}};
+	n = readv(conn, rv1, 4);
+	CHECK(n == 10);
+	CHECK(memcmp(buf, "con", 3) == 0);
+	CHECK(memcmp(small, "n-re", 4) == 0);
+	CHECK(memcmp(buf + 3, "adv", 3) == 0);
+
+	/* Empty writev returns 0 without sending a datagram. */
+	struct iovec empty_wv[2] = {{NULL, 0}, {"", 0}};
+	CHECK(writev(conn, empty_wv, 2) == 0);
+
+	/* Set nonblocking and verify no datagram was sent by empty writev. */
+	int flags = fcntl(conn, F_GETFL);
+	CHECK(flags >= 0);
+	CHECK(fcntl(conn, F_SETFL, flags | O_NONBLOCK) == 0);
+	errno = 0;
+	CHECK(readv(conn, rv1, 4) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+	CHECK(fcntl(conn, F_SETFL, flags) == 0);
+
+	/* Zero-length read returns 0 without consuming a queued datagram. */
+	CHECK(write(conn, "zero-read", 9) == 9);
+	CHECK(read(conn, buf, 0) == 0);
+	n = read(conn, buf, sizeof(buf));
+	CHECK(n == 9 && memcmp(buf, "zero-read", 9) == 0);
+
+	/* Zero-length readv returns 0 without consuming a queued datagram. */
+	CHECK(write(conn, "zero-read", 9) == 9);
+	struct iovec zero_rv[2] = {{NULL, 0}, {buf, 0}};
+	CHECK(readv(conn, zero_rv, 2) == 0);
+	n = read(conn, buf, sizeof(buf));
+	CHECK(n == 9 && memcmp(buf, "zero-read", 9) == 0);
+
+	/* Unconnected socket: write/writev fail with EDESTADDRREQ. */
+	int unconn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(unconn >= 0);
+	check_udp_endpoint(unconn);
+	errno = 0;
+	CHECK(write(unconn, "x", 1) == -1 && errno == EDESTADDRREQ);
+	errno = 0;
+	CHECK(writev(unconn, wv1, 3) == -1 && errno == EDESTADDRREQ);
+
+	/* read/readv on unconnected: receive from the echo server. */
+	CHECK(sendto(unconn, "unconn-read", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	n = read(unconn, buf, sizeof(buf));
+	CHECK(n == 11 && memcmp(buf, "unconn-read", 11) == 0);
+	CHECK(sendto(unconn, "unconn-readv", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	memset(buf, 0, sizeof(buf));
+	memset(small, 0, sizeof(small));
+	struct iovec urv[4] = {{buf, 4}, {NULL, 0}, {small, 4}, {buf + 4, 4}};
+	n = readv(unconn, urv, 4);
+	CHECK(n == 12 && memcmp(buf, "unco", 4) == 0 && memcmp(small, "nn-r", 4) == 0 && memcmp(buf + 4, "eadv", 4) == 0);
+
+	/* read with short buffer discards the rest. */
+	CHECK(sendto(unconn, "abcdefghij", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	memset(buf, 0xCC, sizeof(buf));
+	n = read(unconn, buf, 5);
+	CHECK(n == 5 && memcmp(buf, "abcde", 5) == 0 && buf[5] == (char)0xCC);
+
+	/* Set nonblocking and verify no more data (short read discarded rest). */
+	int flags2 = fcntl(unconn, F_GETFL);
+	CHECK(flags2 >= 0);
+	CHECK(fcntl(unconn, F_SETFL, flags2 | O_NONBLOCK) == 0);
+	errno = 0;
+	CHECK(read(unconn, buf, sizeof(buf)) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+	CHECK(fcntl(unconn, F_SETFL, flags2) == 0);
+
+	/* Ordinary files and pipes go through real_read/real_write. */
+	int pipefd[2];
+	CHECK(pipe(pipefd) == 0);
+	CHECK(write(pipefd[1], "pipe-test", 9) == 9);
+	memset(buf, 0, sizeof(buf));
+	n = read(pipefd[0], buf, sizeof(buf));
+	CHECK(n == 9 && memcmp(buf, "pipe-test", 9) == 0);
+	CHECK(close(pipefd[0]) == 0);
+	CHECK(close(pipefd[1]) == 0);
+
+	CHECK(close(conn) == 0);
+	CHECK(close(unconn) == 0);
+}
+
 static void udp_msg_ops(const char *host, const char *port) {
 	struct sockaddr_in echo =
 	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
@@ -1002,6 +1116,8 @@ int main(int argc, char **argv) {
 		udp_recv_ops(host, port);
 	} else if (!strcmp(mode, "udp-msg")) {
 		udp_msg_ops(host, port);
+	} else if (!strcmp(mode, "udp-rw")) {
+		udp_rw_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

@@ -18,7 +18,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -71,8 +73,7 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * brokers log an unsupported version or unknown opcode unless quiet; do not
  * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
  * window. ConnectUDP and the UDP send/recv hooks (send, sendto, recv,
- * recvfrom, sendmsg, recvmsg) use these; read/write and the vector hooks are
- * not implemented yet. */
+ * recvfrom, sendmsg, recvmsg, read, write, readv, writev) use these. */
 #ifndef IOV_MAX
 #define IOV_MAX 1024
 #endif
@@ -280,7 +281,7 @@ static void *symbol(const char *name) {
   void *p = dlsym(RTLD_NEXT, name);
   if (!p) {
     const char message[] = "[pxy] cannot load libc symbols\n";
-    (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
+    (void)!syscall(SYS_write, STDERR_FILENO, message, sizeof(message) - 1);
     _exit(127);
   }
   return p;
@@ -1299,6 +1300,124 @@ static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
                                              : capacity);
 }
 
+/* Covered UDP read/write and readv/writev (Stage 11.6) layered over the
+ * datagram send/recv helpers. read/write behave as recv/send without addresses:
+ * connected sockets use the committed default peer and connected filter, while
+ * unconnected reads accept any source and a no-peer write fails with
+ * EDESTADDRREQ. Linux zero-length rules are preserved: write(fd, buf, 0) sends
+ * one empty datagram (and still requires a peer), whereas writev() with zero
+ * total iovec length (including iovcnt 0) returns 0 without sending or checking
+ * the peer; read(fd, buf, 0) and readv() with zero total capacity return 0
+ * without consuming a queued datagram. readv/writev reject negative or
+ * > IOV_MAX counts with EINVAL and a NULL iov with a non-zero count with
+ * EFAULT, skip empty iovec elements, and gather/scatter multiple iovecs while
+ * preserving one user datagram per call. */
+static ssize_t pxy_udp_read_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len) {
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (len == 0)
+    return 0;
+  return pxy_udp_recv_message(fd, obj, buf, len, 0, NULL, NULL);
+}
+
+static ssize_t pxy_udp_write_message(int fd, struct pxy_socket *obj,
+                                     const void *buf, size_t len) {
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  return pxy_udp_send_message(fd, obj, buf, len, 0, NULL, 0);
+}
+
+static ssize_t pxy_udp_readv_message(int fd, struct pxy_socket *obj,
+                                     const struct iovec *iov, int iovcnt) {
+  unsigned char payload[UDP_MAX_DATAGRAM];
+  size_t capacity = 0, copied, offset = 0;
+  ssize_t full;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (iovcnt < 0 || iovcnt > IOV_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (iovcnt > 0 && !iov) {
+    errno = EFAULT;
+    return -1;
+  }
+  for (int i = 0; i < iovcnt; i++) {
+    size_t len = iov[i].iov_len;
+    if (len > UDP_MAX_DATAGRAM - capacity)
+      capacity = UDP_MAX_DATAGRAM;
+    else
+      capacity += len;
+  }
+  if (capacity == 0)
+    return 0;
+  full = pxy_udp_recv_message(fd, obj, payload, capacity, 0, NULL, NULL);
+  if (full < 0)
+    return -1;
+  copied = (size_t)full;
+  for (int i = 0; i < iovcnt && copied > 0; i++) {
+    size_t len = iov[i].iov_len;
+    size_t chunk = len < copied ? len : copied;
+    if (chunk == 0)
+      continue;
+    if (!iov[i].iov_base) {
+      errno = EFAULT;
+      return -1;
+    }
+    memcpy(iov[i].iov_base, payload + offset, chunk);
+    offset += chunk;
+    copied -= chunk;
+  }
+  return full;
+}
+
+static ssize_t pxy_udp_writev_message(int fd, struct pxy_socket *obj,
+                                      const struct iovec *iov, int iovcnt) {
+  unsigned char payload[UDP_MAX_PAYLOAD];
+  size_t total = 0, offset = 0;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (iovcnt < 0 || iovcnt > IOV_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (iovcnt > 0 && !iov) {
+    errno = EFAULT;
+    return -1;
+  }
+  for (int i = 0; i < iovcnt; i++) {
+    size_t len = iov[i].iov_len;
+    if (len > UDP_MAX_PAYLOAD - total) {
+      errno = EMSGSIZE;
+      return -1;
+    }
+    total += len;
+  }
+  if (total == 0)
+    return 0;
+  for (int i = 0; i < iovcnt; i++) {
+    size_t len = iov[i].iov_len;
+    if (len == 0)
+      continue;
+    if (!iov[i].iov_base) {
+      errno = EFAULT;
+      return -1;
+    }
+    memcpy(payload + offset, iov[i].iov_base, len);
+    offset += len;
+  }
+  return pxy_udp_send_message(fd, obj, payload, total, 0, NULL, 0);
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
@@ -1760,6 +1879,78 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
     }
   }
   return real_recvmsg(fd, msg, flags);
+}
+
+ssize_t read(int fd, void *buf, size_t len) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_read_message(fd, ref.obj, buf, len);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_read(fd, buf, len);
+}
+
+ssize_t write(int fd, const void *buf, size_t len) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_write_message(fd, ref.obj, buf, len);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_write(fd, buf, len);
+}
+
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_readv_message(fd, ref.obj, iov, iovcnt);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_readv(fd, iov, iovcnt);
+}
+
+ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result = pxy_udp_writev_message(fd, ref.obj, iov, iovcnt);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_writev(fd, iov, iovcnt);
 }
 
 static int resolve(const char *name, struct in_addr *ip) {
