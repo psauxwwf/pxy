@@ -46,6 +46,11 @@ type udpAssociation struct {
 	closeOnce sync.Once
 }
 
+// newUDPAssociation implements ConnectUDP. A zero port means no initial default
+// destination (the IPv4 field is canonically zero and ignored), as sent by early
+// socket() activation; a non-zero port is an initial default (ip, port) validated
+// through destination() before the association is returned. Later peer changes
+// are carried per datagram with udpFlagDest rather than by another ConnectUDP.
 func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int, request context.Context) (*udpAssociation, *os.File, error) {
 	hasDefault := port != 0
 	if hasDefault {

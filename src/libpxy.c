@@ -18,7 +18,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-/* Protocol v1: fixed 264-byte messages, network byte order for fixed fields. */
+/* Protocol v1: fixed 264-byte messages, network byte order for fixed fields.
+ * ConnectUDP request: [version, opcode, port BE, IPv4, unused/zero 256 bytes];
+ * zero port/IP means no initial default destination (early socket() activation). */
 enum {
   PROTOCOL_VERSION = 1,
   MESSAGE_SIZE = 264,

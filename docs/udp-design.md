@@ -1694,3 +1694,112 @@ constant discrepancies were found and corrected without behavior changes:
 
 No byte-order, size, opcode or status mismatch was found. Verified with
 `go test ./...` and the C11 syntax check on `src/libpxy.c`.
+
+## Stage 4.2: `ConnectUDP` request fields and semantics
+
+`ConnectUDP` (`4`) creates one new broker UDP association and returns its Unix
+`SOCK_SEQPACKET` endpoint fd (`OK` + `SCM_RIGHTS`; reply details are in 4.3).
+It reuses the protocol v1 envelope from 4.1 and does not add any request bytes.
+The request is a creation operation only: it never updates an existing
+association, never carries a hostname in the `ConnectUDP` message itself and
+never fixes the association to a single peer permanently.
+
+### Exact request layout (shim → broker, 264 bytes)
+
+| Offset | Size | Field | `ConnectUDP` value / meaning |
+| --- | --- | --- | --- |
+| 0 | 1 | version | `1` (`PROTOCOL_VERSION`/`Version`). Any other value gets `Failed` with no fd. |
+| 1 | 1 | opcode | `4` (`OP_CONNECT_UDP`/`ConnectUDP`). |
+| 2 | 2 | port | Unsigned 16-bit network byte order (the two `sin_port` bytes copied directly). `0` is the sentinel for "no initial default destination". Non-zero is the initial default destination port. |
+| 4 | 4 | IPv4 | 4 IPv4 address bytes in network byte order (the `sin_addr` bytes copied directly). For a default destination it is a literal IPv4 address, including `0.0.0.0` as an ordinary address (2.2), not a "none" marker. Canonically `0.0.0.0` when `port` is `0`. |
+| 8 | 256 | unused / name | Zero-filled by the shim (`request()` zeroes the whole message). Reserved and ignored by the broker for `ConnectUDP`; it is not a hostname (the name area is used only by `Resolve`). A literal or simultaneous name cannot be supplied here. |
+
+The full 264 bytes are always read; trailing unused/name bytes are zero in
+canonical requests. The shim builds the request with the same `request()`
+helper, so `sin_port`/`sin_addr` byte order and zero padding match 4.1.
+
+### Semantics of zero vs non-zero fields
+
+- **`port == 0` — no initial default destination.** This is the normal early
+  activation request sent by covered `socket(AF_INET, SOCK_DGRAM, ...)` before
+  returning the fd (Stage 3.4): `port = 0` and `IPv4 = 0.0.0.0`. The broker
+  creates the socketpair, association id and broker endpoint and returns the fd
+  with `defaultValid = false`. It performs **no** `destination()` validation,
+  no proxy-configuration check, no `UDP ASSOCIATE`, and creates no relay or
+  direct socket. Therefore zero-default `ConnectUDP` succeeds even when the
+  configured proxy is unsupported for UDP or later `UDP ASSOCIATE` would fail;
+  those errors surface at `connect()` or first proxied send as fixed in Stage 1
+  and 2.2. Frames from the shim must then carry an explicit destination
+  (`udpFlagDest`) because the broker has no fallback default.
+- **`port != 0` — optional initial default destination.** The pair
+  `(IPv4, port)` is validated synchronously during `ConnectUDP` through the
+  normal `destination()` rules before returning `OK`:
+  - unknown synthetic DNS addresses (when `ProxyDNS` is enabled and the address
+    is in `RemoteSubnet` but unmapped) fail with `Failed`;
+  - after `DNAT`/rewrite, the target port must be non-zero, otherwise `Failed`;
+  - a proxied destination requires exactly one `socks5` proxy; the broker
+    ensures a live relay and performs `UDP ASSOCIATE` before replying `OK`;
+  - a direct destination needs routing validation only, with no proxy
+    handshake or relay setup during creation;
+  - any validation, configuration or retries/associate error returns `Failed`
+    with no fd and closes/does not register the association.
+  The shim does not use the non-zero form in the chosen early-activation flow
+  (it sends `0/0` at `socket()`), but the form is part of the contract for an
+  initial default if a later caller or compatibility path supplies one.
+
+### Validation rules and invalid combinations
+
+- `version != 1` or `opcode != 4`: `Failed`, no fd (handled by the common
+  envelope before `newUDPAssociation`).
+- `port == 0` and `IPv4 == 0.0.0.0`: valid, no initial default destination
+  (early-activation form). No routing/proxy validation and no relay lifecycle.
+- `port == 0` and `IPv4 != 0.0.0.0`: non-canonical/reserved combination. The
+  current broker treats `port == 0` as the sole sentinel and ignores `IPv4`;
+  the shim must always send zero IPv4 in this form and clients must not rely
+  on the nonzero address having any effect. A future stricter broker may
+  reject it as `Failed`, so it must not be used to mean "destination without
+  port" (a zero port is never a valid UDP destination in this protocol).
+- `port != 0` with any IPv4, including `0.0.0.0`: valid initial default
+  destination, subject to the `destination()`/proxy validation above.
+- `port != 0` but the rewritten/mapped destination port is `0`: invalid,
+  `Failed`, no fd.
+- `port != 0` proxied when the configuration is not exactly one `socks5`
+  proxy (`http`, `socks4`, `raw`, multiple proxies): `Failed`, no fd. With
+  `port == 0` the same configuration is valid because no proxying is attempted
+  until send/connect.
+- Unused/name bytes non-zero in a `ConnectUDP` request: currently ignored as
+  reserved; canonical shim requests always zero-fill them, and they cannot
+  encode a hostname for UDP. Any non-zero content must not change the request
+  meaning.
+
+### Can the application change the peer later?
+
+Yes. The association is not bound to the initial default and the application is
+not limited to one destination. `ConnectUDP` only creates the association (and
+may seed one optional fallback); it is not called again when the peer changes.
+
+- The shim owns the application-visible logical state (`connected`, committed
+  default peer and connected filter, 2.2/2.3/2.7). A later `connect(IPv4)`
+  validates the candidate through the Stage 4 control exchange on the existing
+  association and commits the new peer atomically **without** a new
+  `ConnectUDP`, new socketpair or new application fd (2.2). Under early
+  activation the broker association has no default, so subsequent frames carry
+  the destination explicitly.
+- Every application → broker frame carries the 8-byte header
+  `[flags, reserved, port BE, IPv4]`. When `flags & udpFlagDest != 0`, the
+  broker uses the header's IPv4/port as that datagram's destination, overriding
+  or replacing any association default. This is how `sendto`/`sendmsg` to an
+  explicit destination works on both unconnected and connected sockets
+  (temporary override, 2.7), and how repeated connects/disconnects can reuse
+  the same association.
+- Only a frame with `udpFlagDest` clear falls back to the association default;
+  if the association has no default (`defaultValid == false`, the early
+  activation case) such a frame has no destination and is discarded by the
+  broker. After `connect(AF_UNSPEC)` the shim clears its peer/filter, and every
+  subsequent send carries an explicit destination (2.3); the broker default is
+  not mutated by disconnect and, if an initial default was seeded, is simply
+  overridden by the flag on every new datagram.
+- If a later protocol revision adds a broker default-update control exchange,
+  it must preserve this rule: the shim always sets `udpFlagDest` whenever the
+  datagram destination differs from any association fallback. `ConnectUDP`
+  itself remains create-only and cannot modify an existing association.
