@@ -625,6 +625,15 @@ func TestUDPNames(t *testing.T) {
 	}
 }
 
+func TestUDPSockopts(t *testing.T) {
+	// No UDP proxy is contacted: identity options, SO_ERROR and timeouts
+	// are answered from shim state in the current scaffold.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-sockopts", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 type udpEchoServer struct {
 	port     string
 	received chan string

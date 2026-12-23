@@ -1525,6 +1525,143 @@ static int pxy_udp_getpeername(struct pxy_socket *obj, struct sockaddr *addr,
   return pxy_udp_copy_name(&peer, addr, addrlen);
 }
 
+/* Copy one getsockopt value with the native Linux length conventions
+ * (Stage 2.8/12.2): optlen is value-result, at most min(*optlen, value size)
+ * bytes are copied from the start of the value and *optlen reports the copied
+ * size; a negative input length is EINVAL and a null optval with a positive
+ * length is EFAULT. A zero length copies nothing and still succeeds. */
+static int pxy_udp_copy_option(const void *value, size_t valuesize,
+                               void *optval, socklen_t *optlen) {
+  socklen_t len, copied;
+  if (!optlen) {
+    errno = EFAULT;
+    return -1;
+  }
+  len = *optlen;
+  if ((int)len < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  copied = len < valuesize ? len : (socklen_t)valuesize;
+  if (copied > 0) {
+    if (!optval) {
+      errno = EFAULT;
+      return -1;
+    }
+    memcpy(optval, value, copied);
+  }
+  *optlen = copied;
+  return 0;
+}
+
+/* Covered UDP getsockopt (Stage 2.8 matrix / 12.2). The application fd is a
+ * Unix SOCK_SEQPACKET endpoint whose kernel answers would leak the transport
+ * identity, so the identity options are emulated from shim logical state:
+ * SO_TYPE reports SOCK_DGRAM, SO_DOMAIN AF_INET and SO_PROTOCOL IPPROTO_UDP
+ * before and after activation, never AF_UNIX/SOCK_SEQPACKET/0. SO_ERROR
+ * returns and clears the shim-recorded pending error (0 when none) without
+ * consulting the endpoint. SO_RCVTIMEO/SO_SNDTIMEO report the shadow values
+ * recorded by setsockopt. SO_SNDBUF/SO_RCVBUF are delegated to the endpoint
+ * kernel socket, whose queues are the local datagram buffers (2.8). Unlisted
+ * SOL_SOCKET option names and every other level, including all IPPROTO_IP
+ * and multicast options, fail explicitly with ENOPROTOOPT instead of
+ * returning or silently accepting Unix-endpoint values. */
+static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
+                              int optname, void *optval, socklen_t *optlen) {
+  int value;
+  struct timeval timeout;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (level == SOL_SOCKET) {
+    switch (optname) {
+    case SO_TYPE:
+      value = SOCK_DGRAM;
+      return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
+    case SO_DOMAIN:
+      value = AF_INET;
+      return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
+    case SO_PROTOCOL:
+      value = IPPROTO_UDP;
+      return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
+    case SO_ERROR:
+      pthread_mutex_lock(&obj->lock);
+      value = obj->options.pending_error;
+      obj->options.pending_error = 0;
+      pthread_mutex_unlock(&obj->lock);
+      return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
+    case SO_RCVTIMEO:
+    case SO_SNDTIMEO:
+      pthread_mutex_lock(&obj->lock);
+      timeout = optname == SO_RCVTIMEO ? obj->options.rcvtimeo
+                                       : obj->options.sndtimeo;
+      pthread_mutex_unlock(&obj->lock);
+      return pxy_udp_copy_option(&timeout, sizeof(timeout), optval, optlen);
+    case SO_SNDBUF:
+    case SO_RCVBUF:
+      /* 2.8: delegated to the current application endpoint kernel socket;
+       * the endpoint queue is the local datagram buffer. */
+      if (!real_getsockopt) {
+        errno = ENOSYS;
+        return -1;
+      }
+      return real_getsockopt(fd, level, optname, optval, optlen);
+    }
+  }
+  errno = ENOPROTOOPT;
+  return -1;
+}
+
+/* Covered UDP setsockopt (Stage 2.8 matrix / 12.2). A timeout is first
+ * applied to the endpoint, so it bounds the local frame send/receive waits
+ * with the kernel's own validation (EFAULT/EINVAL/EDOM), and the shadow then
+ * records the applied value read back from the endpoint so getsockopt reports
+ * what the kernel enforces; a rejected set changes no state. SO_SNDBUF and
+ * SO_RCVBUF are delegated to the endpoint. Everything else, including all
+ * IPPROTO_IP and multicast options, fails with ENOPROTOOPT without state
+ * change: no silent no-op and no fake success (2.8). */
+static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
+                              int optname, const void *optval,
+                              socklen_t optlen) {
+  struct timeval applied;
+  socklen_t applied_len = sizeof(applied);
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if (level == SOL_SOCKET) {
+    switch (optname) {
+    case SO_RCVTIMEO:
+    case SO_SNDTIMEO:
+      if (!real_setsockopt || !real_getsockopt) {
+        errno = ENOSYS;
+        return -1;
+      }
+      if (real_setsockopt(fd, level, optname, optval, optlen) < 0)
+        return -1;
+      if (real_getsockopt(fd, level, optname, &applied, &applied_len) < 0)
+        return -1;
+      pthread_mutex_lock(&obj->lock);
+      if (optname == SO_RCVTIMEO)
+        obj->options.rcvtimeo = applied;
+      else
+        obj->options.sndtimeo = applied;
+      pthread_mutex_unlock(&obj->lock);
+      return 0;
+    case SO_SNDBUF:
+    case SO_RCVBUF:
+      if (!real_setsockopt) {
+        errno = ENOSYS;
+        return -1;
+      }
+      return real_setsockopt(fd, level, optname, optval, optlen);
+    }
+  }
+  errno = ENOPROTOOPT;
+  return -1;
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
@@ -1818,8 +1955,9 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
   struct pxy_fd_ref ref;
   int pinned;
   /* Identify a covered UDP descriptor from the shim table before the TCP
-   * branch: getsockopt() is not emulated yet, so an activated Unix
-   * SOCK_SEQPACKET endpoint would otherwise look like a non-stream socket. */
+   * branch: that branch's SO_TYPE check classifies native TCP sockets, while
+   * a covered socket reports the emulated SOCK_DGRAM and must take the UDP
+   * connect path above. */
   if (pxy_internal_depth == 0) {
     pinned = pxy_table_pin(fd, &ref);
     if (pinned < 0)
@@ -2103,6 +2241,52 @@ int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen) {
     }
   }
   return real_getpeername(fd, addr, addrlen);
+}
+
+/* Covered UDP getsockopt/setsockopt (Stage 2.8/12.2). Both dispatch through
+ * the helpers above so a covered descriptor never reports the Unix
+ * SOCK_SEQPACKET endpoint's own option values; non-covered fds, TCP and
+ * other families keep the libc path unchanged, so unknown fds still fail
+ * with EBADF and native sockets keep their real kernel options. */
+int getsockopt(int fd, int level, int optname, void *optval,
+               socklen_t *optlen) {
+  struct pxy_fd_ref ref;
+  int pinned, result, saved;
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      result =
+          pxy_udp_getsockopt(ref.obj, fd, level, optname, optval, optlen);
+      saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_getsockopt(fd, level, optname, optval, optlen);
+}
+
+int setsockopt(int fd, int level, int optname, const void *optval,
+               socklen_t optlen) {
+  struct pxy_fd_ref ref;
+  int pinned, result, saved;
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      result = pxy_udp_setsockopt(ref.obj, fd, level, optname, optval, optlen);
+      saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_setsockopt(fd, level, optname, optval, optlen);
 }
 
 static int resolve(const char *name, struct in_addr *ip) {

@@ -85,6 +85,22 @@ static void check_flags(int fd, int nonblock, int cloexec) {
 	CHECK(((fdflags & FD_CLOEXEC) != 0) == cloexec);
 }
 
+static void check_udp_endpoint(int fd) {
+	/* Identity options are emulated from shim state (Stage 2.8/12.2): the
+	 * fd is a Unix SOCK_SEQPACKET endpoint in the kernel, but SO_TYPE,
+	 * SO_DOMAIN and SO_PROTOCOL report the logical IPv4 UDP socket. */
+	int domain = 0, socktype = 0, protocol = 0;
+	socklen_t size = sizeof(domain);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0);
+	CHECK(domain == AF_INET);
+	size = sizeof(socktype);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
+	CHECK(socktype == SOCK_DGRAM);
+	size = sizeof(protocol);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &size) == 0);
+	CHECK(protocol == IPPROTO_UDP);
+}
+
 static void udp_sockets(void) {
 	int types[] = {
 		SOCK_DGRAM,
@@ -99,13 +115,7 @@ static void udp_sockets(void) {
 		fds[i] = socket(AF_INET, types[i], 0);
 		CHECK(fds[i] >= 0);
 		check_flags(fds[i], nonblock[i], cloexec[i]);
-		int domain = 0, socktype = 0;
-		socklen_t size = sizeof(domain);
-		CHECK(getsockopt(fds[i], SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0);
-		CHECK(domain == AF_UNIX);
-		size = sizeof(socktype);
-		CHECK(getsockopt(fds[i], SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
-		CHECK(socktype == SOCK_SEQPACKET);
+		check_udp_endpoint(fds[i]);
 	}
 	for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++)
 		CHECK(close(fds[i]) == 0);
@@ -119,16 +129,6 @@ static void udp_fail(int want_errno) {
 		CHECK(errno == want_errno);
 	}
 	CHECK(count_fds() == before);
-}
-
-static void check_udp_endpoint(int fd) {
-	int domain = 0, socktype = 0;
-	socklen_t size = sizeof(domain);
-	CHECK(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0);
-	CHECK(domain == AF_UNIX);
-	size = sizeof(socktype);
-	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
-	CHECK(socktype == SOCK_SEQPACKET);
 }
 
 static void check_same_description(int a, int b) {
@@ -503,6 +503,94 @@ static void udp_names(void) {
 	errno = 0;
 	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
 	      errno == EBADF);
+}
+
+/* Stage 2.8/12.2 socket options on a broker-activated covered socket:
+ * identity options and SO_ERROR are answered from shim state, timeouts are
+ * stored and applied to the endpoint, and everything unlisted fails with
+ * ENOPROTOOPT instead of reporting the Unix endpoint's values. */
+static void udp_sockopts(void) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	int value = 0;
+	socklen_t len = sizeof(value);
+
+	/* SO_TYPE/SO_DOMAIN/SO_PROTOCOL report the logical IPv4 UDP socket,
+	 * never the replaced Unix SOCK_SEQPACKET endpoint's values. */
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+	CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+	CHECK(len == sizeof(value) && value == AF_INET);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &value, &len) == 0);
+	CHECK(len == sizeof(value) && value == IPPROTO_UDP);
+
+	/* A healthy activated socket has no pending error. */
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &len) == 0);
+	CHECK(value == 0);
+
+	/* The receive timeout round-trips and bounds a blocking receive. */
+	struct timeval tv = {0, 40000};
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+	len = sizeof(tv);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+	CHECK(tv.tv_sec == 0 && tv.tv_usec == 40000);
+	char buf[4];
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), 0) == -1);
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+	/* The send timeout round-trips independently. */
+	tv.tv_sec = 1;
+	tv.tv_usec = 0;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0);
+	len = sizeof(tv);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0);
+	CHECK(tv.tv_sec == 1 && tv.tv_usec == 0);
+
+	/* Unlisted options fail explicitly on both calls. */
+	errno = 0;
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &value, &len) == -1);
+	CHECK(errno == ENOPROTOOPT);
+	errno = 0;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &value, sizeof(value)) ==
+	      -1);
+	CHECK(errno == ENOPROTOOPT);
+	errno = 0;
+	CHECK(setsockopt(fd, IPPROTO_IP, IP_TTL, &value, sizeof(value)) == -1);
+	CHECK(errno == ENOPROTOOPT);
+
+	/* SO_SNDBUF is delegated to the endpoint kernel socket. */
+	value = 8192;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value)) == 0);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &value, &len) == 0);
+	CHECK(value >= 8192);
+
+	/* Non-covered descriptors keep the libc path. */
+	int unixpair[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, unixpair) == 0);
+	len = sizeof(value);
+	CHECK(getsockopt(unixpair[0], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+	CHECK(value == AF_UNIX);
+	len = sizeof(value);
+	CHECK(getsockopt(unixpair[0], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+	CHECK(value == SOCK_STREAM);
+	CHECK(close(unixpair[0]) == 0 && close(unixpair[1]) == 0);
+
+	/* Unknown and closed fds fail EBADF. */
+	errno = 0;
+	len = sizeof(value);
+	CHECK(getsockopt(-1, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+	CHECK(errno == EBADF);
+	CHECK(close(fd) == 0);
+	errno = 0;
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+	CHECK(errno == EBADF);
 }
 
 static struct sockaddr_in udp_hostport(const char *spec) {
@@ -911,15 +999,9 @@ static void udp_files_rpc(void) {
 	/* Verify covered UDP sockets still work after file/pipe/RPC operations. */
 	int udp = socket(AF_INET, SOCK_DGRAM, 0);
 	CHECK(udp >= 0);
-	/* This will fail if no broker, but the point is the fd is covered
-	 * and not treated as a regular file/pipe. We just check the type. */
-	int domain = 0, socktype = 0;
-	socklen_t size = sizeof(domain);
-	CHECK(getsockopt(udp, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0);
-	CHECK(domain == AF_UNIX); /* After activation, it's a Unix socket */
-	size = sizeof(socktype);
-	CHECK(getsockopt(udp, SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
-	CHECK(socktype == SOCK_SEQPACKET);
+	/* The fd is covered and not treated as a regular file/pipe; identity
+	 * options report the logical IPv4 UDP socket (Stage 2.8/12.2). */
+	check_udp_endpoint(udp);
 	CHECK(close(udp) == 0);
 }
 
@@ -2008,6 +2090,8 @@ int main(int argc, char **argv) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-names")) {
 		udp_names();
+	} else if (!strcmp(mode, "udp-sockopts")) {
+		udp_sockopts();
 	} else if (!strcmp(mode, "udp-send")) {
 		udp_send_ops(host, port);
 	} else if (!strcmp(mode, "udp-recv")) {

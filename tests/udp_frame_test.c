@@ -2510,6 +2510,283 @@ static void test_name_dispatch_and_bad_fds(void) {
   CHECK(close(plain[0]) == 0 && close(plain[1]) == 0);
 }
 
+/* Stage 2.8/12.2: SO_TYPE, SO_DOMAIN and SO_PROTOCOL are answered from shim
+ * logical state. The covered descriptor below is an AF_UNIX SOCK_SEQPACKET
+ * endpoint, so any kernel answer (SOCK_SEQPACKET, AF_UNIX, protocol 0) would
+ * fail these checks. */
+static void test_sockopts_identity(void) {
+  int sv[2], value;
+  unsigned char wide[8], one;
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+
+  len = sizeof(value);
+  memset(&value, 0, sizeof(value));
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+
+  len = sizeof(value);
+  memset(&value, 0, sizeof(value));
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == AF_INET);
+
+  len = sizeof(value);
+  memset(&value, 0, sizeof(value));
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_PROTOCOL, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == IPPROTO_UDP);
+
+  /* Native length conventions: a larger buffer receives only the 4-byte
+   * value with *optlen set to 4, a one-byte buffer its leading byte, and a
+   * zero length copies nothing while still succeeding. */
+  memset(wide, 0xAA, sizeof(wide));
+  len = sizeof(wide);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, wide, &len) == 0);
+  CHECK(len == sizeof(int));
+  CHECK(memcmp(wide, &(int){SOCK_DGRAM}, sizeof(int)) == 0);
+  CHECK(wide[sizeof(int)] == 0xAA);
+
+  one = 0;
+  len = 1;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &one, &len) == 0);
+  CHECK(len == 1 && one == (unsigned char)SOCK_DGRAM);
+
+  value = 0x5A5A5A5A;
+  len = 0;
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(len == 0 && value == 0x5A5A5A5A);
+
+  /* Malformed arguments fail with the native errors. */
+  value = 0;
+  len = (socklen_t)-1;
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+  CHECK(errno == EINVAL);
+  len = sizeof(value);
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, NULL, &len) == -1);
+  CHECK(errno == EFAULT);
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, NULL) == -1);
+  CHECK(errno == EFAULT);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* Stage 2.8/12.2: SO_ERROR returns and clears the shim-recorded pending
+ * error, 0 when none, and never reads the endpoint's own error state. A
+ * Stage 5 error-mapping hook records the mapped association error (here
+ * ECONNRESET for a dead association) directly in the socket object. */
+static void test_sockopts_so_error(void) {
+  int sv[2], value;
+  struct pxy_socket *obj;
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+
+  len = sizeof(value);
+  value = 0x5A5A5A5A;
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_ERROR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == 0);
+
+  pthread_mutex_lock(&obj->lock);
+  obj->options.pending_error = ECONNRESET;
+  pthread_mutex_unlock(&obj->lock);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_ERROR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == ECONNRESET);
+
+  /* Cleared by the read: the next call reports 0 again. */
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_ERROR, &value, &len) == 0);
+  CHECK(value == 0);
+  pthread_mutex_lock(&obj->lock);
+  CHECK(obj->options.pending_error == 0);
+  pthread_mutex_unlock(&obj->lock);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* Stage 2.8/12.2: SO_RCVTIMEO/SO_SNDTIMEO are applied to the application
+ * endpoint and their applied value is reported by getsockopt. Timeout values
+ * are chosen as whole jiffies so the kernel round-trip is exact. */
+static void test_sockopts_timeouts(void) {
+  int sv[2];
+  struct timeval tv, zero = {0, 0};
+  char buf[4];
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+
+  /* No configured timeout reports {0,0}. */
+  len = sizeof(tv);
+  memset(&tv, 0xAA, sizeof(tv));
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+  CHECK(len == sizeof(tv) && tv.tv_sec == 0 && tv.tv_usec == 0);
+
+  tv.tv_sec = 0;
+  tv.tv_usec = 40000;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+  len = sizeof(tv);
+  memset(&tv, 0xAA, sizeof(tv));
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+  CHECK(len == sizeof(tv) && tv.tv_sec == 0 && tv.tv_usec == 40000);
+
+  /* The timeout bounds a blocking receive on the covered socket with
+   * EAGAIN instead of an unlimited wait (Stage 2.8). */
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == -1);
+  CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  tv.tv_sec = 1;
+  tv.tv_usec = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0);
+  len = sizeof(tv);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0);
+  CHECK(len == sizeof(tv) && tv.tv_sec == 1 && tv.tv_usec == 0);
+  /* The receive timeout is stored independently. */
+  len = sizeof(tv);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+  CHECK(tv.tv_sec == 0 && tv.tv_usec == 40000);
+
+  /* Malformed sets keep the native errors and change no stored value. */
+  tv.tv_sec = 9;
+  tv.tv_usec = 0;
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, 4) == -1);
+  CHECK(errno == EINVAL);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, NULL, sizeof(tv)) == -1);
+  CHECK(errno == EFAULT);
+  tv.tv_sec = 0;
+  tv.tv_usec = -1;
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1);
+  CHECK(errno == EDOM);
+  len = sizeof(tv);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+  CHECK(tv.tv_sec == 0 && tv.tv_usec == 40000);
+
+  /* Zero disables the timeout again. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof(zero)) == 0);
+  len = sizeof(tv);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+  CHECK(tv.tv_sec == 0 && tv.tv_usec == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* Stage 2.8/12.2: options outside the supported set fail explicitly with
+ * ENOPROTOOPT on both calls instead of reporting or silently accepting
+ * endpoint values, and failed calls change no state. */
+static void test_sockopts_unsupported_explicit_errors(void) {
+  int sv[2], value;
+  struct timeval tv;
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+
+  errno = 0;
+  value = 1;
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_KEEPALIVE, &value, &len) == -1);
+  CHECK(errno == ENOPROTOOPT && value == 1);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_KEEPALIVE, &value, sizeof(value)) ==
+        -1);
+  CHECK(errno == ENOPROTOOPT);
+
+  /* IP and multicast options are ENOPROTOOPT (2.8). */
+  errno = 0;
+  CHECK(getsockopt(sv[1], IPPROTO_IP, IP_TTL, &value, &len) == -1);
+  CHECK(errno == ENOPROTOOPT);
+  errno = 0;
+  CHECK(setsockopt(sv[1], IPPROTO_IP, IP_TTL, &value, sizeof(value)) == -1);
+  CHECK(errno == ENOPROTOOPT);
+  errno = 0;
+  CHECK(getsockopt(sv[1], IPPROTO_IP, IP_ADD_MEMBERSHIP, &value, &len) == -1);
+  CHECK(errno == ENOPROTOOPT);
+
+  /* Any other level is unsupported too; the kernel would answer an
+   * IPPROTO_UDP lookup natively, so this proves the interception. */
+  errno = 0;
+  CHECK(getsockopt(sv[1], IPPROTO_UDP, 1, &value, &len) == -1);
+  CHECK(errno == ENOPROTOOPT);
+
+  /* SO_SNDBUF/SO_RCVBUF are delegated to the endpoint kernel socket (2.8)
+   * and keep working. */
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value > 0);
+  value = 8192;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &value, sizeof(value)) == 0);
+
+  /* The rejected calls changed no state. */
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_ERROR, &value, &len) == 0);
+  CHECK(value == 0);
+  len = sizeof(tv);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+  CHECK(tv.tv_sec == 0 && tv.tv_usec == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+static void test_sockopts_dispatch_and_bad_fds(void) {
+  int sv[2], plain[2], value;
+  socklen_t len;
+
+  /* Non-covered descriptors keep the libc path: a plain socketpair still
+   * reports its real AF_UNIX domain and SOCK_STREAM type. */
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, plain) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(plain[0], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+  CHECK(value == AF_UNIX);
+  len = sizeof(value);
+  CHECK(getsockopt(plain[0], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(value == SOCK_STREAM);
+
+  /* A covered descriptor reports the logical IPv4 UDP identity instead of
+   * the endpoint's Unix values. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+  CHECK(value == AF_INET);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(value == SOCK_DGRAM);
+
+  /* A negative fd is not covered and fails EBADF on the libc path. */
+  errno = 0;
+  len = sizeof(value);
+  CHECK(getsockopt(-1, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+  CHECK(errno == EBADF);
+  errno = 0;
+  CHECK(setsockopt(-1, SOL_SOCKET, SO_TYPE, &value, sizeof(value)) == -1);
+  CHECK(errno == EBADF);
+
+  /* A closed covered fd fails EBADF without returning Unix-socket data. */
+  CHECK(close(sv[1]) == 0);
+  errno = 0;
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+  CHECK(errno == EBADF);
+
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(close(plain[0]) == 0 && close(plain[1]) == 0);
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -2538,6 +2815,11 @@ int main(void) {
   test_getpeername_peer_states();
   test_name_length_conventions();
   test_name_dispatch_and_bad_fds();
+  test_sockopts_identity();
+  test_sockopts_so_error();
+  test_sockopts_timeouts();
+  test_sockopts_unsupported_explicit_errors();
+  test_sockopts_dispatch_and_bad_fds();
   printf("udp frame helper tests: ok\n");
   return 0;
 }
