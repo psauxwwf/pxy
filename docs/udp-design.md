@@ -3709,3 +3709,38 @@ handshake tests; they do not prove every possible scheduling interleaving or
 exercise the not-yet-implemented UDP shim. Verification with `LD_PRELOAD`
 unset and downloads disabled: `go test -race ./internal/broker -run
 '^TestUDPShutdown' -count=100 -timeout=180s` and `task test`.
+
+## Stage 8.1: existing IPv4 destination order
+
+The existing `Server.destination()` is shared by TCP `Connect` and the UDP
+broker. No routing behavior was changed for this check. Reading `broker.go`
+and `config.go` establishes this order:
+
+1. A matching `ips` mapping returns its hostname, the original port and a
+   proxy route immediately. Otherwise, with `ProxyDNS` enabled, an unmapped
+   address whose first octet equals `RemoteSubnet` returns an error.
+2. A matching `local` entry returns the original IPv4 and port as direct,
+   before DNAT and localnet.
+3. For other IPv4 addresses, apply at most one DNAT: matching port-specific
+   rules take priority over address-only rules, regardless of declaration
+   order; within either class, the first matching rule wins. A zero target port
+   preserves the original port. DNAT is not applied recursively.
+4. Match `localnet` against the resulting IPv4 and port. Any matching rule
+   selects direct; port zero in a localnet rule matches any port. If none
+   matches, select proxy.
+
+`destination()` itself does not reject port zero. The TCP `Connect` handler
+rejects a zero resulting port; for a direct result it replies with the
+rewritten IPv4 and port, without a passed descriptor.
+
+`TestDestinationOrdinaryIPv4` covers ordinary proxy/direct addresses and
+ports, port-specific localnet, overlapping DNAT priority and declaration order,
+non-recursive rewrite and routing after rewrite. `TestConnectOrdinaryIPv4DirectReply`
+checks the rewritten direct TCP reply and zero-port rejection. These are
+offline broker tests, not tests of UDP delivery. The DNS mapping, localname and
+hosts paths and the fuller DNAT/UDP scenarios remain separate checks in
+Stages 8.2–8.8.
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run '^(TestDestinationOrdinaryIPv4|TestConnectOrdinaryIPv4DirectReply)$' -count=1`
+and `task test` (including build, checks, all tests and race tests).
