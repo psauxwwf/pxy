@@ -3970,3 +3970,39 @@ Verification with `LD_PRELOAD` unset and Go downloads disabled:
 the same selection with `-race -count=30 -timeout=180s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./internal/broker -count=1 -timeout=240s`.
+
+## Stage 8.8: alternating direct and proxy routes on one association
+
+`readApp()` routes each datagram independently on the same association and
+application endpoint descriptor. With only `127.0.0.1/32` in `localnet`,
+datagrams to `127.0.0.1` take `sendDirect()` and the lazy direct UDP socket,
+while datagrams to `127.0.0.2` take `sendProxied()` and the SOCKS5 relay even
+though both destinations are loopback. Explicit-destination frames override an
+initial association default per datagram without replacing the default or
+either lazily created socket. A proxied datagram does not create the direct
+socket and does not change an existing one, and the destination does not leak
+between routes. Replies from the direct peer and the relay are delivered to the
+same application endpoint with their respective source IPv4/port in the frame
+header and the association's `writeMu` serialization. The TCP `Connect`
+contract is unaffected.
+
+`TestUDPAlternatingDirectAndProxyRoutes` exercises four alternating rounds in
+three variants: no initial default, an initial direct default overridden by
+explicit proxy frames, and an initial proxy default overridden by explicit
+direct frames. It verifies that the direct target receives only direct
+payloads, the mock relay receives only proxy payloads with the correct SOCKS5
+destination, both reply paths return the correct payload and source header,
+the proxy is dialed only once, the direct socket is created lazily, reused and
+unchanged across proxy sends, and no extra datagram reaches the proxy target,
+direct target or relay (including the proxy target as a direct-socket leak
+detector). All traffic uses loopback sockets, the local mock SOCKS5 relay and
+bounded deadlines; no external network or DNS is used and no implementation
+change was needed. The test covers broker routing for one application
+descriptor, not the C shim, concurrent application writers or relay response
+source validation (Stages 9.6/9.8 and 11).
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run '^TestUDPAlternatingDirectAndProxyRoutes$' -count=20 -timeout=120s`,
+the same selection with `-race -count=50 -timeout=180s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./internal/broker -count=1 -timeout=240s`.
