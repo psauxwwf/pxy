@@ -477,6 +477,9 @@ func (a *udpAssociation) sendProxied(host string, port int, payload []byte) erro
 	return err
 }
 
+// readRelay forwards valid SOCKS5 UDP replies to the application. Malformed
+// datagrams and fragments (FRAG != 0) are rejected by parseSOCKS5UDP and
+// dropped as a datagram-level loss without closing the association.
 func (a *udpAssociation) readRelay(udp *net.UDPConn) {
 	buf := make([]byte, udpMaxDatagram)
 	for {
@@ -554,8 +557,18 @@ func socks5UDPDatagram(host string, port int, payload []byte) []byte {
 	return append(packet, payload...)
 }
 
+// parseSOCKS5UDP validates and parses a SOCKS5 UDP datagram. Fragment
+// reassembly is not part of the MVP, so any non-zero FRAG byte is explicitly
+// rejected for every ATYP (Stage 9.5).
 func parseSOCKS5UDP(b []byte) (host string, port int, payload []byte, ok bool) {
-	if len(b) < 4 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
+	if len(b) < 4 {
+		return "", 0, nil, false
+	}
+	if b[0] != 0 || b[1] != 0 {
+		return "", 0, nil, false
+	}
+	// FRAG must be zero: no fragment reassembly in the MVP.
+	if b[2] != 0 {
 		return "", 0, nil, false
 	}
 	i := 4

@@ -1450,3 +1450,158 @@ func TestParseSOCKS5UDPShortBuffers(t *testing.T) {
 		}
 	}
 }
+
+// TestParseSOCKS5UDPRejectsAllFragments verifies the Stage 9.5 fragment policy:
+// fragment reassembly is not in the MVP, so every non-zero FRAG value 1..255
+// is rejected for IPv4, domain and IPv6 datagrams, while FRAG=0 is accepted.
+func TestParseSOCKS5UDPRejectsAllFragments(t *testing.T) {
+	ipv6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	bases := []struct {
+		name string
+		wire []byte
+	}{
+		{name: "ipv4", wire: udpParseWireIPv4([4]byte{192, 0, 2, 10}, 53, []byte("payload"))},
+		{name: "domain", wire: udpParseWireDomain("example.invalid", 53, []byte("payload"))},
+		{name: "ipv6", wire: udpParseWireIPv6(ipv6, 53, []byte("payload"))},
+	}
+	for _, base := range bases {
+		t.Run(base.name, func(t *testing.T) {
+			if _, _, _, ok := parseSOCKS5UDP(base.wire); !ok {
+				t.Fatalf("parser rejected FRAG=0 baseline %x", base.wire)
+			}
+			for frag := 1; frag <= 255; frag++ {
+				wire := bytes.Clone(base.wire)
+				wire[2] = byte(frag)
+				host, port, payload, ok := parseSOCKS5UDP(wire)
+				if ok || host != "" || port != 0 || payload != nil {
+					t.Fatalf("FRAG=%d: parseSOCKS5UDP(%x) = %q, %d, %v, %v; want zero values, false", frag, wire, host, port, payload, ok)
+				}
+			}
+		})
+	}
+}
+
+// TestParseSOCKS5UDPCorruptedAndTruncated sweeps every header cut for packets
+// that carry a payload and checks corrupted fields, missing length/port bytes
+// and unknown address types across IPv4, domain and IPv6.
+func TestParseSOCKS5UDPCorruptedAndTruncated(t *testing.T) {
+	ipv6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	validIPv4 := udpParseWireIPv4([4]byte{192, 0, 2, 10}, 0x1234, []byte("payload"))
+	validDomain := udpParseWireDomain("example.invalid", 0x5678, []byte("payload"))
+	validIPv6 := udpParseWireIPv6(ipv6, 53, []byte("payload"))
+
+	truncated := []struct {
+		name      string
+		wire      []byte
+		headerLen int
+	}{
+		{name: "ipv4", wire: validIPv4, headerLen: 10},
+		{name: "domain", wire: validDomain, headerLen: 7 + len("example.invalid")},
+		{name: "ipv6", wire: validIPv6, headerLen: 22},
+	}
+	for _, tc := range truncated {
+		t.Run("truncated/"+tc.name, func(t *testing.T) {
+			if len(tc.wire) <= tc.headerLen {
+				t.Fatalf("%s test wire has no payload: %d", tc.name, len(tc.wire))
+			}
+			for n := 0; n < tc.headerLen; n++ {
+				host, port, payload, ok := parseSOCKS5UDP(tc.wire[:n])
+				if ok || host != "" || port != 0 || payload != nil {
+					t.Fatalf("parseSOCKS5UDP(%d-byte prefix of %s) = %q, %d, %v, %v; want zero values, false",
+						n, tc.name, host, port, payload, ok)
+				}
+			}
+		})
+	}
+
+	maxName := strings.Repeat("a", 255)
+	corrupted := []struct {
+		name string
+		wire []byte
+	}{
+		{name: "ipv4-reserved-first-byte", wire: []byte{1, 0, 0, 1, 192, 0, 2, 10, 0x12, 0x34}},
+		{name: "ipv4-reserved-second-byte", wire: []byte{0, 1, 0, 1, 192, 0, 2, 10, 0x12, 0x34}},
+		{name: "ipv4-reserved-both-bytes", wire: []byte{0x80, 0x80, 0, 1, 192, 0, 2, 10, 0x12, 0x34}},
+		{name: "ipv4-unknown-atyp-0", wire: []byte{0, 0, 0, 0, 192, 0, 2, 10, 0x12, 0x34}},
+		{name: "ipv4-unknown-atyp-2", wire: []byte{0, 0, 0, 2, 192, 0, 2, 10, 0x12, 0x34}},
+		{name: "ipv4-unknown-atyp-255", wire: []byte{0, 0, 0, 255, 192, 0, 2, 10, 0x12, 0x34}},
+		{name: "ipv4-address-truncated", wire: []byte{0, 0, 0, 1, 192, 0, 2}},
+		{name: "ipv4-missing-port-byte", wire: []byte{0, 0, 0, 1, 192, 0, 2, 10, 0x12}},
+		{name: "domain-missing-length-byte", wire: []byte{0, 0, 0, 3}},
+		{name: "domain-zero-length", wire: []byte{0, 0, 0, 3, 0, 0x12, 0x34}},
+		{name: "domain-declared-length-exceeds-buffer", wire: []byte{0, 0, 0, 3, 5, 'a', 'b', 'c', 0x12, 0x34}},
+		{name: "domain-max-length-missing-port-byte", wire: append(append([]byte{0, 0, 0, 3, 255}, maxName...), 0x12)},
+		{name: "domain-missing-port-both-bytes", wire: []byte{0, 0, 0, 3, 4, 't', 'e', 's', 't'}},
+		{name: "ipv6-address-truncated", wire: []byte{0, 0, 0, 4, 0x20, 0x01, 0x0d, 0xb8}},
+		{name: "ipv6-missing-port-byte", wire: append(append([]byte{0, 0, 0, 4}, ipv6[:]...), 0x00)},
+		{name: "ipv6-unknown-atyp-after-address", wire: append(append([]byte{0, 0, 0, 9}, ipv6[:]...), 0x00, 53)},
+	}
+	for _, tc := range corrupted {
+		t.Run("corrupted/"+tc.name, func(t *testing.T) {
+			host, port, payload, ok := parseSOCKS5UDP(tc.wire)
+			if ok || host != "" || port != 0 || payload != nil {
+				t.Fatalf("parseSOCKS5UDP(%x) = %q, %d, %v, %v; want zero values, false",
+					tc.wire, host, port, payload, ok)
+			}
+		})
+	}
+}
+
+// TestReadRelayDropsFragmentsAndMalformedPackets verifies the Stage 9.5 relay
+// path end to end offline: fragments and corrupted/truncated SOCKS5 UDP replies
+// are dropped by readRelay without closing the association, and a valid reply
+// after them is still delivered unchanged.
+func TestReadRelayDropsFragmentsAndMalformedPackets(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	_, app, s := udpTestNewAssociation(t, p.config)
+	appConn := udpTestAppConn(t, app)
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{8, 8, 8, 8}, []byte("query")))
+	udpTestWaitControl(t, p.control)
+	relaySrc := udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("query"))
+
+	withFrag := func(wire []byte, frag byte) []byte {
+		bad := bytes.Clone(wire)
+		bad[2] = frag
+		return bad
+	}
+	ipv6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	malformed := [][]byte{
+		withFrag(udpParseWireIPv4([4]byte{8, 8, 8, 8}, 53, []byte("bad")), 1),
+		withFrag(udpParseWireDomain("fragment.example", 53, []byte("bad")), 255),
+		withFrag(udpParseWireIPv6(ipv6, 53, []byte("bad")), 128),
+		[]byte{0, 1, 0, 1, 8, 8, 8, 8, 0, 53},
+		[]byte{0, 0, 0, 1, 8, 8},
+		[]byte{0, 0, 0, 3, 0, 0, 53},
+		[]byte{0, 0, 0, 9, 8, 8, 8, 8, 0, 53},
+		{},
+	}
+	for i, wire := range malformed {
+		if _, err := p.relay.WriteToUDP(wire, relaySrc); err != nil {
+			t.Fatalf("send malformed packet %d: %v", i, err)
+		}
+	}
+	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("ok")), relaySrc); err != nil {
+		t.Fatalf("send valid relay reply: %v", err)
+	}
+
+	flags, reserved, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if flags != 0 || reserved != 0 || port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != "ok" {
+		t.Fatalf("valid reply frame = flags %d, reserved %d, %v:%d, %q; want 0, 0, 8.8.8.8:53, \"ok\"",
+			flags, reserved, ip, port, payload)
+	}
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d after malformed replies, want 1", n)
+	}
+	if err := appConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	extra := make([]byte, udpHeaderSize+udpMaxDatagram)
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("unexpected extra application frame of %d bytes after valid reply", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error after valid reply: %v", err)
+		}
+	}
+}

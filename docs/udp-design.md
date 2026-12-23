@@ -4214,3 +4214,50 @@ Verification with `LD_PRELOAD` unset:
 `CGO_ENABLED=1 go test -race ./internal/broker -run '^TestParseSOCKS5UDP' -count=20 -timeout=180s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.5: fragment rejection and malformed/truncated packet tests
+
+**Decision: no fragment reassembly in the MVP.** A SOCKS5 UDP datagram whose
+`FRAG` byte (offset 2) is non-zero is rejected as a whole and dropped; there is
+no fragment cache, reassembly timer, ordering logic or partial-payload
+delivery. This applies to every supported `ATYP` (`1` IPv4, `3` domain,
+`4` IPv6) and matches Stage 4.5/9.4, where the only accepted `FRAG` value is
+`0x00`.
+
+`parseSOCKS5UDP()` in `internal/broker/udp.go` now checks `FRAG` in an explicit
+branch with its own policy comment instead of folding it into the `RSV`
+condition; `RSV` (`b[0]`/`b[1]`) remains a separate check. Behavior is
+unchanged (any non-zero `FRAG` was already rejected), but the rejection is now
+explicit and self-documenting. `readRelay()` keeps using the parser result:
+malformed or fragmented relay replies are a datagram-level loss, dropped
+silently without replying and without closing the association; later valid
+replies and traffic continue normally.
+
+New deterministic tests in `internal/broker/udp_test.go` run offline (no
+external network and no `LD_PRELOAD`):
+
+- `TestParseSOCKS5UDPRejectsAllFragments` checks that `FRAG=0` baseline IPv4,
+  domain and IPv6 datagrams parse and that every `FRAG` value `1..255` is
+  rejected for each of those `ATYP`s with zero return values.
+- `TestParseSOCKS5UDPCorruptedAndTruncated` sweeps every prefix of a
+  payload-carrying IPv4, domain and IPv6 datagram that ends inside its header,
+  and checks corrupted `RSV`, unknown `ATYP`, truncated addresses, missing
+  domain length/port bytes, zero-length domains and declared lengths beyond the
+  buffer. All rejected datagrams return `"", 0, nil, false`.
+- `TestReadRelayDropsFragmentsAndMalformedPackets` drives `readRelay()` through
+  the offline mock SOCKS5 relay: fragmented IPv4/domain/IPv6 replies and
+  corrupted, truncated, unknown-`ATYP` and empty UDP datagrams are sent before a
+  valid reply. The test verifies the association stays registered, the valid
+  reply is delivered with its exact source/payload, and no extra application
+  frame appears.
+
+Coverage is limited to fragment rejection, malformed/truncated datagram parsing
+and relay-side dropping. Relay sender address/port validation (9.6), reverse
+source mapping (9.7), direct response filtering (9.8) and the C shim are
+outside this check.
+
+Verification with `LD_PRELOAD` unset:
+`LD_PRELOAD= go test ./internal/broker -run '^(TestParseSOCKS5UDP|TestReadRelayDropsFragmentsAndMalformedPackets)' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestParseSOCKS5UDP|TestReadRelayDropsFragmentsAndMalformedPackets)' -count=20 -timeout=180s`,
+`LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.
