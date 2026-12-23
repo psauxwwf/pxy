@@ -749,9 +749,9 @@ out:
   return result;
 }
 
-/* Stage 10.4: build the early-activation ConnectUDP request (zero IPv4/port:
- * no initial default destination) and send it through the existing rpc(). The
- * reply status and received endpoint fd are left to Stage 10.5/10.6. */
+/* Build the early-activation ConnectUDP request (zero IPv4/port: no initial
+ * default destination) and send it through the existing rpc(). Stage 10.5
+ * checks the reply status and received endpoint fd in socket(). */
 static int udp_connect_request(unsigned char *reply, int *received) {
   unsigned char req[MESSAGE_SIZE];
   request(req, OP_CONNECT_UDP, NULL, 0);
@@ -770,9 +770,11 @@ int socket(int domain, int type, int protocol) {
   /* Determine coverage from the caller's original arguments, before any
    * descriptor replacement can turn a socket into a Unix endpoint. Internal
    * RPC calls (Unix stream sockets) and ordinary TCP/Unix/IPv6 sockets stay on
-   * the native path. Stage 10.4 sends the early ConnectUDP request; the reply
-   * status, fd swap and rollback are Stage 10.5/10.6, so the native descriptor
-   * is still returned unchanged and any received endpoint is closed here. */
+   * the native path. Early ConnectUDP activation is fail-closed: any RPC,
+   * status or missing-fd error closes the native socket and any received
+   * descriptor and returns -1 with the Stage 5.3 errno. Stage 10.6 still owns
+   * the successful fd swap, so for now the original native descriptor is kept
+   * and the temporary endpoint fd is closed without leaking it. */
   covered = pxy_internal_depth == 0 &&
             pxy_is_covered_udp(domain, type, protocol);
   fd = real_socket(domain, type, protocol);
@@ -780,8 +782,22 @@ int socket(int domain, int type, int protocol) {
     return fd;
   unsigned char reply[MESSAGE_SIZE];
   int received = -1, saved = errno;
-  if (udp_connect_request(reply, &received) == 0 && received >= 0)
-    close(received);
+  if (udp_connect_request(reply, &received) < 0) {
+    saved = errno;
+    if (received >= 0)
+      real_close(received);
+    real_close(fd);
+    errno = saved;
+    return -1;
+  }
+  if (status(reply) != STATUS_OK || received < 0) {
+    if (received >= 0)
+      real_close(received);
+    real_close(fd);
+    errno = ECONNREFUSED;
+    return -1;
+  }
+  real_close(received);
   errno = saved;
   return fd;
 }
