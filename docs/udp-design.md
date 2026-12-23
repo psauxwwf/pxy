@@ -1803,3 +1803,124 @@ may seed one optional fallback); it is not called again when the peer changes.
   it must preserve this rule: the shim always sets `udpFlagDest` whenever the
   datagram destination differs from any association fallback. `ConnectUDP`
   itself remains create-only and cannot modify an existing association.
+
+## Stage 4.3: broker replies, statuses and `SCM_RIGHTS` handoff
+
+Every reply is still the fixed 264-byte protocol v1 frame from 4.1 and has no
+version byte. The first four bytes are an unsigned 32-bit status in network byte
+order: `OK = 0`, `Direct = 1`, `Failed = 2`. The broker zero-fills the reply and
+writes `Failed` (and, for `Connect`/`Reverse`, `OK`/`Direct`) into byte 3, which
+is the low byte of the big-endian value because the value is in `0..2`;
+`Resolve` writes a full big-endian `uint32` with `binary.BigEndian.PutUint32`.
+The shim reads the field with `ntohl()` in `status()`. An unknown status value
+is not a new reply kind: callers treat anything other than the expected `OK` or
+`Direct` as failure.
+
+### Reply meaning per opcode
+
+| Opcode | Reply on `OK` | Reply on `Direct` | Reply on `Failed` | Descriptor via `SCM_RIGHTS` |
+| --- | --- | --- | --- | --- |
+| `Connect` (`1`) | status `0` + connected socket fd | status `1` + rewritten IPv4 at 4 and port at 8 | status `2`, zero fields | Present only on `OK` |
+| `Resolve` (`2`) | status `0` + IPv4 at 4 | status `1` + zero IPv4 (caller uses libc) | status `2` + zero IPv4 | Never |
+| `Reverse` (`3`) | status `0` + NUL-terminated name at 8 | status `1` + zero name bytes (caller uses libc) | status `2` + zero fields | Never |
+| `ConnectUDP` (`4`) | status `0` + association endpoint fd | Not produced | status `2`, zero fields | Present only on `OK` |
+| Unknown opcode | — | — | status `2`, zero fields | Never |
+
+`ConnectUDP` carries no address or port back in the reply; the only successful
+reply is `OK` plus the broker-created Unix `SOCK_SEQPACKET` endpoint, which the
+shim uses as the application fd after early activation. Failure during
+association creation, validation, proxy configuration or `UDP ASSOCIATE` gives
+`Failed` with no descriptor and does not leave a registered association.
+
+The broker creates the `os.File` passed to `WriteMsgUnix` only for a successful
+proxied `Connect` (`target.(*net.TCPConn).File()`) or successful `ConnectUDP`
+(the peer end of the association's socketpair). It sends exactly one descriptor
+with `syscall.UnixRights(int(file.Fd()))` and closes its own copy after the
+send. A direct `Connect` (`Direct` status with rewritten IPv4/port), resolver
+replies and all failures use a plain `conn.Write(reply[:])` with no ancillary
+data. If `WriteMsgUnix` fails for `ConnectUDP`, the broker closes the new
+association; the shim therefore cannot keep a half-created association alive by
+holding its fd.
+
+### Reply framing, partial reads and descriptor ownership
+
+The broker sends the first part with `WriteMsgUnix(reply[:], ...)`. If that
+call succeeds with `n < 264`, it sends the remaining `reply[n:]` with a plain
+`Write` (no descriptor on the remainder) and then returns. The descriptor is
+therefore attached to the first segment of a possibly split stream reply; the
+shim does not assume one `recvmsg()` returns the whole reply.
+
+The shim uses a fresh control connection per RPC and requires the complete
+264-byte reply:
+
+- It loops `recvmsg()` with `MSG_CMSG_CLOEXEC` and a control buffer of
+  `CMSG_SPACE(sizeof(int) * 8)` until 264 reply bytes have arrived. A short
+  read is accumulated; `EOF` before 264 bytes becomes `ECONNRESET` and any
+  other receive error is returned. Any descriptor already received is closed
+  before the RPC fails, so a partial reply never leaks an fd.
+- `SCM_RIGHTS` is processed on every `recvmsg()` segment, not only the first.
+  The first descriptor found across all valid cmsgs is kept; every subsequent
+  descriptor in the same cmsg or later cmsgs is closed immediately with
+  `close()`. A descriptor without a complete 264-byte reply is not accepted:
+  on any later RPC error it is closed and the call fails.
+- A valid `SCM_RIGHTS` cmsg is one with `cmsg_len >= CMSG_LEN(0)`; its descriptor
+  count is `floor((cmsg_len - CMSG_LEN(0)) / sizeof(int))`. A cmsg shorter than
+  the header/`CMSG_LEN(0)` contributes zero descriptors, and a trailing partial
+  `int` in a malformed cmsg is ignored. Non-`SCM_RIGHTS` cmsgs are ignored.
+  With the broker's normal one-fd reply the count is exactly one.
+- An oversized ancillary payload (more descriptors than fit in the 8-`int`
+  control buffer, or otherwise truncated ancillary data) sets `MSG_CTRUNC`;
+  data truncation sets `MSG_TRUNC`. The shim still closes any extra descriptors
+  it managed to extract, then treats either flag as `EPROTO`, aborts the RPC,
+  closes the kept descriptor and fails the call. No descriptor is trusted from
+  a truncated cmsg/reply.
+- After all 264 bytes are received the shim forces `reply[263] = 0` for
+  `Reverse` safety and sets `FD_CLOEXEC` on the kept descriptor (both via
+  `MSG_CMSG_CLOEXEC` and an explicit `fcntl(F_SETFD, FD_CLOEXEC)`). Failure of
+  that `fcntl()` closes the descriptor and fails the RPC.
+
+Descriptor presence is checked by the operation layer, not by `rpc()` alone:
+
+- On `Connect`, `OK` requires a descriptor. A missing descriptor (`received <
+  0`) or any status other than `OK`/`Direct` fails the call with
+  `ECONNREFUSED` (current mapping; final errno contract is Stage 5). If a
+  descriptor is present on `Direct` or non-`OK`, the caller closes it before
+  proceeding (`Direct` then calls libc `connect()` with the rewritten target,
+  failing connects return the error). `Resolve` and `Reverse` always close any
+  unexpected descriptor.
+- The future `ConnectUDP` shim path has the same handoff rule: `OK` without a
+  descriptor is a protocol/operation failure and must fail activation rather
+  than leave a native or direct UDP socket in use; any descriptor on a
+  `Failed` reply must be closed. This is a mandatory part of the contract even
+  though the UDP socket hooks are not implemented yet.
+- For non-fd operations an unexpected descriptor is harmless to the reply
+  contents: the shim closes it and uses only the status/fields. For all
+  operations, an extra descriptor is always closed by the shim, never passed to
+  the application.
+
+### Corrupted/partial messages, version mismatch and no direct fallback
+
+- A reply shorter than 264 bytes, a connection closed before completion, a
+  `recvmsg()` error, `MSG_CTRUNC`/`MSG_TRUNC` (`EPROTO`), or a malformed cmsg
+  that yields no/too few descriptors for an fd-bearing `OK` reply fails the RPC
+  or the operation check and closes any associated descriptor. The caller fails
+  the covered operation; it never reinterprets the partial bytes as a valid
+  reply. On the broker side an incomplete 264-byte request also produces no
+  reply (`handle()` returns after `io.ReadFull` fails), which the shim observes
+  as a control-connection EOF/error.
+- The reply has no version byte. Version checking is one-way, on the request
+  byte 0: if `req[0] != 1`, `handle()` immediately writes a zero-filled 264-byte
+  reply with status `Failed` in byte 3 and no descriptor, without parsing the
+  opcode or payload. `ConnectUDP` (`4`) sent to an older broker that does not
+  know the opcode likewise reaches the default `Failed` reply with no fd.
+  Because no version is echoed, the shim cannot distinguish version mismatch
+  from another `Failed`; it treats `Failed` as an operation failure.
+- On any covered UDP failure — broker unavailable/RPC error, `Failed` reply,
+  missing expected descriptor, truncated/malformed reply or ancillary-data
+  error — the shim must not fall back to the original native `AF_INET` UDP
+  socket or to direct UDP networking. `Connect` `Direct` is a deliberate broker
+  routing result (the shim uses the rewritten target, not a failure fallback),
+  and DNS `Direct` deliberately delegates to libc per the resolver contract.
+  For `ConnectUDP`, activation failure returns no application socket and closes
+  any received endpoint fd; for an existing association, a control failure is
+  reported by the covered call rather than silently bypassing the broker.
