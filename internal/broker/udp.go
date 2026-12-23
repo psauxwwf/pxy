@@ -28,6 +28,15 @@ const (
 	// defined; any other flag bit makes an application frame malformed.
 	udpFlagDest = 1
 
+	// udpFlagError is reserved for a possible future broker -> application error
+	// frame, separate from data frames. It is not emitted or accepted in
+	// protocol v1: both the broker and shim still accept only flags 0 and
+	// udpFlagDest, and the format must change on both sides together. Reserved
+	// layout: flags = 2, reserved = 0, port/IPv4 = the failed datagram's
+	// destination (both zero for an association-level error), payload =
+	// [errno:4 big-endian]; see docs/udp-design.md Stage 4.6.
+	udpFlagError = 2
+
 	// udpMaxPayload is the largest application payload for a direct IPv4 UDP
 	// datagram (65 507 bytes). The largest valid IPC frame is
 	// udpHeaderSize+udpMaxPayload = 65 515 bytes. Proxied routes have a smaller

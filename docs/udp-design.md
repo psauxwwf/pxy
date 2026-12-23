@@ -2125,3 +2125,103 @@ the 8-byte IPC header does not:
 
 Verification: `go test ./...` and the C11 syntax check on `src/libpxy.c`
 (`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c`).
+
+## Stage 4.6: error-signaling contract for datagram sends
+
+**Decision: documented asynchronous datagram model, with no per-send
+acknowledgment and no error frame in protocol v1.** A successful write to the
+Unix `SOCK_SEQPACKET` socketpair only means that the frame was queued to the
+broker; it does not confirm routing, `UDP ASSOCIATE`, relay acceptance or
+network delivery. UDP itself is lossy even after a successful network-socket
+send. Requiring an error reply per send would add a second frame direction,
+timeouts and request correlation without creating a delivery guarantee.
+
+Synchronous validation stays in the existing protocol v1 control RPC replies:
+
+- `socket()` performs `ConnectUDP` and fails closed with no socket/fd on
+  broker/RPC failure (`SCM_RIGHTS` missing or malformed, `Failed` status,
+  truncated reply). This is the synchronous broker-reachability check.
+- `connect(IPv4)` validates/commits the candidate through the Stage 4 control
+  exchange on the existing association, including a proxied candidate's
+  configuration and initial relay `UDP ASSOCIATE`, and receives the synchronous
+  reply before returning. Invalid arguments and pxy-layer failures are visible
+  at that call; the remote peer's reachability is still "lucky connect".
+- After those calls, per-datagram errors are asynchronous: unknown/default
+  routing errors, relay failure, oversized payloads detected only by the broker
+  (`EMSGSIZE` for a proxied domain), local queue `EAGAIN`/`EMSGSIZE`, broker
+  shutdown/EOF and network loss may be logged and the datagram dropped. The shim
+  does not wait for or expect a broker reply per send, and never falls back to a
+  native/direct socket after a broker error. Stage 5.2 must align its error
+  matrix and errno mapping with this asynchronous model (including
+  `getsockopt(SO_ERROR)` semantics: a future asynchronous association error may
+  set pending `SO_ERROR`, but per-send delivery is not promised).
+
+### Data frame unchanged in v1
+
+The only frame emitted in v1 remains the Stage 4.4/4.5 data frame:
+
+```text
+[flags:1, reserved:1, port:2 big-endian, IPv4:4] + payload
+```
+
+- Application → broker: `flags` is `0` (association default) or
+  `udpFlagDest` (`1`, explicit destination with non-zero port). `reserved` is
+  `0`; any other flag is malformed and dropped.
+- Broker → application: `flags = 0`, `reserved = 0`, `port`/`IPv4` are the
+  datagram **source** address/port (relay-reported or direct peer), and the
+  payload is application data. **Every broker → application frame in v1 is
+  data/source, never an error message.** An empty payload is a valid empty
+  datagram (8-byte frame). Unknown flags or non-zero reserved are malformed and
+  rejected by the shim; they must not be delivered as payload.
+- There is no request-id field in the 8-byte header and no separate ack frame.
+  `SOCK_SEQPACKET` preserves record boundaries and FIFO order on the single
+  association endpoint shared by the socket object and its descriptors, so
+  concurrent threads' writes are whole, non-interleaved frames; the broker's
+  relay/direct readers serialize reply frames with `writeMu`. An application
+  thread correlates only its own request/response data if it chooses to, and the
+  shim does not need to correlate broker acks to sends because none are awaited.
+
+### Reserved future error frame (not used in v1)
+
+Bit 1, `udpFlagError = 2` in `internal/broker/udp.go` and
+`UDP_FLAG_ERROR = 2` in `src/libpxy.c`, is reserved for an optional future
+broker → application error frame. It is not emitted or accepted in protocol v1:
+both broker and shim must be changed together before it becomes valid, because
+v1 accepts only `flags` `0`/`1` application → broker and `flags` `0`
+broker → application.
+
+Reserved layout for that future frame:
+
+| Field | Value |
+| --- | --- |
+| `flags` | `0x02` (`udpFlagError` / `UDP_FLAG_ERROR`), separate from data frames. |
+| `reserved` | `0`. |
+| `port` | Big-endian 16-bit destination port of the datagram that failed, or `0` with zero `IPv4` for an association-level error. |
+| `IPv4` | Destination IPv4 of the failed datagram, or `0.0.0.0` with `port == 0` for an association-level error. |
+| payload | Exactly 4 bytes: unsigned 32-bit big-endian positive POSIX `errno` (e.g. `EMSGSIZE`, `ENETUNREACH`, `ECONNREFUSED`). No application data. |
+
+The shim would parse a frame with `flags == 0x02` as an error event (never
+returning it as user payload), record/clear it according to the Stage 5
+`SO_ERROR`/diagnostic contract, and wake waiters as chosen there; broker logs
+remain the place for human-readable diagnostics. This format is reserved now so
+a later implementation does not collide with data frames.
+
+**Why no multithreaded request-id correlation is needed in the chosen async
+model:** sends are one-way, fire-and-forget records on the association endpoint.
+Multiple threads and duplicated descriptors write complete `SOCK_SEQPACKET`
+frames (kernel-atomic records, no byte interleaving) and the broker processes
+them in FIFO order under the association's single `readApp()` goroutine; no
+thread waits for a per-send reply, so there is nothing to match by request id.
+A future error frame is an asynchronous socket-level event like a datagram loss
+notification, not a reply to a specific caller: its
+destination/source header (or zero/zero for association-level errors) identifies
+what failed, and any single pending `SO_ERROR`-style state is per socket object,
+not per thread. If a true synchronous per-send ack were ever introduced instead,
+it would need a new frame kind with `flags = 0x02`, a request id and explicit
+multithread/correlation rules; that is outside v1.
+
+The C and Go constants/comments were updated identically (no behavior change:
+`readApp()` still accepts only `0` and `udpFlagDest`, and no shim UDP parser
+exists yet). Verification: `go test ./...` and the C11 syntax check on
+`src/libpxy.c` (`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only
+src/libpxy.c`).

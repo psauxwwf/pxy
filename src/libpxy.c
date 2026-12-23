@@ -43,6 +43,13 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * mean the datagram source address/port reported by the relay or direct UDP
  * socket (no association-default fallback). Ports are unsigned 16-bit network
  * byte order in both directions; IPv4 is 4 address bytes in network order.
+ * Protocol v1 is asynchronous: there is no per-send reply or error frame;
+ * broker -> app frames are data/source only. Bit 1 (UDP_FLAG_ERROR = 2) is
+ * reserved for a possible future broker -> app error frame, not accepted in
+ * v1: its layout would be flags = 2, reserved = 0, port/IPv4 = failed
+ * datagram destination (both zero for association-level error), payload =
+ * [errno:4 big-endian]; see docs/udp-design.md Stage 4.6. Do not change the
+ * frame format without changing both shim and broker together.
  * Frames shorter than 8 bytes are dropped; an 8-byte frame is a valid empty
  * payload. The largest valid payload is UDP_MAX_PAYLOAD = 65507 (direct IPv4,
  * frame UDP_MAX_FRAME = 65515); proxied routes are smaller (65497 for SOCKS5
@@ -56,6 +63,7 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,
+  UDP_FLAG_ERROR = 2, /* reserved future error frame; unused in protocol v1 */
   UDP_MAX_PAYLOAD = 65507,
   UDP_MAX_FRAME = 65515,
   UDP_MAX_DATAGRAM = 65536
