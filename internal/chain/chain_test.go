@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,288 @@ import (
 
 	"pxy/internal/config"
 )
+
+func readExpect(conn net.Conn, want []byte) error {
+	got, err := read(conn, len(want))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, want) {
+		return fmt.Errorf("got %x, want %x", got, want)
+	}
+	return nil
+}
+
+func negotiateOverPipe(t *testing.T, p config.Proxy, server func(net.Conn) error) error {
+	t.Helper()
+	client, peer := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		defer peer.Close()
+		done <- server(peer)
+	}()
+	if err := client.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		client.Close()
+		t.Fatal(err)
+	}
+	err := socks5Negotiate(client, p)
+	client.Close()
+	if serverErr := <-done; serverErr != nil {
+		t.Fatalf("mock SOCKS5 server: %v", serverErr)
+	}
+	return err
+}
+
+func TestSocks5NegotiateNoAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reply   []byte
+		wantErr string
+		isErr   error
+	}{
+		{"success", []byte{5, 0}, "", nil},
+		{"method-2-without-credentials", []byte{5, 2}, "without configured credentials", nil},
+		{"unsupported-method", []byte{5, 1}, "unsupported authentication method 1", nil},
+		{"no-acceptable-method", []byte{5, 0xff}, "no acceptable authentication method", nil},
+		{"wrong-version", []byte{4, 0}, "version 4, want 5", nil},
+		{"truncated-reply", []byte{5}, "", io.ErrUnexpectedEOF},
+		{"eof-reply", nil, "", io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := negotiateOverPipe(t, config.Proxy{}, func(conn net.Conn) error {
+				if err := readExpect(conn, []byte{5, 1, 0}); err != nil {
+					return err
+				}
+				if len(tc.reply) == 0 {
+					return nil
+				}
+				return writeAll(conn, tc.reply)
+			})
+			if tc.isErr != nil {
+				if !errors.Is(err, tc.isErr) {
+					t.Fatalf("got %v, want %v", err, tc.isErr)
+				}
+				return
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSocks5NegotiateUserPass(t *testing.T) {
+	const (
+		user = "alice"
+		pass = "s3cr3t"
+	)
+	p := config.Proxy{User: user, Password: pass}
+	greeting := []byte{5, 2, 0, 2}
+	wantAuth := []byte{1, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', '3', 'c', 'r', '3', 't'}
+	for _, tc := range []struct {
+		name        string
+		methodReply []byte
+		authReply   []byte
+		expectAuth  bool
+		wantErr     string
+		isErr       error
+	}{
+		{"auth-success", []byte{5, 2}, []byte{1, 0}, true, "", nil},
+		{"server-selects-no-auth", []byte{5, 0}, nil, false, "", nil},
+		{"auth-status-failure", []byte{5, 2}, []byte{1, 1}, true, "SOCKS5 authentication failed (status 1)", nil},
+		{"wrong-auth-version", []byte{5, 2}, []byte{2, 0}, true, "authentication reply has version 2, want 1", nil},
+		{"truncated-auth-reply", []byte{5, 2}, []byte{1}, true, "", io.ErrUnexpectedEOF},
+		{"eof-auth-reply", []byte{5, 2}, nil, true, "", io.EOF},
+		{"wrong-method-version", []byte{4, 0}, nil, false, "method reply has version 4, want 5", nil},
+		{"unsupported-method", []byte{5, 1}, nil, false, "unsupported authentication method 1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := negotiateOverPipe(t, p, func(conn net.Conn) error {
+				if err := readExpect(conn, greeting); err != nil {
+					return err
+				}
+				if err := writeAll(conn, tc.methodReply); err != nil {
+					return err
+				}
+				if !tc.expectAuth {
+					return nil
+				}
+				if err := readExpect(conn, wantAuth); err != nil {
+					return err
+				}
+				if len(tc.authReply) == 0 {
+					return nil
+				}
+				return writeAll(conn, tc.authReply)
+			})
+			if err != nil {
+				for _, secret := range []string{user, pass} {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("error %q leaks credential %q", err, secret)
+					}
+				}
+			}
+			if tc.isErr != nil {
+				if !errors.Is(err, tc.isErr) {
+					t.Fatalf("got %v, want %v", err, tc.isErr)
+				}
+				return
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestTunnelSOCKS5Negotiation(t *testing.T) {
+	const (
+		user = "alice"
+		pass = "s3cr3t"
+	)
+	wantAuth := []byte{1, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', '3', 'c', 'r', '3', 't'}
+	for _, tc := range []struct {
+		name         string
+		proxy        config.Proxy
+		wantGreeting []byte
+		wantAuth     []byte
+		method       byte
+	}{
+		{"no-auth", config.Proxy{Type: "socks5"}, []byte{5, 1, 0}, nil, 0},
+		{"user-pass", config.Proxy{Type: "socks5", User: user, Password: pass}, []byte{5, 2, 0, 2}, wantAuth, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			serverDone := make(chan error, 1)
+			go func() {
+				defer server.Close()
+				if err := readExpect(server, tc.wantGreeting); err != nil {
+					serverDone <- err
+					return
+				}
+				if err := writeAll(server, []byte{5, tc.method}); err != nil {
+					serverDone <- err
+					return
+				}
+				if tc.wantAuth != nil {
+					if err := readExpect(server, tc.wantAuth); err != nil {
+						serverDone <- err
+						return
+					}
+					if err := writeAll(server, []byte{1, 0}); err != nil {
+						serverDone <- err
+						return
+					}
+				}
+				if err := readExpect(server, []byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80}); err != nil {
+					serverDone <- err
+					return
+				}
+				serverDone <- writeAll(server, []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'P', 'A', 'Y'})
+			}()
+			if err := client.SetDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := Tunnel(client, tc.proxy, "127.0.0.1", 80, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			b, err := read(client, 3)
+			if err != nil || string(b) != "PAY" {
+				t.Fatalf("got %q, %v", b, err)
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestUDPAssociateAuthSuccess(t *testing.T) {
+	const (
+		user = "alice"
+		pass = "s3cr3t"
+	)
+	wantAuth := []byte{1, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', '3', 'c', 'r', '3', 't'}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverResult := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		defer conn.Close()
+		if err := readExpect(conn, []byte{5, 2, 0, 2}); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := writeAll(conn, []byte{5, 2}); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := readExpect(conn, wantAuth); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := writeAll(conn, []byte{1, 0}); err != nil {
+			serverResult <- err
+			return
+		}
+		req, err := read(conn, 10)
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		if req[0] != 5 || req[1] != 3 || req[2] != 0 || req[3] != 1 {
+			serverResult <- fmt.Errorf("unexpected UDP ASSOCIATE request %v", req)
+			return
+		}
+		if err := writeAll(conn, []byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}); err != nil {
+			serverResult <- err
+			return
+		}
+		_, err = io.Copy(io.Discard, conn)
+		serverResult <- err
+	}()
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, User: user, Password: pass}}
+	c.ConnectTimeout = time.Second
+	c.ReadTimeout = time.Second
+	relay, err := UDPAssociate(context.Background(), c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !relay.Server.IP.Equal(net.IPv4(127, 0, 0, 1)) || relay.Server.Port != 40000 {
+		relay.Control.Close()
+		t.Fatalf("unexpected relay address %v", relay.Server)
+	}
+	relay.Control.Close()
+	select {
+	case err := <-serverResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mock SOCKS5 server did not finish")
+	}
+}
 
 func TestHTTPDoesNotConsumePayload(t *testing.T) {
 	client, server := net.Pipe()

@@ -38,6 +38,8 @@ func read(r io.Reader, n int) ([]byte, error) {
 }
 
 func socks5Negotiate(conn net.Conn, p config.Proxy) error {
+	// With credentials configured, offer both no-auth and username/password so a
+	// server that does not require authentication may still select method 0.
 	methods := []byte{5, 1, 0}
 	if p.User != "" {
 		methods = []byte{5, 2, 0, 2}
@@ -49,22 +51,35 @@ func socks5Negotiate(conn net.Conn, p config.Proxy) error {
 	if err != nil {
 		return err
 	}
-	if reply[0] != 5 || (reply[1] != 0 && reply[1] != 2) || (reply[1] == 2 && p.User == "") {
-		return fmt.Errorf("SOCKS5 rejected authentication methods")
+	if reply[0] != 5 {
+		return fmt.Errorf("SOCKS5 method reply has version %d, want 5", reply[0])
 	}
-	if reply[1] == 2 {
-		auth := append([]byte{1, byte(len(p.User))}, p.User...)
-		auth = append(append(auth, byte(len(p.Password))), p.Password...)
-		if err := writeAll(conn, auth); err != nil {
-			return err
+	switch reply[1] {
+	case 0:
+		return nil
+	case 2:
+		if p.User == "" {
+			return errors.New("SOCKS5 selected username/password authentication without configured credentials")
 		}
-		reply, err = read(conn, 2)
-		if err != nil {
-			return err
-		}
-		if reply[0] != 1 || reply[1] != 0 {
-			return fmt.Errorf("SOCKS5 authentication failed")
-		}
+	case 0xff:
+		return errors.New("SOCKS5 no acceptable authentication method")
+	default:
+		return fmt.Errorf("SOCKS5 selected unsupported authentication method %d", reply[1])
+	}
+	auth := append([]byte{1, byte(len(p.User))}, p.User...)
+	auth = append(append(auth, byte(len(p.Password))), p.Password...)
+	if err := writeAll(conn, auth); err != nil {
+		return err
+	}
+	reply, err = read(conn, 2)
+	if err != nil {
+		return err
+	}
+	if reply[0] != 1 {
+		return fmt.Errorf("SOCKS5 authentication reply has version %d, want 1", reply[0])
+	}
+	if reply[1] != 0 {
+		return fmt.Errorf("SOCKS5 authentication failed (status %d)", reply[1])
 	}
 	return nil
 }
