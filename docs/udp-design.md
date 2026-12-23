@@ -4006,3 +4006,40 @@ Verification with `LD_PRELOAD` unset and Go downloads disabled:
 the same selection with `-race -count=50 -timeout=180s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./internal/broker -count=1 -timeout=240s`.
+
+## Stage 9.1: IPv4 SOCKS5 UDP datagram encoding
+
+`socks5UDPDatagram()` in `internal/broker/udp.go` encodes a literal IPv4
+destination with the RFC 1928 UDP request header followed by the payload
+unchanged. For a `host` for which `net.ParseIP(host).To4()` succeeds, the bytes
+are:
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 2 | `RSV` | `0x00 0x00` |
+| 2 | 1 | `FRAG` | `0x00` |
+| 3 | 1 | `ATYP` | `0x01` (IPv4) |
+| 4 | 4 | `DST.ADDR` | The four IPv4 octets in network order, not reversed. |
+| 8 | 2 | `DST.PORT` | Unsigned 16-bit big-endian port (`0x0102` → `01 02`, `65535` → `ff ff`, `0` → `00 00`). |
+| 10 | n | payload | Exact copy of the input payload; `n >= 0`, so nil and empty payloads produce a 10-byte datagram and arbitrary binary bytes are unchanged. |
+
+The total length is exactly `10 + len(payload)`, and encoding does not modify the
+input payload. No implementation defect was found and the function keeps its
+existing `[]byte` contract without an error return. The IPv4 path covers
+unspecified, loopback, ordinary and broadcast addresses.
+
+`TestSOCKS5UDPDatagramIPv4` in `internal/broker/udp_test.go` is a deterministic
+table-driven test with no sockets or external network; it lives in package
+`broker` because `socks5UDPDatagram()` is unexported there. It checks the exact
+whole datagram and each header field for `RSV`, `FRAG`, `ATYP`, octet order,
+big-endian port (`0`, `0x0102`, `1`, `0x1234`, `65535`), correct length, empty
+and binary payloads, and that the input payload is not mutated. Coverage is
+limited to literal IPv4 encoding: domain `ATYP=3` (9.2), maximum payload sizes
+(9.3), parser errors such as unsupported `ATYP`/`FRAG` (9.4/9.5), relay traffic
+and the C shim are outside this check.
+
+Verification with `LD_PRELOAD` unset:
+`go test ./internal/broker -run '^TestSOCKS5UDPDatagramIPv4$' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 go test -race ./internal/broker -run '^TestSOCKS5UDPDatagramIPv4$' -count=20 -timeout=180s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./... -count=1 -timeout=300s`.

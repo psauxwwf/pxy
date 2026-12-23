@@ -718,3 +718,99 @@ func TestControlBreakRequiresNewAssociation(t *testing.T) {
 	udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("new"))
 	udpTestExpectDeadEndpoint(t, old, frame)
 }
+
+func TestSOCKS5UDPDatagramIPv4(t *testing.T) {
+	binaryPayload := make([]byte, 256)
+	for i := range binaryPayload {
+		binaryPayload[i] = byte(i)
+	}
+	cases := []struct {
+		name     string
+		host     string
+		port     int
+		wantAddr [4]byte
+		wantPort [2]byte
+		payload  []byte
+	}{
+		{
+			name:     "unspecified-address-zero-port-nil-payload",
+			host:     "0.0.0.0",
+			port:     0,
+			wantAddr: [4]byte{0, 0, 0, 0},
+			wantPort: [2]byte{0, 0},
+			payload:  nil,
+		},
+		{
+			name:     "octet-order-port-0x0102-empty-payload",
+			host:     "192.0.2.10",
+			port:     0x0102,
+			wantAddr: [4]byte{192, 0, 2, 10},
+			wantPort: [2]byte{0x01, 0x02},
+			payload:  []byte{},
+		},
+		{
+			name:     "max-port-binary-payload",
+			host:     "10.20.30.40",
+			port:     65535,
+			wantAddr: [4]byte{10, 20, 30, 40},
+			wantPort: [2]byte{0xff, 0xff},
+			payload:  binaryPayload,
+		},
+		{
+			name:     "loopback-port-one-ascii-payload",
+			host:     "127.0.0.1",
+			port:     1,
+			wantAddr: [4]byte{127, 0, 0, 1},
+			wantPort: [2]byte{0x00, 0x01},
+			payload:  []byte("hello"),
+		},
+		{
+			name:     "broadcast-address-port-0x1234-zero-bytes-payload",
+			host:     "255.255.255.255",
+			port:     0x1234,
+			wantAddr: [4]byte{255, 255, 255, 255},
+			wantPort: [2]byte{0x12, 0x34},
+			payload:  []byte{0, 0xff, 0x80, 0, 1, 0},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payloadBefore := append([]byte(nil), tc.payload...)
+			got := socks5UDPDatagram(tc.host, tc.port, tc.payload)
+
+			if len(got) != 10+len(tc.payload) {
+				t.Fatalf("datagram length = %d, want %d", len(got), 10+len(tc.payload))
+			}
+			if got[0] != 0 || got[1] != 0 {
+				t.Fatalf("RSV = %02x %02x, want 00 00", got[0], got[1])
+			}
+			if got[2] != 0 {
+				t.Fatalf("FRAG = %#x, want 0", got[2])
+			}
+			if got[3] != 1 {
+				t.Fatalf("ATYP = %d, want 1 (IPv4)", got[3])
+			}
+			if !bytes.Equal(got[4:8], tc.wantAddr[:]) {
+				t.Fatalf("IPv4 bytes = %x, want %x", got[4:8], tc.wantAddr)
+			}
+			if !bytes.Equal(got[8:10], tc.wantPort[:]) {
+				t.Fatalf("port bytes = %x, want %x", got[8:10], tc.wantPort)
+			}
+			if !bytes.Equal(got[10:], tc.payload) {
+				t.Fatalf("payload = %x, want %x", got[10:], tc.payload)
+			}
+			if !bytes.Equal(tc.payload, payloadBefore) {
+				t.Fatalf("input payload was mutated: got %x, want %x", tc.payload, payloadBefore)
+			}
+
+			want := make([]byte, 0, 10+len(tc.payload))
+			want = append(want, 0, 0, 0, 1)
+			want = append(want, tc.wantAddr[:]...)
+			want = append(want, tc.wantPort[:]...)
+			want = append(want, tc.payload...)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("datagram = %x, want %x", got, want)
+			}
+		})
+	}
+}
