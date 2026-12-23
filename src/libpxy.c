@@ -912,12 +912,15 @@ static int pxy_udp_build_frame(unsigned char *frame, size_t frame_cap,
   return 0;
 }
 
-/* Write one complete IPC frame as a single SOCK_SEQPACKET record. The caller's
- * send flags (for example MSG_DONTWAIT) are preserved and MSG_NOSIGNAL is
- * always added so a dead broker produces an errno rather than SIGPIPE. EINTR is
- * retried before any bytes are queued; because SEQPACKET records are atomic, a
- * positive short result is an incomplete record and fails with EIO instead of
- * sending the remainder as a second frame. Returns 0 or -1 with errno. */
+/* Write one complete IPC frame as a single SOCK_SEQPACKET record (Stage
+ * 11.1/11.3/11.9). The caller's send flags (for example MSG_DONTWAIT) are
+ * preserved and MSG_NOSIGNAL is always added so a dead broker produces EPIPE or
+ * ECONNRESET rather than SIGPIPE. EINTR is retried before any bytes are queued;
+ * because SEQPACKET records are atomic, a signal cannot leave a partial frame.
+ * A positive short result is reported as EIO and the remainder is not sent as a
+ * second record. EAGAIN/EWOULDBLOCK (full nonblocking queue), EPIPE/ECONNRESET
+ * (closed broker endpoint) and other local errors are returned unchanged, and
+ * nothing is queued on error. Returns 0 or -1 with errno. */
 static int pxy_udp_send_frame(int fd, const unsigned char *frame,
                               size_t frame_len, int flags)
     PXY_INTERNAL_UNUSED;
@@ -1029,19 +1032,25 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
   return (ssize_t)payload_len;
 }
 
-/* Read one complete broker -> application frame (Stage 4.4/4.5/11.4) into a
- * caller-owned buffer of at least UDP_FRAME_HEADER_SIZE + UDP_MAX_DATAGRAM
- * bytes. The caller's receive flags may include MSG_DONTWAIT and MSG_PEEK.
- * Malformed frames (a record shorter than the 8-byte header, or a non-zero
- * flags/reserved byte) are consumed and skipped without exposing their payload;
- * a connected socket also skips frames whose source IPv4/port does not match
- * the committed peer (Stage 2.7). With MSG_PEEK the returned valid frame stays
+/* Read one complete broker -> application frame (Stage 4.4/4.5/11.4/11.9)
+ * into a caller-owned buffer of at least UDP_FRAME_HEADER_SIZE +
+ * UDP_MAX_DATAGRAM bytes. The caller's receive flags may include MSG_DONTWAIT
+ * and MSG_PEEK. Malformed frames are consumed and skipped without exposing
+ * their header or payload to the application: a record shorter than the
+ * 8-byte header, non-zero flags/reserved bytes, a payload above UDP_MAX_PAYLOAD
+ * (frame above UDP_MAX_FRAME), or an oversized record beyond the read buffer.
+ * The internal MSG_TRUNC makes the endpoint return the true record length so
+ * an oversized record is detected instead of being silently truncated. A
+ * connected socket also skips frames whose source IPv4/port does not match the
+ * committed peer (Stage 2.7). With MSG_PEEK the returned valid frame stays
  * queued, but skipped malformed/filtered records are already consumed so they
- * cannot permanently hide the next valid datagram. A raw seqpacket EOF (0) is
- * mapped to ECONNRESET (Stage 5.3); empty datagrams are 8-byte frames and
- * return payload length 0. EAGAIN/EWOULDBLOCK and other local errors are
- * returned unchanged. Returns 0 with source and payload length on success, or
- * -1 with errno. */
+ * cannot permanently hide the next valid datagram. EINTR is retried (on both
+ * the read and peek-discard syscalls) so a signal never loses or duplicates a
+ * frame; EAGAIN/EWOULDBLOCK and other local errors are returned unchanged. A
+ * raw seqpacket EOF (0, also an unexpected zero-length record) is mapped to
+ * ECONNRESET (Stage 5.3) and repeated calls stay at EOF/ECONNRESET; empty
+ * datagrams are 8-byte frames and return payload length 0. Returns 0 with
+ * source and payload length on success, or -1 with errno. */
 struct pxy_udp_datagram {
   struct sockaddr_in source;
   size_t payload_len;
@@ -1068,7 +1077,11 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
     pthread_mutex_unlock(&obj->lock);
   }
   for (;;) {
-    int read_flags = flags & (MSG_DONTWAIT | MSG_PEEK);
+    /* MSG_TRUNC is internal to this read: it reports the full record length
+     * so records larger than frame_cap are rejected as malformed rather than
+     * truncated into a valid-looking payload. The caller's MSG_TRUNC return
+     * convention is implemented later from out->payload_len. */
+    int read_flags = (flags & (MSG_DONTWAIT | MSG_PEEK)) | MSG_TRUNC;
     ssize_t n;
     struct sockaddr_in source;
     int malformed, filtered = 0;
@@ -1084,7 +1097,8 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
       errno = ECONNRESET;
       return -1;
     }
-    malformed = (size_t)n < UDP_FRAME_HEADER_SIZE || (size_t)n > frame_cap ||
+    malformed = (size_t)n < UDP_FRAME_HEADER_SIZE ||
+                (size_t)n > UDP_MAX_FRAME || (size_t)n > frame_cap ||
                 frame[0] != 0 || frame[1] != 0;
     if (!malformed) {
       memset(&source, 0, sizeof(source));

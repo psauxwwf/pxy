@@ -1,8 +1,9 @@
 /* Offline checks for the UDP IPC frame and datagram helpers (Stages 11.1,
- * 11.4, 11.7 and 11.8). Includes the shim source directly to reach its internal
- * static helpers. */
+ * 11.4, 11.7, 11.8 and 11.9). Includes the shim source directly to reach its
+ * internal static helpers. */
 #define _GNU_SOURCE
 #include "../src/libpxy.c"
+#include <signal.h>
 
 static void fail(const char *what) {
   fprintf(stderr, "FAIL: %s (errno=%d: %s)\n", what, errno, strerror(errno));
@@ -573,22 +574,376 @@ static void test_recv_message_malformed_filter_and_eof(void) {
   CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
         5);
 
-  /* Endpoint EOF is ECONNRESET, not a zero-length datagram. */
+  /* Endpoint EOF is ECONNRESET, not a zero-length datagram, on every call
+   * (blocking, nonblocking and peeking: EOF is stable, never a successful
+   * zero-length datagram and never EAGAIN). */
   CHECK(real_close(sv[0]) == 0);
-  errno = 0;
-  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
-        -1);
-  CHECK(errno == ECONNRESET);
+  for (int i = 0; i < 3; i++) {
+    errno = 0;
+    CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+          -1);
+    CHECK(errno == ECONNRESET);
+    errno = 0;
+    CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out),
+                               MSG_PEEK | MSG_DONTWAIT, NULL, NULL) == -1);
+    CHECK(errno == ECONNRESET);
+  }
 
   destroy_test_socket(&obj);
   CHECK(real_close(sv[1]) == 0);
 }
 
+/* ---- Stage 11.9: EINTR, EAGAIN, unexpected EOF and corrupted/oversized
+ * IPC frames. A signal is retried on the endpoint syscalls so it can never
+ * lose, duplicate or split a record and is never leaked to the application;
+ * a record above UDP_MAX_FRAME or above the caller's frame buffer is
+ * malformed (the internal MSG_TRUNC read reports the true record length) and
+ * its header and payload are never exposed as a datagram. ---- */
+
+#include <stdatomic.h>
+
+#define IS_EAGAIN (errno == EAGAIN || errno == EWOULDBLOCK)
+
+static ssize_t (*test_libc_recvfrom)(int, void *, size_t, int,
+                                     struct sockaddr *, socklen_t *);
+static int test_recvfrom_calls;
+/* 1-based receive call to fail with EINTR once, or 0 for none. */
+static int test_recvfrom_eintr_call;
+
+static ssize_t test_eintr_recvfrom(int fd, void *buf, size_t len, int flags,
+                                   struct sockaddr *src, socklen_t *addrlen) {
+  test_recvfrom_calls++;
+  if (test_recvfrom_eintr_call != 0 &&
+      test_recvfrom_calls == test_recvfrom_eintr_call) {
+    test_recvfrom_eintr_call = 0;
+    errno = EINTR;
+    return -1;
+  }
+  return test_libc_recvfrom(fd, buf, len, flags, src, addrlen);
+}
+
+static void test_recv_eintr_retry(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, got;
+  socklen_t gotlen;
+  unsigned char frame[64], buf[32];
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "192.0.2.41", 4141);
+  test_libc_recvfrom = real_recvfrom;
+  real_recvfrom = test_eintr_recvfrom;
+
+  /* EINTR before the record is read is retried: the frame arrives once,
+   * intact, and the caller never sees EINTR. */
+  size_t len = make_response_frame(frame, &src, "once", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  test_recvfrom_calls = 0;
+  test_recvfrom_eintr_call = 1;
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        4);
+  CHECK(memcmp(buf, "once\xCC", 5) == 0);
+  CHECK(test_recvfrom_calls == 2);
+  test_recvfrom_eintr_call = 0;
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN); /* exactly one record was consumed, none duplicated */
+
+  /* EINTR during the nonblocking peek-discard of a malformed record is also
+   * retried: the bad record is consumed once and the valid frame behind it
+   * stays queued for the peek. */
+  memset(frame, 0, 3);
+  send_test_record(sv[0], frame, 3);
+  len = make_response_frame(frame, &src, "peek2", 5, 0, 0);
+  send_test_record(sv[0], frame, len);
+  test_recvfrom_calls = 0;
+  test_recvfrom_eintr_call = 2; /* first discard attempt after the peek */
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK,
+                             (struct sockaddr *)&got, &gotlen) == 5);
+  CHECK(memcmp(buf, "peek2\xCC", 6) == 0 && got.sin_port == src.sin_port);
+  /* peek, interrupted discard, discard retry, peek of the valid frame. */
+  CHECK(test_recvfrom_calls == 4);
+  test_recvfrom_eintr_call = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        5);
+  CHECK(memcmp(buf, "peek2", 5) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  real_recvfrom = test_libc_recvfrom;
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
+/* Deliver SIGUSR1 to the blocked caller and then perform one follow-up
+ * endpoint operation, proving that a real signal interrupting a blocking
+ * endpoint syscall is retried instead of being leaked: the record is
+ * delivered exactly once and intact. */
+static volatile sig_atomic_t test_usr1_seen;
+
+static void test_usr1_handler(int sig) {
+  (void)sig;
+  test_usr1_seen = 1;
+}
+
+static atomic_int test_inside_recv;
+static atomic_int test_inside_send;
+
+static ssize_t test_signal_recvfrom(int fd, void *buf, size_t len, int flags,
+                                    struct sockaddr *src, socklen_t *addrlen) {
+  atomic_store(&test_inside_recv, 1);
+  return test_libc_recvfrom(fd, buf, len, flags, src, addrlen);
+}
+
+static ssize_t test_signal_sendmsg(int fd, const struct msghdr *msg,
+                                   int flags) {
+  atomic_store(&test_inside_send, 1);
+  return test_libc_sendmsg(fd, msg, flags);
+}
+
+struct signal_kick {
+  pthread_t target;
+  int fd;
+  int write; /* 1: write job.len bytes after the kick, 0: read records */
+  unsigned char frame[64];
+  size_t len;
+  int records; /* records to read when write == 0 */
+  const atomic_int *inside;
+};
+
+static void *signal_kick_thread(void *arg) {
+  struct signal_kick *job = arg;
+  struct timespec ts = {0, 2000000L};
+  while (!atomic_load(job->inside))
+    CHECK(nanosleep(&ts, &ts) == 0);
+  CHECK(pthread_kill(job->target, SIGUSR1) == 0);
+  /* Give the interrupted syscall time to observe EINTR first. */
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+    ;
+  if (job->write) {
+    send_test_record(job->fd, job->frame, job->len);
+    return NULL;
+  }
+  for (int i = 0; i < job->records; i++) {
+    unsigned char raw[64];
+    CHECK(real_recv(job->fd, raw, sizeof(raw), 0) == (ssize_t)job->len);
+  }
+  return NULL;
+}
+
+static void test_signal_interrupts_recv(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src;
+  struct pxy_udp_datagram datagram;
+  unsigned char frame[128];
+  struct sigaction sa, old;
+  pthread_t thread;
+  struct signal_kick job;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "192.0.2.42", 4242);
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = test_usr1_handler;
+  CHECK(sigemptyset(&sa.sa_mask) == 0);
+  /* No SA_RESTART: the kernel must report EINTR to the blocked receive. */
+  CHECK(sigaction(SIGUSR1, &sa, &old) == 0);
+
+  test_libc_recvfrom = real_recvfrom;
+  real_recvfrom = test_signal_recvfrom;
+  atomic_store(&test_inside_recv, 0);
+  test_usr1_seen = 0;
+  memset(&job, 0, sizeof(job));
+  job.target = pthread_self();
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "kick", 4, 0, 0);
+  job.inside = &test_inside_recv;
+  CHECK(pthread_create(&thread, NULL, signal_kick_thread, &job) == 0);
+
+  /* Blocking receive of an empty queue: the signal interrupts the read, the
+   * retry loop waits again and the frame is delivered exactly once. */
+  CHECK(pxy_udp_recv_frame(sv[1], NULL, frame, sizeof(frame), 0, &datagram) ==
+        0);
+  CHECK(datagram.payload_len == 4);
+  CHECK(memcmp(frame + UDP_FRAME_HEADER_SIZE, "kick", 4) == 0);
+  CHECK(datagram.source.sin_port == src.sin_port);
+  CHECK(test_usr1_seen == 1);
+  CHECK(pthread_join(thread, NULL) == 0);
+  errno = 0;
+  CHECK(real_recv(sv[1], frame, sizeof(frame), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN); /* one record in, one record out: no loss, no duplicate */
+
+  real_recvfrom = test_libc_recvfrom;
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+  CHECK(sigaction(SIGUSR1, &old, NULL) == 0);
+}
+
+static void test_signal_interrupts_send(void) {
+  int sv[2];
+  unsigned char filler[16];
+  unsigned char frame[64];
+  struct sockaddr_in src;
+  size_t len = 0;
+  struct sigaction sa, old;
+  pthread_t thread;
+  struct signal_kick job;
+  int queued = 0;
+  const int sndbuf = 16384;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  /* Small send buffer: the queue then holds only a few dozen records, so the
+   * helper can free enough space for a wake-up by reading all but one. */
+  CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) == 0);
+  make_addr(&src, "192.0.2.43", 4343);
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = test_usr1_handler;
+  CHECK(sigemptyset(&sa.sa_mask) == 0);
+  CHECK(sigaction(SIGUSR1, &sa, &old) == 0);
+
+  /* Fill the queue, then block a sender on it. */
+  memset(filler, 0x11, sizeof(filler));
+  for (;;) {
+    errno = 0;
+    if (pxy_udp_send_frame(sv[0], filler, sizeof(filler), MSG_DONTWAIT) == 0) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  len = make_response_frame(frame, &src, "final", 5, 0, 0);
+
+  test_libc_sendmsg = real_sendmsg;
+  real_sendmsg = test_signal_sendmsg;
+  atomic_store(&test_inside_send, 0);
+  test_usr1_seen = 0;
+  memset(&job, 0, sizeof(job));
+  job.target = pthread_self();
+  job.fd = sv[1];
+  job.write = 0;
+  job.len = sizeof(filler);
+  /* Free every record but one: Linux wakes a SEQPACKET sender blocked on a
+   * full queue only once enough queue space has been freed (see the
+   * delayed_io note in the Stage 11.7 section), so a fixed small read count
+   * would deadlock the retried send. */
+  job.records = queued - 1;
+  job.inside = &test_inside_send;
+  CHECK(pthread_create(&thread, NULL, signal_kick_thread, &job) == 0);
+
+  /* The signal interrupts the blocking send; the retry completes after the
+   * reader frees space, and the frame is queued exactly once. */
+  CHECK(pxy_udp_send_frame(sv[0], frame, len, 0) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+  CHECK(test_usr1_seen == 1);
+
+  real_sendmsg = test_libc_sendmsg;
+  unsigned char raw[64];
+  CHECK(real_recv(sv[1], raw, sizeof(raw), 0) == (ssize_t)sizeof(filler));
+  CHECK(memcmp(raw, filler, sizeof(filler)) == 0);
+  CHECK(real_recv(sv[1], raw, sizeof(raw), 0) == (ssize_t)len);
+  CHECK(memcmp(raw, frame, len) == 0); /* one intact record, not split */
+  errno = 0;
+  CHECK(real_recv(sv[1], raw, sizeof(raw), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN); /* queued fillers + exactly one final frame */
+
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+  CHECK(sigaction(SIGUSR1, &old, NULL) == 0);
+}
+
+static void test_oversized_records_skipped(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src;
+  struct pxy_udp_datagram datagram;
+  unsigned char frame[64], buf[32];
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "203.0.113.42", 4200);
+
+  /* A record above UDP_MAX_FRAME is malformed even with a header that looks
+   * valid: it is consumed whole and neither its header nor its payload
+   * reaches the application. Without the internal MSG_TRUNC read the record
+   * would be silently shortened into a plausible frame instead. */
+  size_t over_len = UDP_MAX_FRAME + 1; /* payload above every route limit */
+  unsigned char *over = malloc(over_len);
+  CHECK(over != NULL);
+  memset(over, 0xA5, over_len);
+  over[0] = 0;
+  over[1] = 0;
+  memcpy(over + 2, &src.sin_port, sizeof(src.sin_port));
+  memcpy(over + 4, &src.sin_addr.s_addr, sizeof(src.sin_addr.s_addr));
+  CHECK(real_send(sv[0], over, over_len, 0) == (ssize_t)over_len);
+  size_t len = make_response_frame(frame, &src, "ok", 2, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        2);
+  CHECK(memcmp(buf, "ok\xCC", 3) == 0); /* no 0xA5 filler, no header bytes */
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN); /* the oversized record was consumed, not left queued */
+
+  /* MSG_PEEK: the oversized record is discarded even when the valid frame is
+   * only peeked, so the peek advances to it. */
+  CHECK(real_send(sv[0], over, over_len, 0) == (ssize_t)over_len);
+  len = make_response_frame(frame, &src, "peek", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK, NULL,
+                             NULL) == 4);
+  CHECK(memcmp(buf, "peek\xCC", 5) == 0);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        4);
+  CHECK(memcmp(buf, "peek", 4) == 0);
+
+  /* A record larger than the caller's frame buffer is detected via the true
+   * record length instead of being truncated into a valid-looking frame. A
+   * plain read would shorten the 100-byte record into 32 plausible header
+   * bytes plus payload and hand "hidden" to the application; with the
+   * internal MSG_TRUNC it is skipped and the next valid frame is returned
+   * instead. */
+  unsigned char small[32];
+  unsigned char raw_over[100];
+  memset(raw_over, 0, sizeof(raw_over));
+  memcpy(raw_over + UDP_FRAME_HEADER_SIZE, "hidden", 6);
+  CHECK(real_send(sv[0], raw_over, sizeof(raw_over), 0) ==
+        (ssize_t)sizeof(raw_over));
+  len = make_response_frame(frame, &src, "after", 5, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(small, 0xCC, sizeof(small));
+  CHECK(pxy_udp_recv_frame(sv[1], NULL, small, sizeof(small), MSG_DONTWAIT,
+                           &datagram) == 0);
+  /* The returned datagram is the valid frame, never the oversized record's
+   * header or payload (the kernel's truncated copy of the skipped record is
+   * overwritten by the valid frame in the shim-owned buffer). */
+  CHECK(datagram.payload_len == 5);
+  CHECK(memcmp(small + UDP_FRAME_HEADER_SIZE, "after", 5) == 0);
+  CHECK(small[0] == 0 && small[1] == 0);
+  CHECK(datagram.source.sin_port == src.sin_port);
+  errno = 0;
+  CHECK(pxy_udp_recv_frame(sv[1], NULL, frame, sizeof(frame), MSG_DONTWAIT,
+                           &datagram) == -1);
+  CHECK(IS_EAGAIN); /* the queue held exactly the two records above */
+
+  free(over);
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
 /* ---- Stage 11.7: MSG_PEEK, MSG_TRUNC, MSG_DONTWAIT, zero-length datagrams
  * and short receive buffers, exercised on the shim helpers over a raw
  * SOCK_SEQPACKET socketpair that stands in for the broker endpoint. ---- */
-
-#define IS_EAGAIN (errno == EAGAIN || errno == EWOULDBLOCK)
 
 static long long monotonic_ms(void) {
   struct timespec ts;
@@ -1903,6 +2258,10 @@ int main(void) {
   test_recv_message_address_and_payload();
   test_recv_message_flags_and_short_buffers();
   test_recv_message_malformed_filter_and_eof();
+  test_recv_eintr_retry();
+  test_signal_interrupts_recv();
+  test_signal_interrupts_send();
+  test_oversized_records_skipped();
   test_peek_keeps_datagram_and_source();
   test_trunc_reports_full_length();
   test_dontwait_independent_of_nonblock();
