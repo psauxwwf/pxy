@@ -3423,3 +3423,19 @@ closure, named endpoint counts and the registry. `TestUDPAssociationPartialReply
 uses a real Unix stream and SCM_RIGHTS, injecting a split first write, first
 write error, zero write, failed remainder and short remainder; it checks both
 endpoint ownership and receiver-visible EOF.
+
+## Stage 7.3: association IDs and socket names
+
+Each server allocates monotonically increasing nonzero IDs under its mutex,
+including IDs consumed by failed setups. On reaching the maximum `uint64`, it
+rejects further allocations rather than wrapping and reusing a live or past ID.
+Each endpoint is bound in the Linux abstract Unix namespace as
+`@pxy-u-<server token>-<ID>-a` or `-b`. Distinct tokens separate servers in
+normal operation; a token is not a guarantee of global uniqueness. If tokens
+and IDs collide, the kernel rejects the bind and setup fails without replacing
+the other association; a subsequent attempt uses a new ID.
+
+Concurrent tests issue 64 real `ConnectUDP` requests across two servers, check
+the registered IDs and both actual endpoint names, then close all copies and
+rebind every name to verify release. Separate tests force token collision and
+concurrent ID exhaustion without requiring an external proxy.

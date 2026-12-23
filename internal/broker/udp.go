@@ -132,6 +132,10 @@ func (s *Server) newUDPAssociationWithSocketOps(parent context.Context, ip [4]by
 		}
 	}
 	s.mu.Lock()
+	if s.nextID == ^uint64(0) {
+		s.mu.Unlock()
+		return nil, nil, errors.New("UDP association identifiers exhausted")
+	}
 	s.nextID++
 	id := s.nextID
 	s.mu.Unlock()
