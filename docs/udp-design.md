@@ -3059,3 +3059,38 @@ address in their error text. `internal/broker/diagnostics_test.go` verifies
 normal versus quiet request and datagram logging, destination/proxy content and
 the absence of username, password and payload. No C shim or protocol behavior
 changes; `--debug` wording remains Stage 17.6 scope.
+
+## Stage 6.5: UDP relay `BND.ADDR` policy without hidden DNS
+
+**Decision: relay address parsing never performs DNS. `0.0.0.0` and the
+unspecified IPv6 address `::` fall back to the configured numeric IPv4 proxy
+host; a domain-name relay is an explicit error, and any other IPv6 relay literal
+is an explicit error until IPv6 support exists.** The exact rule lives in
+`udpRelayAddress()` in `internal/chain/chain.go` and is applied after the
+existing `UDP ASSOCIATE` reply validation (`ATYP`/bounds/port handled by Stage
+6.4). `BND.PORT` is always the non-zero relay port from the reply; fallback
+changes only the address, never the port.
+
+| Reply `ATYP` and `BND.ADDR` | Result |
+| --- | --- |
+| `ATYP=1` (IPv4), ordinary literal (for example `127.0.0.1`) | Use that IPv4 address. |
+| `ATYP=1` (IPv4), `0.0.0.0` (unspecified) | Fall back to the configured proxy host `p.Host`. Config validation requires `p.Host` to be numeric IPv4; it is parsed with `net.ParseIP`, never resolved. If a caller supplies a non-numeric fallback host, fail with an explicit “not a numeric IPv4 address” error. |
+| `ATYP=4` (IPv6), `::` (unspecified) | Fall back to the numeric IPv4 proxy host in the same way as `0.0.0.0`. |
+| `ATYP=4` (IPv6), any other address (`::1`, `2001:db8::1`, IPv4-mapped `::ffff:127.0.0.1`, ...) | Explicit “IPv6 address is not supported” error; the relay is not silently rewritten to IPv4 or resolved. |
+| `ATYP=3` (domain name), any name including textual `localhost`, `relay.example`, `0.0.0.0` or `::` | Explicit “hostname is not supported (no DNS lookup)” error. `ATYP=3` is always treated as a hostname, never reclassified as an IPv4/IPv6 literal or wildcard, and no resolver query is issued. |
+| Unsupported `ATYP`, truncated address or invalid literal | Explicit validation error; no DNS lookup and no direct fallback. |
+
+The domain-name policy deliberately rejects rather than resolving locally,
+because resolving a relay hostname in `UDPAssociate()` would introduce an
+unexpected resolver query outside pxy's DNS handling. Supporting hostnames later
+must be a deliberate policy change (for example preserving remote resolution or
+using pxy's resolver), not an incidental `net.LookupHost` side effect. IPv6
+support remains a separate stage; accepting `::` only as an unspecified
+placeholder matches RFC 1928 relay behavior while keeping the configured proxy
+address IPv4.
+
+`internal/chain/chain_test.go` covers this contract offline with a mock SOCKS5
+server: `0.0.0.0` and `::` wildcard fallback to a distinct configured proxy host
+(`127.0.0.2`), domain replies (including `localhost`) fail without resolution,
+non-unspecified IPv6 literals fail explicitly, and invalid literals/fallback
+hosts fail with explicit errors. Verification: `go test ./...`.

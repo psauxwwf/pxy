@@ -473,6 +473,138 @@ func udpAssociateReplyErr(t *testing.T, reply []byte) error {
 	return err
 }
 
+func udpAssociateWithReply(t *testing.T, proxyHost string, reply []byte) (*UDPRelay, error) {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	serverResult := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		defer conn.Close()
+		if err := readExpect(conn, []byte{5, 1, 0}); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := writeAll(conn, []byte{5, 0}); err != nil {
+			serverResult <- err
+			return
+		}
+		req, err := read(conn, 10)
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		if req[0] != 5 || req[1] != 3 || req[2] != 0 || req[3] != 1 {
+			serverResult <- fmt.Errorf("unexpected UDP ASSOCIATE request %v", req)
+			return
+		}
+		serverResult <- writeAll(conn, reply)
+	}()
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{{Type: "socks5", Host: proxyHost, Port: listener.Addr().(*net.TCPAddr).Port}}
+	c.ConnectTimeout = time.Second
+	c.ReadTimeout = time.Second
+	relay, err := UDPAssociate(context.Background(), c, nil)
+	select {
+	case serverErr := <-serverResult:
+		if serverErr != nil {
+			t.Fatal(serverErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mock SOCKS5 server did not finish")
+	}
+	return relay, err
+}
+
+func TestUDPAssociateWildcardRelayFallsBackToProxyHost(t *testing.T) {
+	ipv6Unspecified := append([]byte{5, 0, 0, 4}, net.ParseIP("::").To16()...)
+	ipv6Unspecified = append(ipv6Unspecified, 0x9c, 0x40)
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{"ipv4-unspecified", []byte{5, 0, 0, 1, 0, 0, 0, 0, 0x9c, 0x40}},
+		{"ipv6-unspecified", ipv6Unspecified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 127.0.0.2 differs from the wildcard BND.ADDR so success proves
+			// the configured numeric proxy host was used.
+			relay, err := udpAssociateWithReply(t, "127.0.0.2", tc.reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			relay.Control.Close()
+			if !relay.Server.IP.Equal(net.IPv4(127, 0, 0, 2)) || relay.Server.Port != 40000 {
+				t.Fatalf("unexpected relay address %v", relay.Server)
+			}
+		})
+	}
+}
+
+func TestUDPAssociateRejectsDomainRelayWithoutDNS(t *testing.T) {
+	for _, name := range []string{"localhost", "relay.example", "0.0.0.0", "::"} {
+		reply := append([]byte{5, 0, 0, 3, byte(len(name))}, name...)
+		reply = append(reply, 0x9c, 0x40)
+		t.Run(name, func(t *testing.T) {
+			relay, err := udpAssociateWithReply(t, "127.0.0.1", reply)
+			if err == nil {
+				relay.Control.Close()
+				t.Fatalf("accepted domain relay %q", name)
+			}
+			if !strings.Contains(err.Error(), "hostname") || !strings.Contains(err.Error(), "not supported") {
+				t.Fatalf("got %v, want hostname not supported error", err)
+			}
+		})
+	}
+}
+
+func TestUDPAssociateRejectsIPv6Relay(t *testing.T) {
+	for _, addr := range []string{"2001:db8::1", "::1", "::ffff:127.0.0.1", "::ffff:0.0.0.0"} {
+		reply := append([]byte{5, 0, 0, 4}, net.ParseIP(addr).To16()...)
+		reply = append(reply, 0x9c, 0x40)
+		t.Run(addr, func(t *testing.T) {
+			relay, err := udpAssociateWithReply(t, "127.0.0.1", reply)
+			if err == nil {
+				relay.Control.Close()
+				t.Fatalf("accepted IPv6 relay %q", addr)
+			}
+			if !strings.Contains(err.Error(), "IPv6") || !strings.Contains(err.Error(), "not supported") {
+				t.Fatalf("got %v, want IPv6 not supported error", err)
+			}
+		})
+	}
+}
+
+func TestUDPRelayAddressValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		atyp      byte
+		host      string
+		proxyHost string
+		wantErr   string
+	}{
+		{"invalid-ipv4", 1, "not-an-ip", "127.0.0.1", "IPv4 address is invalid"},
+		{"invalid-ipv6", 4, "not-an-ip", "127.0.0.1", "IPv6 address is invalid"},
+		{"unsupported-atyp", 5, "", "127.0.0.1", "unsupported address type 5"},
+		{"wildcard-invalid-proxy-host", 1, "0.0.0.0", "localhost", "not a numeric IPv4 address"},
+		{"ipv6-wildcard-invalid-proxy-host", 4, "::", "localhost", "not a numeric IPv4 address"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip, err := udpRelayAddress(tc.atyp, tc.host, tc.proxyHost)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got (%v, %v), want error containing %q", ip, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestUDPAssociateRejectsMalformedReply(t *testing.T) {
 	ipv6Reply := append([]byte{5, 0, 0, 4}, net.ParseIP("2001:db8::1").To16()...)
 	ipv6Reply = append(ipv6Reply, 0x9c, 0x40)
@@ -499,8 +631,8 @@ func TestUDPAssociateRejectsMalformedReply(t *testing.T) {
 		{"zero-length-domain", []byte{5, 0, 0, 3, 0, 0x9c, 0x40}, "zero length", nil},
 		{"truncated-port", []byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c}, "address port", io.ErrUnexpectedEOF},
 		{"relay-port-zero", []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}, "port zero", nil},
-		{"ipv6-relay", ipv6Reply, "not IPv4", nil},
-		{"hostname-relay", domainReply, "not IPv4", nil},
+		{"ipv6-relay", ipv6Reply, "IPv6 address is not supported", nil},
+		{"hostname-relay", domainReply, "hostname is not supported", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := udpAssociateReplyErr(t, tc.reply)

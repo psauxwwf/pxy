@@ -251,9 +251,55 @@ func udpAssociateRequest(client *net.UDPAddr) ([]byte, error) {
 	return req, nil
 }
 
+// udpRelayAddress turns the BND.ADDR/BND.PORT address from a UDP ASSOCIATE
+// reply into a literal IPv4 relay address without performing DNS lookups:
+//   - ATYP=1 IPv4: 0.0.0.0 (unspecified) falls back to proxyHost; any other
+//     IPv4 is used as-is.
+//   - ATYP=4 IPv6: only "::" (unspecified) falls back to proxyHost. Other IPv6
+//     literals (including IPv4-mapped addresses) are rejected explicitly until
+//     IPv6 relay support exists.
+//   - ATYP=3 domain name: rejected explicitly instead of resolving it locally,
+//     so a relay reply can never trigger an unexpected DNS query.
+//
+// proxyHost must itself be a numeric IPv4 address (as required by config
+// validation); it is parsed with net.ParseIP and never resolved.
+func udpRelayAddress(atyp byte, host, proxyHost string) (net.IP, error) {
+	fallback := func() (net.IP, error) {
+		ip := net.ParseIP(proxyHost).To4()
+		if ip == nil {
+			return nil, fmt.Errorf("SOCKS5 UDP relay wildcard fallback host is not a numeric IPv4 address: %q", proxyHost)
+		}
+		return ip, nil
+	}
+	switch atyp {
+	case 1:
+		ip := net.ParseIP(host)
+		if ip == nil || ip.To4() == nil {
+			return nil, fmt.Errorf("SOCKS5 UDP relay IPv4 address is invalid: %q", host)
+		}
+		if ip.Equal(net.IPv4zero) {
+			return fallback()
+		}
+		return ip.To4(), nil
+	case 4:
+		if net.ParseIP(host) == nil || host == "" {
+			return nil, fmt.Errorf("SOCKS5 UDP relay IPv6 address is invalid: %q", host)
+		}
+		if host == "::" {
+			return fallback()
+		}
+		return nil, fmt.Errorf("SOCKS5 UDP relay IPv6 address is not supported: %q", host)
+	case 3:
+		return nil, fmt.Errorf("SOCKS5 UDP relay hostname is not supported (no DNS lookup): %q", host)
+	default:
+		return nil, fmt.Errorf("SOCKS5 UDP relay has unsupported address type %d", atyp)
+	}
+}
+
 // UDPAssociate opens a SOCKS5 UDP ASSOCIATE session. Only one SOCKS5 proxy hop
 // can be used: standard UDP ASSOCIATE has no way to traverse HTTP, SOCKS4 or
-// additional TCP-tunnelled proxy hops.
+// additional TCP-tunnelled proxy hops. The relay address follows the no-DNS
+// policy in udpRelayAddress.
 func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*UDPRelay, error) {
 	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
 		return nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
@@ -305,12 +351,9 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	if relayPort == 0 {
 		return nil, fmt.Errorf("SOCKS5 UDP relay has port zero")
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = p.Host
-	}
-	ip := net.ParseIP(host).To4()
-	if ip == nil {
-		return nil, fmt.Errorf("SOCKS5 UDP relay address is not IPv4: %q", host)
+	ip, err := udpRelayAddress(reply[3], host, p.Host)
+	if err != nil {
+		return nil, err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return nil, err
