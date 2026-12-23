@@ -2355,3 +2355,125 @@ The compatibility window is therefore explicit and testable:
 
 Verification: `go test ./...` and the C11 syntax check on `src/libpxy.c`
 (`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c`).
+
+## Stage 5.1: error discovery points
+
+This section inventories **where** UDP errors are discovered; choosing the
+final errno mapping, acknowledgment model and `SO_ERROR` behavior is Stage
+5.2–5.6. The current Go broker/chain code is the source for the broker-side
+rows; the C shim has only the protocol constants and comments so far (no UDP
+hooks), so shim-side rows describe the fixed Stage 3/4/10–11 contract.
+
+The controlling boundary is write success on the Unix `SOCK_SEQPACKET`
+socketpair. Before and at that boundary a covered call can fail synchronously
+(config/launcher, `ConnectUDP`, validation/`UDP ASSOCIATE`, local frame write).
+After a successful frame write there is no v1 per-send reply or error frame
+(Stage 4.6): broker routing, relay/direct send and delivery failures are
+asynchronous datagram losses with diagnostics only. There is never a silent
+direct fallback.
+
+### Before association creation
+
+| Point | Errors detected | Visibility / notes |
+| --- | --- | --- |
+| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), non-IPv4 `host`, port outside 1–65535, invalid credentials; invalid `chain.mode`, non-positive `chain.length`, `random` length > proxy count; invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
+| UDP configuration compatibility (single SOCKS5 proxy) | `http`, `socks4`, `raw`, or multiple proxies are accepted by generic config validation; the UDP-only requirement is **not** rejected here. | Detected only when a proxied destination is validated/sent: non-zero-default `ConnectUDP`, synchronous `connect(IPv4)` validation, or broker-side first proxied datagram (current `ensureRelay` alone). |
+| Launcher broker startup / `PXY_SOCKET` | Broker child fails to start or never reports ready (`broker failed to start` / timeout); listener decode/setup errors. In the shim, `PXY_SOCKET` missing or path too long for `sun_path` makes `rpc()` return `ECONNREFUSED`; Unix control `socket()`/`fcntl()`/`connect()` errors keep their system errno (for example missing socket `ENOENT`, refused `ECONNREFUSED`). | Launcher failure is synchronous before exec. Shim RPC failure is synchronous in the covered `socket()`/validation call that performs the RPC; no native UDP fd is returned or used. |
+| Shim local `socket(AF_INET, SOCK_DGRAM, ...)` before activation | Native socket creation fails (`EMFILE`, `ENFILE`, `ENOMEM`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`, ...); later fd-swap/flag restoration failure rolls back by closing native/received fds. | Returned synchronously by covered `socket()` with no socket installed (Stage 3.4). |
+| `ConnectUDP` request validity | Fixed 264-byte envelope: short request/EOF gives no reply (shim sees EOF/`ECONNRESET`); `version != 1` or unknown opcode gives status `Failed` with no fd and a broker log unless `quiet`. `ConnectUDP` has no hostname/length field; `port == 0` with non-zero IPv4 is ignored by contract (non-canonical, not an error). | Rejected by broker `handle()` before `newUDPAssociation`; shim treats any non-`OK` as failed activation, never direct fallback. |
+
+### During activation / `ConnectUDP` and initial `UDP ASSOCIATE`
+
+Zero-default early activation (`ConnectUDP` with `port = 0`, `IPv4 = 0`) can
+fail only on control RPC/association-setup errors; it performs no routing,
+proxy-configuration or `UDP ASSOCIATE` check (Stage 4.2). The validation and
+relay rows below are synchronous at `ConnectUDP` only for the optional non-zero
+initial default; in the chosen early-activation flow they move to synchronous
+`connect(IPv4)` validation or to the broker's first proxied datagram.
+
+| Point | Errors detected | Visibility / notes |
+| --- | --- | --- |
+| Control RPC and reply handoff (`rpc()`, broker `handle()`) | Broker socket connect refusal/missing socket; request write/read failure, EOF before reply (`ECONNRESET`); truncated reply, `MSG_TRUNC`/`MSG_CTRUNC` (`EPROTO`); malformed cmsg or missing `OK` descriptor (`ECONNREFUSED` currently); extra descriptors closed. Broker request-read deadline (5 s) or request-context timeout; broker shutdown cancels/closes the control connection. | RPC failure fails the covered activation/validation call synchronously. Broker processing errors normally return status `Failed` with no fd (logged unless `quiet`); if the reply cannot be written the shim sees RPC EOF/timeout instead. |
+| Association setup in `newUDPAssociation()` / `handle()` | `syscall.Socketpair(AF_UNIX, SOCK_SEQPACKET)` failure; abstract socket name `bind()` failure; `os.NewFile`/`net.FileConn`/`*net.UnixConn` type failure; `WriteMsgUnix` reply failure closes the newly created association; server shutdown while handling. | Any returned error becomes `Failed` with no fd; cleanup closes both socketpair fds and any `os.File`. No association is registered or visible to the shim. |
+| Default-destination validation (non-zero `ConnectUDP` port) | `Server.destination()` failure: unknown synthetic DNS address when `ProxyDNS` is enabled and address is in `RemoteSubnet`; rewritten target port equals 0; proxied destination with anything other than exactly one `socks5` proxy. | Checked before/around association creation; result is `Failed` with no fd and no registered association. Direct destinations need routing validation only, no proxy handshake. |
+| Initial relay setup (`ensureRelay()` for a proxied non-zero default) | `net.ListenUDP("udp4", ...)` failure; unsupported proxy configuration re-check; `chain.UDPAssociate()` failure (below). | Failure cleans up the new association/relay socket, returns `Failed` with no fd. Once `relay` and `relayUDP` exist, `readRelay` starts and the relay is stored on the association. |
+
+`chain.UDPAssociate()` performs the SOCKS5 TCP control connection and
+`UDP ASSOCIATE` handshake. All of the following are detected synchronously by
+this call and therefore become a `Failed` `ConnectUDP` reply (non-zero initial
+default) or a logged/dropped first proxied send in the early-activation path:
+
+- Proxy configuration is not exactly one `socks5` proxy.
+- TCP dial to `proxy.host:proxy.port` fails: refused/unreachable, no route,
+  `ConnectTimeout`, canceled request context, or server shutdown (dial context).
+- Socket deadline setup fails (`SetDeadline`); all handshake reads/writes then
+  run under `ReadTimeout` and are also interrupted when the context is canceled
+  (`AfterFunc` closes the control connection).
+- SOCKS5 method negotiation errors: write/read EOF or timeout, wrong version,
+  rejected/unsupported method, unexpected username/password method when no
+  credentials are configured, authentication reply version/status failure,
+  write failure, truncated reply.
+- `UDP ASSOCIATE` request write failure; reply read EOF/timeout/short read;
+  reply `VER != 5`, non-zero `REP` (denied), non-zero `RSV`
+  (`SOCKS5 UDP ASSOCIATE denied`).
+- Bad relay address response: invalid `ATYP`, truncated IPv4/IPv6/domain
+  address or port, empty/`0.0.0.0`/`::` address (substituted with configured
+  proxy host), relay port `0`, or a relay host that is not IPv4 (hostname or
+  IPv6 is rejected explicitly; no DNS lookup is performed).
+- Clearing the temporary deadline fails; on any failure the control TCP
+  connection is closed and the temporary context hook is stopped. On success
+  the TCP control connection stays open and is returned with `UDPRelay`.
+
+### First proxied datagram / direct routing and frame write
+
+After zero-default `socket()` activation the association already exists, so
+these errors occur after association creation. They are synchronous only if a
+shim-side check or the Stage 2.2 `connect(IPv4)` validation RPC catches them;
+in the broker's asynchronous `readApp()` path they are logged (`Server.log`,
+suppressed by `quiet`) and the datagram is dropped.
+
+| Point | Errors detected | Visibility / notes |
+| --- | --- | --- |
+| Shim payload/frame size before write | Application payload > 65 507 bytes (IPC frame > 65 515) is rejected before writing the socketpair. | Synchronous `EMSGSIZE` from the covered send call (Stage 4.5/11.1). Per-route SOCKS5 limits (65 497 for IPv4, `65500-N` for domain length `N`) depend on broker destination mapping. |
+| Local socketpair frame write | `EMSGSIZE` (record exceeds local `SOCK_SEQPACKET` buffer), `EAGAIN`/`EWOULDBLOCK` (nonblocking/send-buffer full), `EPIPE`/`ECONNRESET` (broker endpoint closed/association dead), `ENOBUFS`/`ENOMEM`; other write errno. | Returned synchronously by the covered send call (`MSG_NOSIGNAL` prevents `SIGPIPE`). Success means only that the complete frame was queued, not that the broker routed or sent it. |
+| Application → broker frame validation in `readApp()` | Record shorter than 8 bytes; non-zero reserved byte; unknown flag bits; explicit `udpFlagDest` with port `0`; `flags == 0` when the association has no valid default. | Dropped silently (no broker log, no reply, association stays open); caller already saw local write success. |
+| Destination/routing in `readApp()` | `destination()` error (unknown synthetic DNS address), or target port becomes `0` after rewrite. | Logged unless `quiet`, frame dropped. No synchronous errno to the application. |
+| Direct route (`sendDirect()`) | Direct host is not IPv4; payload > 65 507 (`EMSGSIZE`); lazy `net.ListenUDP("udp4", ...)` failure on first direct datagram; `WriteToUDP` error (`ENETUNREACH`, `EHOSTUNREACH`, `EACCES`, `EMSGSIZE`, ...). | Logged unless `quiet`, datagram dropped. Direct socket is created only on the first direct datagram after socket activation; a failed creation leaves `directUDP == nil` and retries on a later direct datagram. |
+| Proxied encode and relay setup (`sendProxied()`) | Empty hostname or length > 255; payload + SOCKS5 header > 65 507 (`EMSGSIZE`); `ensureRelay()` after socket creation fails with unsupported proxy config, relay `ListenUDP` failure, or any `chain.UDPAssociate()` error listed above; final `WriteToUDP` to the relay fails. | Logged unless `quiet`, datagram dropped. If `ensureRelay` fails, `relay` stays nil and a later proxied datagram retries; if a relay already exists it is reused without re-probing, even if its control/relay is dead. |
+
+In the Stage 2.2 synchronous `connect(IPv4)` validation flow, destination,
+unsupported-configuration and initial `ensureRelay`/`UDP ASSOCIATE` failures
+for the candidate are instead observed synchronously at `connect()` (with the
+old peer/relay left unchanged and no direct fallback). The current scaffold has
+no separate connect-update RPC; its broker-side `readApp()` path is the
+asynchronous behavior above.
+
+### After asynchronous send
+
+Once the socketpair write returns success, there is no v1 acknowledgment or
+error frame (Stage 4.6 reserves `udpFlagError = 2` for a future format only).
+The following are discoverable only asynchronously, normally as broker stderr
+diagnostics unless `quiet`, or not at all:
+
+| Error source | Discovery / current behavior |
+| --- | --- |
+| SOCKS5 relay acceptance/delivery | The broker's `WriteToUDP` success only queues a datagram to the relay. Relay drops, proxy-side routing/filtering failures, timeouts, ICMP errors and remote/application loss are not reported back to broker or shim (UDP is lossy). No delivery confirmation is promised. |
+| SOCKS5 relay local send errors | `sendProxied()` returns `WriteToUDP` errno; `readApp()` logs it and drops the datagram. No error frame or synchronous errno reaches the sender. |
+| Direct UDP send errors | `sendDirect()` returns encode/size/socket/`WriteToUDP` errno; `readApp()` logs and drops. Later datagrams continue to use the same direct socket unless association closes. |
+| `readApp()` loop errors | `a.app.Read` error/EOF ends `readApp()`; deferred `a.close()` cancels the association context, closes relay control/UDP and direct UDP, removes the association, and causes application-side EOF/`EPIPE` on subsequent I/O. Malformed frames and silent validation drops do not close the association. No error is logged for a plain read-loop exit. |
+| Relay response loop (`readRelay()`) | `ReadFromUDP` error currently returns silently (no log, no close), so replies simply stop while the stored relay remains non-nil. Malformed SOCKS5 reply (`parseSOCKS5UDP` fails) is dropped silently. Unknown/synthetic hostname mapping in `responseIP()` falls back to `0.0.0.0` rather than an error. |
+| Direct response loop (`readDirect()`) | `ReadFromUDP` error returns silently; non-IPv4 source is dropped; otherwise response is framed to the app. |
+| Response delivery to application | `writeResponse()` `a.app.Write` failure closes the association. The application sees socketpair EOF/HUP (read) or `EPIPE`/`ECONNRESET` (later write), not an errno for the original send. Frames rejected by the shim parser are Stage 11.9 scope. |
+| Relay TCP control failure | No control EOF/error watcher exists in the current scaffold (Stage 6.7/6.8); a dropped proxy control connection is not detected until relay/send behavior or a later policy check. There is no automatic re-associate/recreate in Stage 5.1. |
+| Final errno/`SO_ERROR` | Currently logs only and datagram loss; any future `SO_ERROR`/error-frame behavior is Stage 5.2/5.5, per-socket-object and not per-send, and never a direct fallback. |
+
+### Broker down / association death
+
+| Situation | Detection and behavior |
+| --- | --- |
+| Broker unavailable at covered `socket()` activation | `ConnectUDP` RPC fails synchronously; `socket()` returns `-1`, no fd/association, no native UDP fallback (missing/too-long `PXY_SOCKET` currently yields `ECONNREFUSED`). |
+| Broker process dies or `Serve()` shuts down after `socket()` succeeded | `Serve()` closes active associations (`closeUDPAssociations`), closing the broker-side endpoint, relay control/UDP and direct sockets; process death closes the kernel socketpair peer. The application endpoint becomes readable with EOF/HUP (`recv` returns 0); later sends get `EPIPE`/`ECONNRESET` with `MSG_NOSIGNAL`. No automatic association recreation yet; Stage 6.8 defines error versus bounded recovery. |
+| Broker unavailable at a later control RPC | A covered `connect(IPv4)` validation RPC fails synchronously at that call and leaves the previous peer/association unchanged. Local-only `bind()` and `connect(AF_UNSPEC)` do not need the broker and still succeed (2.3/2.4); the failure then surfaces on the next proxied `connect()`/send. |
+| Last application endpoint closed | Broker `readApp()` sees EOF and calls `close()` (`closeOnce`), cancels context, closes relay control/relayUDP/directUDP, and removes the association. Application `close()` returns 0; broker teardown is asynchronous and not reported as a data error. |
+| `ConnectUDP` reply `WriteMsgUnix` failure | Broker closes the just-created association (`handle()`), so no registered association or leaked relay remains; shim treats the RPC as failed with no direct fallback. |
+| Association partial failure / relay or direct loop exit | No fallback to a fresh native socket or alternate route; the association remains until `close()`/broker shutdown or the Stage 6.8/7 recovery and cleanup policy is implemented. |
