@@ -2726,3 +2726,84 @@ datagram reaching the destination directly. The existing TCP
 `TestMissingBrokerFailsClosed` is the model for the fail-closed negative
 control; no failing UDP integration test is added in Stage 5.3 because the UDP
 hooks do not exist yet.
+
+## Stage 5.4: SOCKS5 refusal and unsupported configuration visibility
+
+**Decision: SOCKS5 refusals and unsupported proxy configurations are reported
+synchronously by `connect(IPv4)` only when the connected candidate requires a
+proxied route; for an unconnected socket's first proxied datagram the error is
+asynchronous (datagram loss and broker diagnostics), with no promise of a
+synchronous errno.** A direct route is a deliberate routing decision that works
+without a UDP-capable SOCKS5 proxy. There is never a direct fallback after a
+proxy/configuration failure.
+
+### What "unsupported configuration" applies to
+
+UDP proxying requires exactly one `socks5` proxy (`http`, `socks4`, `raw` or
+multiple proxies are unsupported for proxied UDP; Stage 1). The check applies
+only when a datagram's destination is actually proxied:
+
+- A destination that `Server.destination()` routes **direct** (`localnet`,
+  `localname`, a literal address routed by `LocalIP`, or `DNAT` to a direct
+  address) uses the broker's direct UDP socket and needs no SOCKS5 config,
+  handshake or relay. It succeeds even when the configured proxy type/chain
+  would be unsupported for a proxied destination. This is a normal direct
+  route, not a fallback.
+- A destination that `destination()` routes through the proxy requires exactly
+  one `socks5` proxy. Unsupported config, TCP dial failure/timeout, rejected
+  method, authentication failure, `UDP ASSOCIATE` denial (`REP != 0`), invalid
+  relay address/port, relay `ListenUDP` failure or context cancellation are all
+  detected inside `ensureRelay()` / `chain.UDPAssociate()`.
+- A synthetic-DNS address returned by pxy is proxied even if the real host is
+  local; direct bypass requires a matching routing rule, not the synthetic
+  address alone (Stage 8).
+
+### Detection points by socket scenario
+
+| Scenario | Where unsupported config / SOCKS5 refusal is detected | Visible to the application |
+| --- | --- | --- |
+| Covered `socket(AF_INET, SOCK_DGRAM, ...)` early activation (`ConnectUDP` with zero port/IPv4) | Not checked. `newUDPAssociation()` performs no `destination()`, no proxy-configuration check and no `ensureRelay()`/`UDP ASSOCIATE` when `hasDefault == false`. Association creation succeeds even with `http`/`socks4`/`raw`/multiple proxies or a dead/denying proxy. | `socket()` succeeds once the broker association exists; unsupported config is not a socket-creation error. |
+| Optional non-zero-default `ConnectUDP` form (not used by early activation) | Checked during `newUDPAssociation()`: a proxied initial default rejects unsupported config and runs `ensureRelay()` before returning `OK`; a direct initial default needs routing validation only. | Synchronous `Failed` reply (no fd, no association) for a proxied candidate; not used in the chosen early-activation `socket()` flow. |
+| Connected UDP: `connect(IPv4)` to a proxied candidate | Stage 2.2 synchronous validation exchange validates routing and the single-`socks5` requirement, then calls `ensureRelay()`/`UDP ASSOCIATE` before committing the peer. | Synchronous `connect()` error before returning: a `Failed` reply maps to `ECONNREFUSED` per Stage 5.3, while RPC/transport failures use the Stage 5.3 matrix. The old peer, state and any live relay remain unchanged; no direct fallback. |
+| Connected UDP: `connect(IPv4)` to a direct candidate | Routing validation only; no proxy configuration check and no `UDP ASSOCIATE`. | `connect()` succeeds even with an unsupported proxy configuration; the direct route works normally. |
+| Connected UDP: later `send`/`write`/`sendto` to the committed proxied peer after a successful `connect(IPv4)` | No per-send re-probe; the live relay is reused. A relay/control failure after connect is not rediscovered synchronously per send (Stage 6.7/6.8 policy applies). | Usually asynchronous loss/diagnostics or association EOF/reset; no new config/associate check is promised per send. |
+| Connected UDP: temporary `sendto`/`sendmsg` override to another destination (2.7) | If the override is proxied and no live relay exists yet (for example the connected peer was direct under unsupported config), the broker detects it in `readApp()` -> `sendProxied()` -> `ensureRelay()` after the frame write. If a live relay already exists it is reused. | Asynchronous for the override datagram: local frame write returns the payload length, then the broker logs and drops the datagram; no synchronous error for that datagram. |
+| Unconnected UDP: first `sendto`/`sendmsg` to a proxied destination | The shim writes the frame with `udpFlagDest`; the broker's `readApp()` routes it, and `sendProxied()`/`ensureRelay()` detects unsupported config, dial/auth failure or `UDP ASSOCIATE` refusal **after** the frame write. If `ensureRelay()` fails, `relay` stays nil and a later proxied datagram retries it. | No synchronous error is promised. The send returns the user payload length after local frame acceptance; broker then logs a warning unless `quiet` and drops the datagram (no v1 error frame or per-send errno). `recv*` blocks, times out, returns `EAGAIN`/`EWOULDBLOCK`, or shows no readiness as for an ordinary lost datagram. No direct fallback. |
+| Unconnected UDP: send to a direct destination under unsupported config | `sendDirect()` creates/uses the broker's direct UDP socket; no proxy config or `UDP ASSOCIATE` is consulted. | Datagram is sent directly according to routing; no proxy error occurs even with `http`/`socks4`/`raw`/multiple proxies. |
+
+The broker's current `newUDPAssociation()` matches this split: it checks the
+proxy configuration only in the `hasDefault` branch (`port != 0`) and in
+`ensureRelay()`, which is invoked from `readApp()`/`sendProxied()` for the
+first proxied datagram of a zero-default association. The chosen early
+activation always uses the zero-default form, so `socket()` cannot reject an
+unsupported proxy configuration.
+
+### Current scaffold and connect validation exchange
+
+The Stage 2.2/5.2/5.3 contract requires connected `connect(IPv4)` validation
+to be synchronous through the control exchange. The current scaffold has no
+separate connect-update RPC, so its broker-side `readApp()` path alone ensures
+the relay on the first frame (Stage 5.1). Until that validation exchange is
+wired (protocol/Stage 10–11 work), an actual connected socket behaves like
+the asynchronous first-send row for relay setup; `connect()` is not allowed to
+promise a synchronous config/SOCKS5 error that the broker can only discover
+after the frame is queued. Once the validation exchange exists, proxied connected
+`connect(IPv4)` reports config/`UDP ASSOCIATE` failures synchronously per the
+table above, while unconnected sends and later relay failures remain
+asynchronous.
+
+### No synchronous promise for broker-discovered errors
+
+After a successful local frame write there is no v1 broker acknowledgment or
+error frame (Stage 4.6/5.2). Therefore unsupported-configuration, auth,
+associate-denial or relay failures that the broker detects only when processing
+an unconnected send (or a temporary explicit destination) are datagram losses
+with optional diagnostics, never a synchronous `sendto` errno and never a
+direct fallback. Conversely, if a direct routing rule applies, lack of SOCKS5
+UDP support is irrelevant for that destination and the direct path may succeed.
+
+Planned verification is Stage 16.4 (unsupported chain, dead proxy, auth and
+`UDP ASSOCIATE` denial, no direct bypass on covered proxied paths) and Stage
+15.9 (proxy off with no bypass rule: destination receives nothing). No failing
+UDP integration test is added in Stage 5.4 because the UDP hooks do not exist
+yet.
