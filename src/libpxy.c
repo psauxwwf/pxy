@@ -18,7 +18,15 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { MESSAGE_SIZE = 264, OP_CONNECT = 1, OP_RESOLVE = 2, OP_REVERSE = 3 };
+/* Protocol v1: fixed 264-byte messages, network byte order for fixed fields. */
+enum {
+  PROTOCOL_VERSION = 1,
+  MESSAGE_SIZE = 264,
+  OP_CONNECT = 1,
+  OP_RESOLVE = 2,
+  OP_REVERSE = 3,
+  OP_CONNECT_UDP = 4
+};
 enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
@@ -52,7 +60,7 @@ static void initialize(void) {
 static void request(unsigned char *req, int op, const void *ip,
                     unsigned short port) {
   memset(req, 0, MESSAGE_SIZE);
-  req[0] = 1;
+  req[0] = PROTOCOL_VERSION;
   req[1] = (unsigned char)op;
   memcpy(req + 2, &port, 2);
   if (ip)

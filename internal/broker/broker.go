@@ -1,6 +1,7 @@
 // Package broker owns configuration and DNS state outside the injected process.
-// Protocol v1 uses fixed 264-byte messages; only successful Connect replies carry
-// an SCM_RIGHTS descriptor. Integers use network byte order.
+// Protocol v1 uses fixed 264-byte messages; only successful Connect and
+// ConnectUDP replies carry an SCM_RIGHTS descriptor. Integers use network byte
+// order.
 package broker
 
 import (
@@ -24,6 +25,9 @@ import (
 )
 
 const (
+	// Version is the protocol version in byte 0 of every request.
+	Version = 1
+
 	// MessageSize is the fixed size of protocol v1 requests and replies in bytes.
 	MessageSize = 264
 
@@ -203,7 +207,7 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 		return
 	}
 	reply[3] = Failed
-	if req[0] != 1 {
+	if req[0] != Version {
 		conn.Write(reply[:])
 		return
 	}

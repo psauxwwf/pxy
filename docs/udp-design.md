@@ -1600,3 +1600,97 @@ repository.
   replacement (socket-identity emulation, `/proc` visibility, `exec`
   inheritance, hidden bind reservation) are documented and covered by the
   Stage 2 contract (3.6).
+
+## Stage 4.1: shim ↔ broker protocol v1 wire contract
+
+This section records the verified baseline shared by `internal/broker/broker.go`
+and `src/libpxy.c` before the UDP hooks are added. The protocol version is `1`,
+every request and reply is a fixed `264`-byte message, and the request opcodes
+are `Connect = 1`, `Resolve = 2`, `Reverse = 3`, `ConnectUDP = 4`. All fixed
+integer fields and status values use network byte order (big-endian). The C shim
+now declares `PROTOCOL_VERSION = 1` and `OP_CONNECT_UDP = 4` alongside the
+existing constants; no UDP hook is implemented yet.
+
+### Request layout (shim → broker, 264 bytes)
+
+| Offset | Size | Field | Encoding / meaning |
+| --- | --- | --- | --- |
+| 0 | 1 | version | Must be `1` (`PROTOCOL_VERSION`/`Version`). Any other value gets status `Failed` with no descriptor. |
+| 1 | 1 | opcode | `1` Connect, `2` Resolve, `3` Reverse, `4` ConnectUDP. Unknown opcodes get status `Failed`. |
+| 2 | 2 | port | Unsigned 16-bit network byte order (`sin_port` copied directly); port `0` means no default destination for `ConnectUDP`. |
+| 4 | 4 | IPv4 | 4 address bytes in network byte order (`sin_addr` copied directly); zero for `Resolve`. |
+| 8 | 256 | name | Zero-padded, NUL-terminated hostname for `Resolve` (shim permits up to 253 characters; broker stops at the first NUL); zero/unused for other opcodes. |
+
+`request()` zero-fills the whole message, copies `sin_port`/`sin_addr` bytes
+directly (the `sockaddr_in` fields are already network byte order) and writes
+version `1` and the opcode. The broker reads the port with
+`binary.BigEndian.Uint16(req[2:4])` and the address from `req[4:8]`.
+
+### Reply layout (broker → shim, 264 bytes)
+
+| Offset | Size | Field | Encoding / meaning |
+| --- | --- | --- | --- |
+| 0 | 4 | status | Unsigned 32-bit network byte order: `OK = 0`, `Direct = 1`, `Failed = 2`. The broker zero-initializes the reply and writes the value into byte `3` for `Connect`/`Reverse`/unknown opcodes (or as a full big-endian `uint32` for `Resolve`), which is identical for values `0..2`. The shim reads it with `ntohl()` in `status()`. |
+| 4 | 4 | IPv4 | Network byte order: resolved address for `Resolve`, rewritten direct destination address for `Connect` with status `Direct`, zero otherwise. |
+| 8 | 2 | port | Network byte order: rewritten direct destination port for `Connect` with status `Direct` (bytes `8..9`); zero otherwise. |
+| 8 | 256 | name | For `Reverse`, NUL-terminated reverse hostname (up to 255 bytes; the shim copies 256 bytes and forces the last byte to zero). Zero for other opcodes. |
+
+The shim copies the `Direct` reply IPv4 and port bytes directly into the target
+`sockaddr_in` (`sin_addr` at reply offset 4, `sin_port` at offset 8), matching
+the broker's `copy(reply[4:8], ...)` and `binary.BigEndian.PutUint16(reply[8:10], ...)`.
+
+### Opcode compatibility
+
+| Opcode | Request fields | Reply on `OK` | Reply on `Direct` | Reply on `Failed` | Descriptor |
+| --- | --- | --- | --- | --- | --- |
+| `Connect` (`1`) | `port` + `IPv4` target | status `0` + connected socket fd | status `1` + rewritten IPv4/port, no fd | status `2`, no fd | `SCM_RIGHTS` only on `OK` |
+| `Resolve` (`2`) | `name` at offset 8 | status `0` + IPv4 | status `1` + zero IPv4 | status `2`, no fd | none |
+| `Reverse` (`3`) | `IPv4` at offset 4 | status `0` + name at offset 8 | status `1` + name at offset 8 | status `2`, no fd | none |
+| `ConnectUDP` (`4`) | Same envelope; current scaffold treats non-zero `port` as an optional default destination and zero `port` as none | status `0` + association endpoint fd | not produced | status `2`, no fd | `SCM_RIGHTS` only on `OK` |
+
+`ConnectUDP` is additive: it reuses the same version, size, field offsets and
+endianness, and its response carries only the status plus the broker-created
+Unix `SOCK_SEQPACKET` endpoint fd. The 8-byte frame header on that socketpair
+(`[flags:1, reserved:1, port:2 BE, IPv4:4] + payload`, `udpFlagDest`) is a
+separate contract finalized in 4.4–4.5.
+
+### `SCM_RIGHTS` and control-connection behavior
+
+- The shim uses one Unix `SOCK_STREAM` control connection per RPC (`rpc()`):
+  no shared connection state or locks across calls, so `fork` is safe. It sends
+  the full 264-byte request and loops until all 264 reply bytes are received.
+- The broker sends `reply[0:264]` with `WriteMsgUnix` and
+  `syscall.UnixRights(fd)` only when `file != nil`, i.e. a successful proxied
+  `Connect` (`OK`) or successful `ConnectUDP` (`OK`). The broker closes its
+  duplicate after sending; if sending fails for `ConnectUDP`, it closes the new
+  association. `Direct` connects, `Resolve`, `Reverse` and all failures carry no
+  descriptor.
+- The shim receives with `recvmsg()` and `MSG_CMSG_CLOEXEC`, accepting up to
+  `CMSG_SPACE(sizeof(int) * 8)`. It keeps the first received `SCM_RIGHTS` fd,
+  closes any extras, sets `FD_CLOEXEC` with `fcntl()`, and closes the kept fd on
+  any later error. `MSG_CTRUNC`/`MSG_TRUNC` produce `EPROTO`. A missing fd on
+  `Connect` failure or unwritable reply makes the call fail (currently
+  `ECONNREFUSED`), never falling back to direct networking.
+- No reply carries a version byte: version mismatch is detected only by the
+  broker (`req[0] != 1`), which returns the all-zero 264-byte reply with status
+  `Failed` and no fd. An old broker receiving `ConnectUDP` (opcode `4`) also
+  leaves the default `Failed` status and sends no fd.
+
+### Verification result and discrepancies
+
+TCP `Connect`, DNS `Resolve` and reverse `Reverse` request/reply layouts,
+endianness, status values and `SCM_RIGHTS` behavior are mutually compatible and
+unchanged; `ConnectUDP = 4` only extends the opcode space. Two documentation /
+constant discrepancies were found and corrected without behavior changes:
+
+1. The package comment in `internal/broker/broker.go` said only successful
+   `Connect` replies carry an `SCM_RIGHTS` descriptor; successful `ConnectUDP`
+   replies do as well. The comment now states `Connect` and `ConnectUDP`.
+2. `src/libpxy.c` lacked an explicit protocol-version constant and
+   `OP_CONNECT_UDP`; it now declares `PROTOCOL_VERSION = 1` and
+   `OP_CONNECT_UDP = 4`, with `request()` using `PROTOCOL_VERSION` instead of a
+   literal. These are non-behavioral and must stay in sync with
+   `internal/broker/broker.go`.
+
+No byte-order, size, opcode or status mismatch was found. Verified with
+`go test ./...` and the C11 syntax check on `src/libpxy.c`.
