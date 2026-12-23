@@ -59,7 +59,13 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * frame with headroom; UDP_MAX_DATAGRAM = 65536 is a read/allocation ceiling,
  * not a promised payload limit. Request version != 1 gets a Failed reply with
  * no fd; malformed control replies fail the RPC without direct fallback (see
- * docs/udp-design.md Stage 4.3/4.5). No UDP hooks use these yet. */
+ * docs/udp-design.md Stage 4.3/4.5). ConnectUDP (opcode 4) is additive in
+ * protocol v1: old shims using only Connect/Resolve/Reverse work with a new
+ * broker, while an old broker replies Failed with no fd to ConnectUDP, which
+ * the shim must treat as an activation failure (never direct fallback). New
+ * brokers log an unsupported version or unknown opcode unless quiet; do not
+ * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
+ * window. No UDP hooks use these yet. */
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,

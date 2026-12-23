@@ -25,7 +25,8 @@ import (
 )
 
 const (
-	// Version is the protocol version in byte 0 of every request.
+	// Version is the protocol version in byte 0 of every request. ConnectUDP
+	// was added without bumping it; other versions get Failed.
 	Version = 1
 
 	// MessageSize is the fixed size of protocol v1 requests and replies in bytes.
@@ -208,6 +209,7 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 	}
 	reply[3] = Failed
 	if req[0] != Version {
+		s.log(fmt.Errorf("unsupported protocol version %d (want %d)", req[0], Version))
 		conn.Write(reply[:])
 		return
 	}
@@ -280,6 +282,8 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 		if err == nil {
 			reply[3] = OK
 		}
+	default:
+		err = fmt.Errorf("unknown opcode %d", req[1])
 	}
 	s.log(err)
 	if file != nil {

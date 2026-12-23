@@ -2225,3 +2225,133 @@ The C and Go constants/comments were updated identically (no behavior change:
 exists yet). Verification: `go test ./...` and the C11 syntax check on
 `src/libpxy.c` (`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only
 src/libpxy.c`).
+
+## Stage 4.7: compatibility with installed `libpxy.so.4` and older brokers
+
+**Decision: `ConnectUDP` is additive within protocol v1, so no version bump is
+needed now.** The protocol version remains `1`, `MessageSize` remains `264`, and
+the existing `Connect` (`1`), `Resolve` (`2`) and `Reverse` (`3`) request/reply
+layouts, status values and `SCM_RIGHTS` rules are unchanged. `ConnectUDP` (`4`)
+only extends the opcode space, and the 8-byte association frame header exists
+only on the socketpair returned by `ConnectUDP`, so an older shim never sees it.
+The shared-library name `libpxy.so.4` is the ABI soname, not the wire-protocol
+version; the wire contract version is `Version`/`PROTOCOL_VERSION = 1`.
+
+### Compatibility matrix
+
+| Pairing | Wire behavior | Result |
+| --- | --- | --- |
+| New broker + old installed `libpxy.so.4` | Old shim sends only version `1` `Connect`/`Resolve`/`Reverse` (`1..3`), all 264 bytes. New broker handles those cases exactly as before: same replies, same statuses, same `SCM_RIGHTS` only on proxied `Connect` `OK`. | Fully compatible for existing TCP/DNS/control behavior. The old shim never sends `ConnectUDP`, so UDP interception remains whatever the old library provided (none before UDP hooks). |
+| New shim + old broker | New shim uses the same v1 envelope for ordinary operations. For UDP it sends `ConnectUDP` (opcode `4`). An old v1 broker accepts version `1`, reaches its unknown-opcode path and returns the zero-filled 264-byte reply with status `Failed` (`2`) in byte 3 and no descriptor. | Ordinary operations remain compatible. `ConnectUDP` activation fails explicitly on the shim side; no direct/native UDP fallback. UDP requires updating the broker, not silently degrading. |
+| New shim + new broker | Both use v1, including `ConnectUDP` and the Stage 4.4–4.6 frame contract. | Full Stage 4 contract. |
+
+### Old installed `libpxy.so.4` with a new broker
+
+The old shim's `request()` writes version `1`, its existing opcodes and the
+same network-byte-order fields. The new broker's version check
+(`req[0] == Version`) and `Connect`/`Resolve`/`Reverse` branches were not
+changed by the UDP work. Reply layout, status byte ordering, descriptor handoff
+(`WriteMsgUnix` + `SCM_RIGHTS` for proxied `Connect` `OK` only) and error
+handling are unchanged, and `ConnectUDP` state is never touched by those calls.
+Therefore an already installed old shim continues to work against a new broker
+without reinstall or version negotiation.
+
+### New shim with an old broker: explicit detection and failure
+
+An older broker from the v1 baseline knows only opcodes `1..3`. It has no
+`ConnectUDP` branch; after the version check it leaves the default `Failed`
+status in byte 3, sends no descriptor, and closes the control connection. The
+new shim observes a complete 264-byte `Failed` reply with no fd.
+
+- `socket(AF_INET, SOCK_DGRAM, ...)` activation fails closed: it returns `-1`
+  (no application socket/fd is left using a native UDP socket).
+- `connect(IPv4)` activation/validation fails at that call (`-1`) and does not
+  silently replace or bypass the association.
+- The existing errno mapping applies: a `Failed` status or an `OK` reply missing
+  its required fd is `ECONNREFUSED`; a malformed/truncated reply or
+  `MSG_TRUNC`/`MSG_CTRUNC` ancillary-data error is `EPROTO`; a control EOF is
+  currently `ECONNRESET` (final errno matrix is Stage 5). Any unexpected fd on a
+  non-`OK` reply is closed.
+- There is **no** fallback to the original native/direct UDP socket, no second
+  probe with a different opcode, and no reinterpretation of `Failed` as success.
+
+Because the v1 reply has no version or reason field, the shim cannot know
+whether `Failed` came from an unknown opcode, a version mismatch or a genuine
+broker-side failure; it only knows the `ConnectUDP` operation failed. That
+ambiguity is why the error is surfaced at the covered call with no silent
+fallback. An old broker cannot emit new diagnostics; a new broker provides them
+(see below). Any future human-readable shim diagnostic must describe the
+failure as a failed `ConnectUDP`/broker reply, not invent a more specific cause.
+
+### Explicit broker diagnostics and unchanged behavior
+
+New broker handling detects both mismatch causes before interpreting payload:
+
+- **Unknown request version:** `req[0] != Version` is checked first, before the
+  opcode or fields. The broker writes the zero-filled `Failed` reply (byte 3)
+  with no fd and does not parse the rest.
+- **Unknown opcode:** a version-`1` request whose opcode is not `1..4` falls
+  through to `Failed` (now via an explicit `default` branch instead of an
+  implicit zero-valued status) with no fd.
+
+Behavior on the wire is unchanged (`Failed` + no fd in both cases). For
+diagnostics, `handle()` now logs these two cases through `s.log()` in normal
+(non-`quiet`) mode: `unsupported protocol version N (want 1)` and
+`unknown opcode N`. `quiet` still suppresses broker warnings, and an old
+installed broker without these log lines remains valid. Normal old-shim
+requests produce no new warning. The C shim comment records the same
+compatibility rule; no UDP hook behavior is added here.
+
+### Future incompatible changes and compatibility window
+
+Additive changes remain safe only when old shims never use them:
+new opcodes, or frame flags/fields used exclusively between a new shim and a
+new broker after a successful `ConnectUDP`, do not affect an old shim talking to
+a new broker. However, the following require an explicit protocol change rather
+than silent reuse:
+
+- changing the layout, byte order, status meanings or `SCM_RIGHTS` rules of
+  existing `Connect`/`Resolve`/`Reverse` requests/replies;
+- changing the fixed request/reply envelope size (`MessageSize` != `264`);
+- changing how unknown versions/opcodes are answered, or making `ConnectUDP`
+  mandatory for old operations;
+- changing the meaning of an existing opcode or a broker-to-shim frame in a way
+  an old peer could receive without negotiating it.
+
+For such a change, bump `Version`/`PROTOCOL_VERSION` (and `MessageSize` together
+if the envelope size changes), or add explicit capability detection. Detection
+rules today are one-way on request byte 0:
+
+- A new broker rejects any unrecognized request version at `req[0] != Version`
+  before parsing the opcode/payload, returning `Failed` with no fd and logging
+  the unsupported version unless `quiet`. It must not guess the layout of an
+  unknown version.
+- An old v1 broker receiving a future version `N != 1` takes the same
+  `req[0] != 1` path and returns `Failed` with no fd; a new shim must treat that
+  as an explicit operation failure, not fallback. If only `MessageSize` were
+  changed without a version bump, an old broker would parse a 264-byte prefix
+  or time out and the shim would observe a short/EOF reply; that is not clean
+  negotiation, so size changes must accompany a version bump.
+- `ConnectUDP` with zero port/IP is itself an additive capability probe: a v1
+  broker with UDP support succeeds with `OK` + fd even before proxy validation
+  (Stage 4.2), while an old broker returns `Failed` + no fd. Capability
+  detection added later must still treat `Failed` as failure and must not
+  redefine it as an alternative success.
+
+The compatibility window is therefore explicit and testable:
+
+- The current broker accepts request version `1` and opcodes `1..4`; version-`1`
+  old shims remain compatible with `Connect`/`Resolve`/`Reverse` for as long as
+  protocol v1 is accepted, and old brokers remain compatible with new shims for
+  those same operations.
+- New-shim UDP against an old broker intentionally fails closed until the
+  broker is updated; it never degrades to direct UDP.
+- When `Version` is eventually incremented, the release making the bump must
+  either make the new broker accept and dispatch the supported old request
+  versions (in addition to the new version) for a documented window, or
+  explicitly declare the old shim unsupported. Because the reply carries no
+  version byte, the shim cannot negotiate from the reply; any multi-version
+  support or new reply field must be part of the bumped protocol contract.
+
+Verification: `go test ./...` and the C11 syntax check on `src/libpxy.c`
+(`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c`).
