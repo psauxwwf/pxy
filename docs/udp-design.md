@@ -3875,3 +3875,53 @@ Verification with `LD_PRELOAD` unset and Go downloads disabled:
 `go test ./internal/broker -run '^TestUDPDNAT' -count=1 -timeout=120s`,
 `go test ./internal/broker -run '^(TestUDPDNAT|TestDestinationOrdinaryIPv4|TestConnectOrdinaryIPv4DirectReply)' -count=20 -timeout=180s`,
 and the same selection with `-race` and `-count=20`.
+
+## Stage 8.6: direct UDP socket creation, lifetime, destinations and reply source
+
+The broker creates a direct UDP socket lazily, only when `readApp()` routes
+the association's first direct datagram through `sendDirect()`. Association
+creation with an initial direct default does not create it, and a direct route
+needs no proxy configuration, relay socket, or proxy connection. The socket is
+a normal unconnected IPv4 UDP socket bound to wildcard `0.0.0.0` and an
+ephemeral port, stored in `udpAssociation.directUDP` under `directMu`.
+
+There is at most one direct socket per association. Every later direct
+datagram reuses the same socket regardless of destination IPv4 address or
+port; it is not replaced per destination. A `readDirect()` reader reports
+each received datagram's actual UDP sender address and port in the
+broker-to-application frame's source header, even when that sender differs
+from the destination used for the request. Since the socket is unconnected,
+the broker does not filter direct replies by destination at this stage.
+
+The direct socket lives with the association and is closed on every
+association teardown path (`close()`/`closeOnce`): application endpoint
+EOF/close of the last application descriptor, explicit association close,
+control-connection loss, and broker shutdown. It is not recreated after
+closure. A proxy-only association (initial proxied default, explicit proxied
+frames, or relay replies) creates no direct socket.
+
+`TestUDPDirectSocketLazyCreationAndDestinations` sends from one association
+to three loopback direct destinations (two different ports on `127.0.0.1` and
+another on `127.0.0.2`), checks lazy creation and reuse of the same wildcard
+socket, verifies each reply payload and source address, and checks a reply
+sent from a different address/port than the request destination. It then
+closes the last application endpoint and verifies the association is removed
+and the direct socket is closed. `TestUDPDirectSocketClosedWithAssociation`
+checks the explicit `close()` path for a direct-only association.
+`TestUDPProxyOnlyAssociationHasNoDirectSocket` checks both an initial proxied
+default and explicit proxied destination with a local mock SOCKS5 proxy and
+verifies no direct socket exists after setup, request, or reply.
+
+The tests use only loopback UDP sockets, a local mock SOCKS5 proxy, and bounded
+deadlines; they do not use external DNS or network and need no implementation
+change. They observe broker socket lifetime and direct delivery, not the later
+C-shim connected-peer filtering (Stage 9.8/11) or relay source validation
+(Stage 9.6).
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run '^(TestUDPDirectSocketLazyCreationAndDestinations|TestUDPDirectSocketClosedWithAssociation|TestUDPProxyOnlyAssociationHasNoDirectSocket)$' -count=20 -timeout=120s`,
+the same selection with `-race` and `-count=50`,
+`go test ./internal/broker -count=1 -timeout=180s`,
+`go test -race ./internal/broker -count=1 -timeout=240s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./... -count=1 -timeout=300s`.
