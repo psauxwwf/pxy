@@ -182,13 +182,19 @@ func (s *Server) logDatagram(err error, host string, port int, route string) {
 	}
 	attrs := []any{"error", err, "destination", net.JoinHostPort(host, strconv.Itoa(port)), "route", route}
 	if route == "proxy" {
-		proxies := make([]string, 0, len(s.config.Proxies))
-		for _, p := range s.config.Proxies {
-			proxies = append(proxies, p.Address())
-		}
-		attrs = append(attrs, "proxy", strings.Join(proxies, ","))
+		attrs = append(attrs, "proxy", s.proxyAddresses())
 	}
 	s.logger.Warn("[pxy] datagram failed", attrs...)
+}
+
+// proxyAddresses lists the configured proxy host:port values for diagnostics.
+// It never includes credentials.
+func (s *Server) proxyAddresses() string {
+	proxies := make([]string, 0, len(s.config.Proxies))
+	for _, p := range s.config.Proxies {
+		proxies = append(proxies, p.Address())
+	}
+	return strings.Join(proxies, ",")
 }
 
 // Serve handles requests concurrently. Closing the listener stops acceptance;

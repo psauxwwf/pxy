@@ -259,8 +259,8 @@ Stage 4 without recreating the association.
 
 - **Same peer:** idempotent success. The peer is not changed, no new relay or
   `UDP ASSOCIATE` is performed, and queued datagrams/descriptor flags are
-  untouched. If the association has already failed, the Stage 6.8 failure
-  policy applies instead of pretending it is a fresh healthy association.
+  untouched. If the association is dead, the call fails instead of pretending
+  it is a fresh healthy association (Stage 6.8: never recreated).
 - **Different peer:** the candidate is validated first under the old peer;
   on success the new peer is committed atomically and is what `getpeername()`
   reports afterwards, while the live association/relay is retained. Switching
@@ -268,10 +268,10 @@ Stage 4 without recreating the association.
   supports it and lazily ensures the needed relay/direct socket. On validation
   failure the old peer and association remain usable and the call returns an
   error.
-- **Dead association:** if the previous association/relay has failed, a
-  repeated `connect()` follows the recovery policy fixed in Stage 6.8 (error
-  or bounded recreation). It never silently falls back to direct networking;
-  failure leaves the last committed peer unchanged.
+- **Dead association:** if the previous association has failed, a repeated
+  `connect()` fails: Stage 6.8 chose the error over recreation, and a dead
+  association is never revived on an existing socket. It never silently falls
+  back to direct networking; failure leaves the last committed peer unchanged.
 
 **Nonblocking sockets and concurrency**
 
@@ -331,10 +331,10 @@ families and non-datagram sockets keep the existing libc path unchanged (2.2).
   consulted again because every post-disconnect send carries an explicit
   destination (`udpFlagDest`). Queued datagrams are not flushed or discarded.
 - Disconnect leaves a healthy association available for a later
-  `connect(IPv4)` per 2.2. If the association has already failed, disconnect
-  itself still succeeds; the Stage 6.8 policy applies on the next send or
-  `connect()`. Association teardown remains tied to the last fd `close()` or
-  broker shutdown (2.9, Stage 7).
+  `connect(IPv4)` per 2.2. If the association is dead, disconnect itself still
+  succeeds; the next send or `connect()` then fails (Stage 6.8). Association
+  teardown remains tied to the last fd `close()` or broker shutdown (2.9,
+  Stage 7).
 
 **Effect on connected filtering and sending**
 
@@ -808,7 +808,7 @@ refer to the detailed checklist in `TODO.md`.
 | `bind` | Emulated | Local-only validation + shadow bind + hidden `AF_INET` reservation socket; port 0 obtains real ephemeral port; `EADDRINUSE`/`EADDRNOTAVAIL`/argument errors per 2.4; no broker RPC. | 12.3, 16.6 | Repeat or post-disconnect `bind` returns `EINVAL` deviation; local bind not sender address; bind-only sockets excluded (2.6). |
 | `close` | Supported | Closes kernel fd and removes shim entry; last reference closes reservation and broker association asynchronously via EOF; single `close` returns 0. | 12.5, 16.6 | Double close on reused fd is new object; broker teardown not reported as data error. |
 | `dup` / `dup2` / `dup3` / `fcntl(F_DUPFD*)` | Emulated | Descriptors share one socket object/state and refcount; fd replacement and `FD_CLOEXEC` follow Linux; closing one copy keeps object/association alive. | 12.4, 16.6 | Shared state is per-process shim memory; fork/exec and kernel epoll identity details fixed in 2.9. |
-| `poll` / `select` / `epoll` | Supported | Readiness reflects application-side datagrams queued on the Unix endpoint; nonblocking and timeouts honored. Because activation is early at `socket()`, `epoll_ctl` registrations always target the final endpoint and need no re-add; `dup` registrations follow 3.3. | 13.1–13.4, 16.7 | A later association-recovery fd replacement (Stage 6.8), if any, would have the 3.3 stale-registration limitation. Direct `io_uring` uncovered. |
+| `poll` / `select` / `epoll` | Supported | Readiness reflects application-side datagrams queued on the Unix endpoint; nonblocking and timeouts honored. Because activation is early at `socket()`, `epoll_ctl` registrations always target the final endpoint and need no re-add; `dup` registrations follow 3.3. | 13.1–13.4, 16.7 | A dead association fails its socket and never replaces the fd (Stage 6.8), so the 3.3 stale-registration limitation does not apply. Direct `io_uring` uncovered. |
 | `sendmmsg` / `recvmmsg` | Deferred | Intercepted on covered UDP fds and fail explicitly with `ENOSYS` so there is no direct bypass; multiple datagrams not supported in MVP. | 13.5, 13.6, 15.9 | Vector batching/partial success not implemented; decision/positive support deferred to 13.5. |
 | `shutdown` | Error | On covered UDP fd returns `EOPNOTSUPP`; does not forward `shutdown` to the Unix endpoint, peer/filter/association stay unchanged. | 13.6, 16.7 | Linux connected-UDP shutdown semantics emulated only as explicit error; apps relying on it unsupported. |
 | `socket` | Supported | See `socket(AF_INET, SOCK_DGRAM, ...)` above; created sockets are covered and early-activated immediately in `socket()` per Stage 3.4. | 15.5–15.7 | Same as above. |
@@ -968,11 +968,10 @@ event-loop behavior for covered UDP sockets.
   *different duplicate fd number* of the same endpoint succeeds and is tracked
   separately (`EEXIST` applies only when the same fd number is added again;
   3.3). Each registered duplicate receives its own event notification, and
-  readiness refers to the shared object. If a later association-recovery path
-  (Stage 6.8) ever replaces the endpoint fd, the 3.3 stale-registration
-  limitation applies to that replacement and must either be documented with a
-  re-add requirement or avoided by preferring an error; initial activation
-  never replaces an application-visible fd.
+  readiness refers to the shared object. Association recovery never replaces
+  the endpoint fd (Stage 6.8 chose the explicit error), so the 3.3
+  stale-registration limitation does not arise for recovery; initial
+  activation never replaces an application-visible fd.
 - **Level-triggered** readiness is reported on every wait while a complete
   datagram remains unread (`MSG_PEEK` keeps it readable), and write readiness
   repeats while the endpoint can accept frames. **Edge-triggered** (`EPOLLET`)
@@ -1234,8 +1233,8 @@ Earlier sections have been updated consistently:
 - 2.8/2.9: `epoll` registrations always target the final endpoint and need no
   re-add for initial activation; `dup`/`fork` always share that endpoint;
   the `exec` limitation applies to every inherited covered fd, even one that
-  never sent. If Stage 6.8 later recreates an association with a new fd, the
-  3.3 stale-registration caveat must be handled or avoided.
+  never sent. Stage 6.8 does not recreate an association with a new fd, so the
+  3.3 stale-registration caveat is avoided.
 
 ## Stage 3.5: C shim state representation
 
@@ -1534,9 +1533,9 @@ socket, and transparency is limited by the covered shim contract:
   the Unix endpoint queue and is valid without re-add because activation
   happened before registration. Duplicates still follow Linux's
   `(open file description, fd number)` registration rules; `EPOLLET` drains
-  the endpoint queue, not a network socket. If association recovery (Stage 6.8)
-  ever replaces the endpoint fd, the stale-registration limitation of 3.3
-  applies and must be handled by re-add or avoided by an explicit error.
+  the endpoint queue, not a network socket. Association recovery never replaces
+  the endpoint fd (Stage 6.8 chose the explicit error), so the
+  stale-registration limitation of 3.3 does not arise.
 - **`bind()` reservation:** because the application fd is no longer `AF_INET`,
   bind is emulated with a hidden bound `AF_INET` reservation socket and shadow
   address/port; the port is locally reserved and reported by `getsockname`, but
@@ -2464,7 +2463,7 @@ diagnostics unless `quiet`, or not at all:
 | Relay response loop (`readRelay()`) | `ReadFromUDP` error currently returns silently (no log, no close), so replies simply stop while the stored relay remains non-nil. Malformed SOCKS5 reply (`parseSOCKS5UDP` fails) is dropped silently. Unknown/synthetic hostname mapping in `responseIP()` falls back to `0.0.0.0` rather than an error. |
 | Direct response loop (`readDirect()`) | `ReadFromUDP` error returns silently; non-IPv4 source is dropped; otherwise response is framed to the app. |
 | Response delivery to application | `writeResponse()` `a.app.Write` failure closes the association. The application sees socketpair EOF/HUP (read) or `EPIPE`/`ECONNRESET` (later write), not an errno for the original send. Frames rejected by the shim parser are Stage 11.9 scope. |
-| Relay TCP control failure | A per-relay control watcher (Stage 6.7) reads the TCP control connection; unexpected EOF/error tears down the whole association (app endpoint, relay UDP/control and direct UDP), so later I/O observes association closure. There is no automatic re-associate/recreate yet (Stage 6.8); no direct fallback. |
+| Relay TCP control failure | A per-relay control watcher (Stage 6.7) reads the TCP control connection; unexpected EOF/error tears down the whole association (app endpoint, relay UDP/control and direct UDP), so later I/O observes association closure. Stage 6.8 makes this fatal: no automatic re-associate/recreate, zero retries; no direct fallback. |
 | Final errno/`SO_ERROR` | Currently logs only and datagram loss; any future `SO_ERROR`/error-frame behavior is Stage 5.2/5.5, per-socket-object and not per-send, and never a direct fallback. |
 
 ### Broker down / association death
@@ -2472,11 +2471,11 @@ diagnostics unless `quiet`, or not at all:
 | Situation | Detection and behavior |
 | --- | --- |
 | Broker unavailable at covered `socket()` activation | `ConnectUDP` RPC fails synchronously; `socket()` returns `-1`, no fd/association, no native UDP fallback (missing/too-long `PXY_SOCKET` currently yields `ECONNREFUSED`). |
-| Broker process dies or `Serve()` shuts down after `socket()` succeeded | `Serve()` closes active associations (`closeUDPAssociations`), closing the broker-side endpoint, relay control/UDP and direct sockets; process death closes the kernel socketpair peer. The application endpoint becomes readable with EOF/HUP (`recv` returns 0); later sends get `EPIPE`/`ECONNRESET` with `MSG_NOSIGNAL`. No automatic association recreation yet; Stage 6.8 defines error versus bounded recovery. |
+| Broker process dies or `Serve()` shuts down after `socket()` succeeded | `Serve()` closes active associations (`closeUDPAssociations`), closing the broker-side endpoint, relay control/UDP and direct sockets; process death closes the kernel socketpair peer. The application endpoint becomes readable with EOF/HUP (`recv` returns 0); later sends get `EPIPE`/`ECONNRESET` with `MSG_NOSIGNAL`. No automatic association recreation (Stage 6.8: fatal, zero retries). |
 | Broker unavailable at a later control RPC | A covered `connect(IPv4)` validation RPC fails synchronously at that call and leaves the previous peer/association unchanged. Local-only `bind()` and `connect(AF_UNSPEC)` do not need the broker and still succeed (2.3/2.4); the failure then surfaces on the next proxied `connect()`/send. |
 | Last application endpoint closed | Broker `readApp()` sees EOF and calls `close()` (`closeOnce`), cancels context, closes relay control/relayUDP/directUDP, and removes the association. Application `close()` returns 0; broker teardown is asynchronous and not reported as a data error. |
 | `ConnectUDP` reply `WriteMsgUnix` failure | Broker closes the just-created association (`handle()`), so no registered association or leaked relay remains; shim treats the RPC as failed with no direct fallback. |
-| Association partial failure / relay or direct loop exit | No fallback to a fresh native socket or alternate route; the association remains until `close()`/broker shutdown or the Stage 6.8/7 recovery and cleanup policy is implemented. |
+| Association partial failure / relay or direct loop exit | No fallback to a fresh native socket or alternate route; the association remains until `close()`/broker shutdown. There is no recovery (Stage 6.8); cleanup of loop exits is Stage 7 scope. |
 
 ## Stage 5.2: datagram acknowledgment model decision
 
@@ -2605,7 +2604,7 @@ networking:
   asynchronous broker/relay/routing error drops the datagram (optionally logged)
   and does not route it outside the broker. Broker death makes later writes
   fail locally (`EPIPE`/`ECONNRESET`) rather than bypassing the association;
-  association recreation/recovery remains the Stage 6.8/7 policy.
+  there is no association recreation/recovery (Stage 6.8).
 - A direct route occurs only when the normal `destination()` rules deliberately
   select one (for example `localnet`, `localname` or `DNAT`, Stage 1/8), never
   as a fallback from a failed proxy, relay or broker operation.
@@ -2940,7 +2939,7 @@ Stage 10/11 work.
 
 | Event | Application-visible result | Broker/association cleanup |
 | --- | --- | --- |
-| Broker process dies or `Serve()` shuts down after activation | The kernel closes the broker endpoint; already queued complete frames remain readable. After they drain, a covered receive maps raw EOF (`0`) to `ECONNRESET` (Stage 5.3). Sends return `EPIPE` or `ECONNRESET` unchanged with `MSG_NOSIGNAL`. `ECONNREFUSED` is not used for an established association. No automatic recreation yet (Stage 6.8), no direct fallback. | `Serve()` calls `closeUDPAssociations()`; each association closes its endpoint, relay control/UDP and direct UDP and is removed. All broker sockets and goroutines exit on close. |
+| Broker process dies or `Serve()` shuts down after activation | The kernel closes the broker endpoint; already queued complete frames remain readable. After they drain, a covered receive maps raw EOF (`0`) to `ECONNRESET` (Stage 5.3). Sends return `EPIPE` or `ECONNRESET` unchanged with `MSG_NOSIGNAL`. `ECONNREFUSED` is not used for an established association. No automatic recreation (Stage 6.8), no direct fallback. | `Serve()` calls `closeUDPAssociations()`; each association closes its endpoint, relay control/UDP and direct UDP and is removed. All broker sockets and goroutines exit on close. |
 | Application closes the last endpoint fd (including `dup`/`fork`/`exec` copies) | `close()` returns 0; teardown is asynchronous and is not reported as a data error. If another duplicate or inherited copy lives, the endpoint and association stay alive (Stage 2.9/7.7). | `readApp()` reads EOF (or error), deferred `a.close()` runs once via `closeOnce`: cancels the association context, closes the app endpoint, relay control/UDP and direct UDP, and removes the association from `Server.associations`. |
 | `writeResponse()` write fails | Already queued frames may be drained; subsequent receive/send observe EOF/`EPIPE`/`ECONNRESET` as above. The reply that failed is lost asynchronously. | `writeResponse()` calls `a.close()` immediately; `close()` closes all association fds once and unblocks/terminates the relay/direct reader loops. |
 | Application endpoint is closed/reset while `readApp()` is idle or sending | No further replies are delivered; subsequent application operations fail as above. | `readApp()`'s `Read` returns EOF/error; each datagram send error (`destination`, route, relay, `WriteToUDP`) is logged and the loop continues; only endpoint EOF/error exits the loop and triggers `close()`. |
@@ -2979,7 +2978,9 @@ resource-limit tests are Stage 11/14/15/16 and Stage 7.8 work.
 **Decision: `quiet: true` (also `-q`/`--quiet` or `PXY_QUIET_MODE=1`)
 suppresses all broker warnings/errors. In normal mode (`quiet` false) the broker
 logs one `WARN` line through `Server.log`/`logDatagram` for each failed control
-request and each dropped datagram; it never logs successful traffic. Log lines
+request and each dropped datagram, and since Stage 6.8 one through
+`logControlLost` for each association lost with its control connection; it
+never logs successful traffic. Log lines
 contain the error category/message and the destination and proxy address where
 applicable, and never contain usernames, passwords, payload bytes or raw packet
 contents.** This is a diagnostics contract and a small logging adjustment; it
@@ -2988,7 +2989,7 @@ does not change the protocol, frame format or error-signaling behavior of Stages
 
 ### What is logged in each mode
 
-The broker logger is the daemon's `slog` text handler on stderr. Both logging
+The broker logger is the daemon's `slog` text handler on stderr. All logging
 helpers check `config.Quiet`, so `quiet` suppresses every broker warning/error
 regardless of category. The launcher's `[pxy] config: ...` startup line is also
 suppressed by `quiet`; it is not a broker diagnostic. Shim-local failures are
@@ -3003,7 +3004,7 @@ Stage 17.6.
 | Control request error in `handle()` (unsupported protocol version, unknown opcode, `Lookup`/`Reverse` error, `Connect` destination/dial error, `ConnectUDP` destination/association/relay-setup error) | One `WARN` `[pxy] request failed` with `error=<message>`. Emitted before the reply and only for errors reported as a non-nil `error`; a partial/EOF request read, a destination rewritten to port 0 in `Connect`, and a reply-write failure are silent in the current scaffold. | No line. |
 | Datagram routing or send failure in `readApp()` (`destination()` error such as unknown synthetic DNS, target port 0 after rewrite, `sendDirect()`/`sendProxied()` encode, size, lazy relay/direct setup, `ensureRelay`/`UDP ASSOCIATE` or `WriteToUDP` error) | One `WARN` `[pxy] datagram failed` with `error`, `destination`, `route` and, for proxied routes, `proxy`. The datagram is dropped and the association stays open. | No line. |
 | Malformed application frame (`readApp()` validation: short record, non-zero reserved byte, unknown flags, explicit zero port, flags 0 without a default) | Dropped silently with no warning, as fixed in Stage 4.5/5.1. | Silent. |
-| Association lifecycle (`readApp()` EOF/read error, `readRelay()`/`readDirect()` UDP read error/closure, control watcher EOF/error closing the association (Stage 6.7), `writeResponse()` failure closing the association, broker shutdown) | Silent; normal teardown and loop exit are not logged. Any future association-error logging policy belongs to Stages 7.4/7.5. | Silent. |
+| Association lifecycle (`readApp()` EOF/read error, `readRelay()`/`readDirect()` UDP read error/closure, `writeResponse()` failure closing the association, broker shutdown) | Silent; normal teardown and loop exit are not logged. An unexpected control loss that closes the association (Stage 6.7) logs one `WARN` `[pxy] udp association closed` with `error` and `proxy` (Stage 6.8). Any further association-error logging policy belongs to Stages 7.4/7.5. | Silent. |
 | Shim-local error (`socket`/`connect`/`send*`/`recv*`/control RPC `errno`) | Returned synchronously to the application; no broker log. | Same (unsuppressed, because it is not a broker log). |
 | `--debug` syscall trace | Separate `/tmp/pxy-debug-*.log` plus its `[pxy] diagnostic log:` line; not part of the broker logger and not changed here (Stage 17.6). | Separate diagnostic mechanism; not a broker warning. |
 
@@ -3039,9 +3040,10 @@ Stage 17.6.
 
 ### Log policy and rate
 
-Normal mode logs **exactly one warning per failed request or failed datagram
-processing attempt**: each `readApp()` error branch logs once and continues, and
-`handle()` logs once for a failed request. There are no success logs.
+Normal mode logs **exactly one warning per failed request, failed datagram
+processing attempt or lost association**: each `readApp()` error branch logs
+once and continues, `handle()` logs once for a failed request and the control
+watcher once for a lost control connection (Stage 6.8). There are no success logs.
 Malformed frames produce no line by design. There is no deduplication, rate
 limiting or summarization: a failing application (or repeated retries of
 `ensureRelay()` on each proxied datagram) can produce one warning per datagram,
@@ -3051,7 +3053,8 @@ this section explicitly.
 
 ### Code alignment and verification
 
-`Server.log()` and `Server.logDatagram()` both honor `config.Quiet`;
+`Server.log()`, `Server.logDatagram()` and (since Stage 6.8)
+`Server.logControlLost()` all honor `config.Quiet`;
 `readApp()` now attributes routing/direct/proxy datagram failures with
 destination, route and proxy fields instead of using the generic request
 logger, and `destination()`/`ensureRelay()` include the synthetic IP or proxy
@@ -3134,11 +3137,202 @@ launching goroutines; `sendDirect` checks it under `directMu` before lazily
 creating a direct socket; and `newUDPAssociation` checks it under `s.mu` before
 registering the association, preventing a watcher teardown that wins the race
 during relay setup from leaving a stale registered association. Association
-teardown is silent (no extra warning) and there is no automatic re-association
-yet; Stage 6.8 defines the recovery policy.
+teardown is silent, except that an unexpected control loss logs one warning
+(Stage 6.8); a closed association is never re-associated.
 
 `internal/broker/udp_test.go` covers this offline with a mock SOCKS5 handshake:
 server closing control tears down relay UDP/association and all goroutines exit,
 `association.close()` closes control and lets the watcher exit, repeated and
 concurrent close remain safe under `-race`. Verification:
 `go test -race ./internal/broker ./internal/chain` and `go test -race ./...`.
+
+## Stage 6.8: post-break policy — fatal association, no re-association
+
+**Decision: a broken SOCKS5 TCP control connection is a fatal association
+error. The association is torn down once and is never revived: the broker
+performs no automatic re-association, retry or backoff (the automatic retry
+bound is zero), the application endpoint stays dead until the application
+closes the socket, and no datagram is sent directly because of the break. A new
+association is created only by a new `ConnectUDP` request, which the shim sends
+only when activating a newly created `socket()`; recovery therefore means the
+application creating a new socket.** This settles the recovery question of the
+control-connection stage, which Stages 2.2, 2.3, 3.4, 3.6, 5.1, 5.2, 5.5 and
+6.7 had left open; Stage 6.9 remains for resource closure on the other
+branches. The broker side is implemented and tested here; the shim-side rules
+below are requirements for Stages 10–13.
+
+### Why fatal instead of bounded re-association
+
+- **One teardown path, one application-visible state.** Application EOF, a
+  lost control connection, a failed reply write and broker shutdown already
+  end in the same `close()`. A fatal policy keeps that uniform: every
+  association-level failure looks the same to the application and the teardown
+  is tested once.
+- **The asynchronous model cannot report a re-association.** A covered send
+  only queues a frame (Stage 5.2). A transparent re-association would turn the
+  next send into a guess — queued, then sent through a new relay or dropped
+  with a log line — and would hide from the application that its socket lost
+  the association it was using. Once the break is detected and teardown
+  completes, the endpoint exposes the failure.
+- **No new path to a direct fallback.** `destination()` stays the only place
+  that decides between direct and proxied delivery, and it consults
+  configuration alone. Every re-association state machine would add a branch
+  that handles a proxy failure, which is exactly where a fallback bug could
+  hide.
+- **Bounded by construction.** Any retry count above zero lets one application
+  socket produce several control connections and `UDP ASSOCIATE` handshakes
+  against a proxy that is restarting or down. With zero post-break retries a
+  restarting proxy sees no recovery retry storm from pxy. Before any relay is
+  established, separate application datagrams can still trigger lazy attempts.
+- **The relay endpoint is part of the association.** A new association gets a
+  new relay UDP socket, so the remote peer would see a new source address and
+  port without the application having asked for a new socket.
+- **Recovery is explicit.** A new `socket()` is one `ConnectUDP` request;
+  with early activation, proxy setup is deferred until a proxied destination
+  requires it.
+
+A bounded re-association (for example one automatic `UDP ASSOCIATE` on the
+next proxied datagram after a break) was considered and rejected. It would
+either revive an association whose endpoint `close()` already closed, or keep a
+half-dead association open (relay gone, endpoint alive) with a per-socket retry
+counter and state shared across `dup`/`fork` copies, and its outcome would
+still be invisible to the application.
+
+### What the broker does on a control break
+
+`watchControl()` (Stage 6.7) reads the control connection until it fails and
+enters the same idempotent teardown as local close. If the watcher wins
+teardown while the association context is alive, it:
+
+1. cancels the association context (the dead marker),
+   closes the application endpoint, the relay control connection and UDP
+   socket and the direct socket, and removes the association from
+   `Server.associations`;
+2. logs one warning unless `quiet` (see Diagnostics);
+3. exits. `readApp()`, `readRelay()` and `readDirect()` exit on their closed
+   sockets, so every goroutine of the association ends.
+
+If local teardown wins, its control-socket close is not logged as a proxy
+failure. After teardown completes:
+
+- `readApp()` has exited, so no further application frame is read. Frames the
+  application queued before the teardown are discarded by the kernel together
+  with the broker endpoint.
+- `ensureRelay()` and `sendDirect()` refuse a canceled association before
+  using or creating their sockets. A frame already being processed can race
+  teardown: it may fail with the usual `[pxy] datagram failed` line, or already
+  have reached the network.
+- A frame already handed to the network before the teardown is in flight: a
+  proxied datagram went to the relay, a direct one to a destination that
+  `destination()` selects as direct by configuration. Neither is rerouted.
+
+### Retry bound
+
+| Situation | Automatic `UDP ASSOCIATE` attempts |
+| --- | --- |
+| After a control break (this stage) | None: zero retries, no timer, no backoff, no background goroutine. |
+| `ConnectUDP` with a proxied non-zero initial default | Exactly one, synchronously inside the request. Failure replies `Failed`, and the shim does not retry (Stage 5.3). |
+| Association alive but without a relay yet (first proxied datagram) | Unchanged from Stage 5.1/5.5: at most one attempt per proxied datagram, serialized by `readApp()`. This is lazy setup driven by the application, not recovery: no attempt happens without an application datagram, and it ends with the association. |
+| Application creates a new `socket()` | One new `ConnectUDP` request and, for a proxied destination, the usual association setup. This is the only way a new association is created. |
+
+### What the application observes
+
+The application endpoint is the untouched end of a `SOCK_SEQPACKET` pair whose
+broker end is closed. The endpoint errors below are kernel results verified by
+the Stage 6.8 test; shim-side mapping is a Stage 5.3/5.5 requirement for future
+Stages 10–13, not verified by this broker test:
+
+| Covered call on the dead socket | Result |
+| --- | --- |
+| `sendto`, `sendmsg`, `send`, `write`, `writev` | `EPIPE`, or `ECONNRESET` once when frames the broker had not read were pending at the teardown. Returned unchanged; `MSG_NOSIGNAL` suppresses `SIGPIPE`. Nothing is queued or sent. |
+| `recvfrom`, `recvmsg`, `recv`, `read`, `readv` | Frames the broker queued before the teardown are still delivered. After they drain, raw EOF maps to `ECONNRESET` (Stage 5.3). If the kernel reported `ECONNRESET` because unread frames were discarded, that error is delivered first. |
+| `poll`, `select`, `epoll` | The endpoint reports hangup: remaining frames stay readable, and reads then fail as above. Exact readiness flags are Stage 13 scope. |
+| `connect(IPv4)` | Fails; the shim neither creates nor requests a new association. The errno follows the Stage 5.3 mapping of whichever check reports the dead association first: the endpoint's `ECONNRESET`/`EPIPE`, or `ECONNREFUSED` for a `Failed` validation reply. `getpeername()` keeps the last committed peer. |
+| `connect(AF_UNSPEC)`, `getsockname`, `getpeername`, `getsockopt`, `close` | Unchanged (2.3, 2.9): local state only, `close()` returns 0. |
+| A new `socket(AF_INET, SOCK_DGRAM)` | Normal activation through a new `ConnectUDP`; proxied traffic requires successful subsequent relay setup. |
+
+Requirements for the shim (Stages 10–13):
+
+- Never send `ConnectUDP` again for an existing socket object, on any path
+  (send, receive, `connect`, socket options, event-loop readiness), and never
+  replace the fd of an existing socket after activation. The 3.3
+  stale-registration caveat therefore never arises for recovery.
+- Return the endpoint errors as in Stage 5.3/5.5 without retrying or buffering;
+  `SO_ERROR` reporting is Stage 2.8/12.2 scope.
+- A dead socket is per socket object: its `dup`/`fork` copies share the endpoint
+  and die with it (2.9).
+
+### Diagnostics
+
+In normal mode (`quiet: false`) the broker writes exactly one `WARN`
+`[pxy] udp association closed` line per lost association, with
+`error=SOCKS5 control connection lost: <control read error>` and
+`proxy=<host:port>`. The read error is `EOF` for a closed connection and
+contains `read: connection reset by peer` for a reset. Credentials and payload
+bytes never appear. A datagram that was being processed during the teardown may
+add its usual `[pxy] datagram failed` line with `UDP association is closed`.
+Intentional teardown (application close, broker shutdown, failed reply write)
+stays silent as in Stage 5.6. In `quiet: true` nothing is logged.
+
+### Limits of break detection
+
+- The policy relies on TCP reporting the break. FIN, RST and local stack errors
+  reach the blocked `Read` promptly. The control connection is opened with
+  keepalive disabled (`net.Dialer{KeepAlive: -1}`, unchanged), so a proxy that
+  disappears without FIN or RST — proxy host crash, network partition, silent
+  drop — is not detected: the association stays open and datagrams sent to the
+  dead relay are lost like any UDP loss, with no error and no log, until TCP
+  reports an error or the application or broker closes the socket. Stage 6.9/7
+  may revisit detection; this stage adds no keepalive or probe traffic.
+- Teardown is asynchronous to the application. A datagram written just before
+  the break can still be accepted locally and then dropped; that is the
+  documented asynchronous loss (Stage 5.2), not a negative acknowledgment.
+- `readRelay()`/`readDirect()` loop exits that are not caused by a teardown,
+  and cleanup of half-created associations, remain Stage 6.9/7 scope.
+
+### No direct fallback
+
+The break changes no routing decision. `destination()` decides per datagram
+from configuration (Stage 8), so a proxied destination is never delivered
+directly after a break. The direct socket, if the association had one, is
+closed together with the association: a socket that legally used a direct route
+for some destinations stops serving them too, and the application gets the same
+dead endpoint whichever destination it names. The Stage 6.8 test covers a
+proxied and a direct destination on the same association.
+
+### Adjustments to earlier wording
+
+- 2.2 and 2.3: a repeated `connect(IPv4)` on a dead association is the error
+  variant; an association is never recreated on an existing socket.
+- 2.8, 2.9, 3.4 and 3.6: there is no association-recovery fd replacement, so
+  the 3.3 stale-registration caveat never applies to recovery.
+- 5.1, 5.2 and 5.5: "no automatic recreation yet" is now final — never.
+- 5.6: an unexpected control loss logs one warning; other teardown stays
+  silent.
+- 6.7: the recovery policy deferred to this stage is defined here.
+
+### Code alignment and verification
+
+`internal/broker/udp.go`: `watchControl()` closes the association and logs
+through `logControlLost()` if control loss wins teardown;
+`ensureRelay()`, `sendDirect()` and `newUDPAssociation()` fail with
+`UDP association is closed` once the association is dead, so no relay or direct
+socket is created for it. `internal/broker/broker.go`: `proxyAddresses()`
+supplies the `proxy` field for `logDatagram()` and `logControlLost()`.
+`internal/broker/udp_test.go` (`TestControlBreakIsFatalWithoutRecovery`) uses
+an offline mock SOCKS5 server with its own UDP relay socket and a dial
+counter and lazy relay creation. For a closed (FIN) and a reset (RST) control connection, each in
+normal and quiet mode, it checks that the healthy association reaches a
+proxied destination only through the relay, receives the relay's reply and
+serves a direct destination; then, after the break, that the association is
+dead and removed, holds no relay or direct socket, that `ensureRelay()` refuses
+without dialing the proxy, that application sends fail with
+`EPIPE`/`ECONNRESET` and reads with `EOF`/`ECONNRESET`, that nothing reaches
+the relay, the proxied or the direct destination, that the proxy was dialed
+exactly once, that every goroutine exits under `-race`, and that exactly one
+log line appears unless `quiet`. Separate tests verify that cancellation cannot
+reuse live sockets, local close is not misreported as control loss, and a new
+association can establish a fresh relay while the old endpoint remains dead.
+Verification: `env -u LD_PRELOAD task test` and ten repeated targeted broker
+test runs with `-race`. The environment's proxychains preload must be excluded
+because it interferes with unrelated local DNS tests.

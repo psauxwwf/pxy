@@ -61,6 +61,12 @@ const (
 // ignored) or udpFlagDest (explicit destination; port must be non-zero).
 // Broker -> application frames use flags 0, reserved 0, and always set the
 // source IPv4/port reported by the relay or direct UDP socket.
+//
+// An association is created only by newUDPAssociation (ConnectUDP) and is
+// never revived: close() is terminal (Stage 6.8). It cancels ctx before
+// anything else, and every lazily created resource (relay, direct socket)
+// checks ctx first, so a closed association cannot obtain a new relay or send
+// another datagram.
 type udpAssociation struct {
 	server *Server
 	id     uint64
@@ -186,7 +192,7 @@ func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int,
 		s.mu.Unlock()
 		a.close()
 		appFile.Close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("UDP association is closed: %w", err)
 	}
 	s.associations[id] = a
 	s.mu.Unlock()
@@ -212,8 +218,20 @@ func (s *Server) closeUDPAssociations() {
 	}
 }
 
+// close is the single teardown path for application EOF, a lost SOCKS5 control
+// connection, a failed reply write and broker shutdown. It runs once: cancel
+// the context (the dead marker), close the application endpoint, the relay
+// control/UDP socket and the direct socket, then remove the association from
+// the server. Nothing is re-created afterwards and no datagram is sent by
+// another route.
 func (a *udpAssociation) close() {
+	a.closeWithControlError(nil)
+}
+
+// closeWithControlError attributes a control failure only if it wins teardown.
+func (a *udpAssociation) closeWithControlError(controlErr error) {
 	a.closeOnce.Do(func() {
+		controlLost := controlErr != nil && a.ctx.Err() == nil
 		a.cancel()
 		if a.app != nil {
 			a.app.Close()
@@ -235,17 +253,20 @@ func (a *udpAssociation) close() {
 		}
 		a.directMu.Unlock()
 		a.server.removeUDP(a.id)
+		if controlLost {
+			a.server.logControlLost(fmt.Errorf("SOCKS5 control connection lost: %w", controlErr))
+		}
 	})
 }
 
 func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net.UDPConn, error) {
 	a.relayMu.Lock()
 	defer a.relayMu.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("UDP association is closed: %w", err)
+	}
 	if a.relay != nil {
 		return a.relay, a.relayUDP, nil
-	}
-	if err := a.ctx.Err(); err != nil {
-		return nil, nil, err
 	}
 	c := a.server.config
 	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
@@ -275,7 +296,7 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 	if err := a.ctx.Err(); err != nil {
 		relay.Control.Close()
 		relayUDP.Close()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("UDP association is closed: %w", err)
 	}
 	a.relay, a.relayUDP = relay, relayUDP
 	// Add both goroutines to assocWG before launching and while relayMu is
@@ -288,23 +309,33 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 // watchControl observes the SOCKS5 TCP control connection. RFC 1928 exchanges
 // no control data after the UDP ASSOCIATE reply, so any read error (EOF, reset,
 // or the local close performed by close()) means the association is over. An
-// unexpected error tears down the whole association via the idempotent close();
-// an intentional close already canceled a.ctx and lets the watcher exit without
-// entering close again.
+// unexpected error is the loss of the relay: it is logged (unless quiet) and
+// tears down the whole association via the idempotent close(). The association
+// then stays dead; nothing re-associates or sends directly on its behalf
+// (Stage 6.8). An intentional close already canceled a.ctx and lets the
+// watcher exit without a control-loss warning.
 func (a *udpAssociation) watchControl(control net.Conn) {
 	var buf [1]byte
 	for {
 		n, err := control.Read(buf[:])
 		if err != nil {
-			if a.ctx.Err() == nil {
-				a.close()
-			}
+			a.closeWithControlError(err)
 			return
 		}
 		if n == 0 {
 			continue
 		}
 	}
+}
+
+// logControlLost records a lost SOCKS5 TCP control connection, which closes
+// its UDP association for good. It writes one warning per lost association
+// with the read error and the proxy addresses; never credentials or payload.
+func (s *Server) logControlLost(err error) {
+	if err == nil || s.config.Quiet {
+		return
+	}
+	s.logger.Warn("[pxy] udp association closed", "error", err, "proxy", s.proxyAddresses())
 }
 
 func (a *udpAssociation) readApp() {
@@ -368,11 +399,11 @@ func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error
 		return syscall.EMSGSIZE
 	}
 	a.directMu.Lock()
+	if err := a.ctx.Err(); err != nil {
+		a.directMu.Unlock()
+		return fmt.Errorf("UDP association is closed: %w", err)
+	}
 	if a.directUDP == nil {
-		if err := a.ctx.Err(); err != nil {
-			a.directMu.Unlock()
-			return err
-		}
 		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 		if err != nil {
 			a.directMu.Unlock()

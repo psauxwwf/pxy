@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -106,55 +110,132 @@ type udpTestProxyResult struct {
 	err  error
 }
 
-// udpTestStartProxy starts an offline SOCKS5 server that completes one UDP
-// ASSOCIATE handshake and hands the live control connection to the test.
-func udpTestStartProxy(t *testing.T) (config.Config, <-chan udpTestProxyResult) {
+// udpTestProxy is an offline SOCKS5 server with a UDP relay socket on
+// 127.0.0.1. The live control connection of the first UDP ASSOCIATE handshake
+// is delivered on control. Every later control connection counts in dials and
+// is delivered on extra, so a test can prove that the broker did not dial the
+// proxy again. relay is the UDP socket whose port the server advertises as its
+// relay, so it receives whatever the broker sends through the proxy.
+type udpTestProxy struct {
+	config  config.Config
+	control chan udpTestProxyResult
+	extra   chan udpTestProxyResult
+	dials   atomic.Int32
+	relay   *net.UDPConn
+}
+
+// udpTestHandshake performs one no-auth SOCKS5 UDP ASSOCIATE handshake on conn
+// and advertises relayPort on 127.0.0.1 as the relay. On failure conn is
+// closed and the error returned.
+func udpTestHandshake(conn net.Conn, relayPort int) udpTestProxyResult {
+	fail := func(err error) udpTestProxyResult {
+		conn.Close()
+		return udpTestProxyResult{err: err}
+	}
+	greeting := make([]byte, 3)
+	if _, err := io.ReadFull(conn, greeting); err != nil {
+		return fail(fmt.Errorf("read greeting: %w", err))
+	}
+	if !bytes.Equal(greeting, []byte{5, 1, 0}) {
+		return fail(fmt.Errorf("unexpected greeting %x", greeting))
+	}
+	if _, err := conn.Write([]byte{5, 0}); err != nil {
+		return fail(fmt.Errorf("write method reply: %w", err))
+	}
+	req := make([]byte, 10)
+	if _, err := io.ReadFull(conn, req); err != nil {
+		return fail(fmt.Errorf("read UDP ASSOCIATE: %w", err))
+	}
+	if !bytes.Equal(req[:4], []byte{5, 3, 0, 1}) {
+		return fail(fmt.Errorf("unexpected UDP ASSOCIATE request %x", req))
+	}
+	reply := []byte{5, 0, 0, 1, 127, 0, 0, 1, byte(relayPort >> 8), byte(relayPort)}
+	if _, err := conn.Write(reply); err != nil {
+		return fail(fmt.Errorf("write UDP ASSOCIATE reply: %w", err))
+	}
+	return udpTestProxyResult{conn: conn}
+}
+
+// udpTestStartRelayProxy starts udpTestProxy. The accept loop stops with the
+// listener in t.Cleanup, which also fails the test if it does not exit.
+func udpTestStartRelayProxy(t *testing.T) *udpTestProxy {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
-	result := make(chan udpTestProxyResult, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			result <- udpTestProxyResult{err: err}
-			return
-		}
-		fail := func(err error) {
-			conn.Close()
-			result <- udpTestProxyResult{err: err}
-		}
-		greeting := make([]byte, 3)
-		if _, err := io.ReadFull(conn, greeting); err != nil {
-			fail(fmt.Errorf("read greeting: %w", err))
-			return
-		}
-		if !bytes.Equal(greeting, []byte{5, 1, 0}) {
-			fail(fmt.Errorf("unexpected greeting %x", greeting))
-			return
-		}
-		if _, err := conn.Write([]byte{5, 0}); err != nil {
-			fail(fmt.Errorf("write method reply: %w", err))
-			return
-		}
-		req := make([]byte, 10)
-		if _, err := io.ReadFull(conn, req); err != nil {
-			fail(fmt.Errorf("read UDP ASSOCIATE: %w", err))
-			return
-		}
-		if _, err := conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}); err != nil {
-			fail(fmt.Errorf("write UDP ASSOCIATE reply: %w", err))
-			return
-		}
-		result <- udpTestProxyResult{conn: conn}
-	}()
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		listener.Close()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	p := &udpTestProxy{
+		control: make(chan udpTestProxyResult, 1),
+		extra:   make(chan udpTestProxyResult, 8),
+		relay:   relay,
+	}
 	c := config.Defaults()
 	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}}
 	c.ConnectTimeout = time.Second
 	c.ReadTimeout = time.Second
-	return c, result
+	p.config = c
+	relayPort := relay.LocalAddr().(*net.UDPAddr).Port
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			count := p.dials.Add(1)
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			res := udpTestHandshake(conn, relayPort)
+			if res.err == nil {
+				conn.SetDeadline(time.Time{})
+			}
+			if count == 1 {
+				p.control <- res
+				continue
+			}
+			select {
+			case p.extra <- res:
+			default:
+				if res.conn != nil {
+					res.conn.Close()
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		listener.Close()
+		relay.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("mock proxy did not stop")
+		}
+		for {
+			select {
+			case res := <-p.extra:
+				if res.err == nil {
+					res.conn.Close()
+				}
+				continue
+			default:
+			}
+			break
+		}
+	})
+	return p
+}
+
+// udpTestStartProxy starts an offline SOCKS5 server that completes one UDP
+// ASSOCIATE handshake and hands the live control connection to the test.
+func udpTestStartProxy(t *testing.T) (config.Config, <-chan udpTestProxyResult) {
+	t.Helper()
+	p := udpTestStartRelayProxy(t)
+	return p.config, p.control
 }
 
 func udpTestWaitControl(t *testing.T, results <-chan udpTestProxyResult) net.Conn {
@@ -188,9 +269,17 @@ func udpTestWaitAssocWG(t *testing.T, s *Server) {
 
 func udpTestNewAssociation(t *testing.T, c config.Config) (*udpAssociation, *os.File, *Server) {
 	t.Helper()
-	s := New(c, nil)
+	return udpTestNewAssociationTo(t, c, nil, [4]byte{8, 8, 8, 8}, 53)
+}
+
+// udpTestNewAssociationTo creates one association with the given initial
+// default destination and broker logger. The cleanup closes the application
+// endpoint, tears every association down and fails if goroutines are left.
+func udpTestNewAssociationTo(t *testing.T, c config.Config, logger *slog.Logger, ip [4]byte, port int) (*udpAssociation, *os.File, *Server) {
+	t.Helper()
+	s := New(c, logger)
 	ctx := context.Background()
-	a, app, err := s.newUDPAssociation(ctx, [4]byte{8, 8, 8, 8}, 53, ctx)
+	a, app, err := s.newUDPAssociation(ctx, ip, port, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,4 +381,340 @@ func TestUDPAssociationConcurrentClose(t *testing.T) {
 		t.Fatalf("registered associations = %d after concurrent close, want 0", n)
 	}
 	a.close()
+}
+
+func udpTestListenUDP(t *testing.T, ip net.IP) *net.UDPConn {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// udpTestAppConn returns a second descriptor for the application endpoint.
+// Unlike the os.File handed to the shim it supports deadlines, so a missing
+// frame fails the test instead of hanging it. Both share one socket.
+func udpTestAppConn(t *testing.T, app *os.File) *net.UnixConn {
+	t.Helper()
+	conn, err := net.FileConn(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		t.Fatalf("application endpoint type = %T, want *net.UnixConn", conn)
+	}
+	return uc
+}
+
+func udpTestAppSend(t *testing.T, app *net.UnixConn, frame []byte) {
+	t.Helper()
+	n, err := app.Write(frame)
+	if err != nil || n != len(frame) {
+		t.Fatalf("application write = %d, %v; want %d, nil", n, err, len(frame))
+	}
+}
+
+func udpTestAppRecv(t *testing.T, app *net.UnixConn) []byte {
+	t.Helper()
+	if err := app.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, udpHeaderSize+udpMaxDatagram)
+	n, err := app.Read(buf)
+	if err != nil {
+		t.Fatalf("application read: %v", err)
+	}
+	return append([]byte(nil), buf[:n]...)
+}
+
+// udpTestWaitQueued waits until a frame is queued at the application endpoint
+// without consuming it, so a test can leave a broker reply unread on purpose.
+func udpTestWaitQueued(t *testing.T, app *net.UnixConn) {
+	t.Helper()
+	if err := app.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := app.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var recvErr error
+	err = raw.Read(func(fd uintptr) bool {
+		n, _, recvErr = syscall.Recvfrom(int(fd), make([]byte, 1), syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
+		return recvErr != syscall.EAGAIN && recvErr != syscall.EWOULDBLOCK
+	})
+	if err != nil || recvErr != nil || n != 1 {
+		t.Fatalf("peek application endpoint: n=%d, recv=%v, wait=%v", n, recvErr, err)
+	}
+}
+
+// udpTestExpectDeadEndpoint fails unless a write and then a read on the
+// application endpoint report the closed broker end: EPIPE or ECONNRESET for
+// the write, EOF or ECONNRESET for the read.
+func udpTestExpectDeadEndpoint(t *testing.T, app *net.UnixConn, frame []byte) {
+	t.Helper()
+	if n, err := app.Write(frame); n != 0 || !(errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)) {
+		t.Fatalf("application write after teardown = %d, %v; want 0 and EPIPE/ECONNRESET", n, err)
+	}
+	if err := app.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := app.Read(make([]byte, udpHeaderSize)); n != 0 || !(errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)) {
+		t.Fatalf("application read after teardown = %d, %v; want 0 and EOF/ECONNRESET", n, err)
+	}
+}
+
+// udpTestRelayDatagram reads one SOCKS5 UDP datagram arriving at the mock
+// relay, checks its destination and payload, and returns the broker socket
+// that sent it so the test can reply.
+func udpTestRelayDatagram(t *testing.T, relay *net.UDPConn, host string, port int, payload []byte) *net.UDPAddr {
+	t.Helper()
+	if err := relay.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, udpMaxDatagram)
+	n, src, err := relay.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("relay did not receive the datagram: %v", err)
+	}
+	gotHost, gotPort, gotPayload, ok := parseSOCKS5UDP(buf[:n])
+	if !ok || gotHost != host || gotPort != port || !bytes.Equal(gotPayload, payload) {
+		t.Fatalf("relay datagram = %q:%d %q (valid %t), want %q:%d %q", gotHost, gotPort, truncate(gotPayload), ok, host, port, payload)
+	}
+	return src
+}
+
+// TestControlBreakIsFatalWithoutRecovery verifies the Stage 6.8 post-break
+// policy. Losing the SOCKS5 control connection closes the association for
+// good: nothing re-associates, no datagram reaches a proxied or a direct
+// destination afterwards, the application endpoint fails, and the broker logs
+// one warning unless quiet.
+func TestControlBreakIsFatalWithoutRecovery(t *testing.T) {
+	breaks := []struct {
+		name  string
+		sever func(net.Conn) error
+		err   string
+	}{
+		{name: "close", sever: func(c net.Conn) error { return c.Close() }, err: "EOF"},
+		{name: "reset", sever: func(c net.Conn) error {
+			if err := c.(*net.TCPConn).SetLinger(0); err != nil {
+				return err
+			}
+			return c.Close()
+		}, err: "connection reset by peer"},
+	}
+	for _, br := range breaks {
+		for _, quiet := range []bool{false, true} {
+			name := br.name + "/normal"
+			if quiet {
+				name = br.name + "/quiet"
+			}
+			t.Run(name, func(t *testing.T) {
+				p := udpTestStartRelayProxy(t)
+				// Only 127.0.0.1 is direct by configuration. 127.0.0.2 is a
+				// local address too, but it must go through the proxy.
+				c := p.config
+				c.Quiet = quiet
+				c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
+				targetConn := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
+				directConn := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
+				target, direct := targetConn.LocalAddr().(*net.UDPAddr), directConn.LocalAddr().(*net.UDPAddr)
+
+				var buf bytes.Buffer
+				logger := slog.New(slog.NewTextHandler(&buf, nil))
+				// Early socket activation has no default destination; the
+				// first proxied frame lazily establishes the relay.
+				a, app, s := udpTestNewAssociationTo(t, c, logger, [4]byte{}, 0)
+				appConn := udpTestAppConn(t, app)
+				directFrame := protocolTestFrame(udpFlagDest, 0, uint16(direct.Port), [4]byte{127, 0, 0, 1}, []byte("local"))
+				proxiedFrame := protocolTestFrame(udpFlagDest, 0, uint16(target.Port), [4]byte{127, 0, 0, 2}, []byte("query"))
+
+				// Healthy association: the proxied default goes through the
+				// relay and never straight to the target, a reply comes back,
+				// and the direct route serves the address configured as local.
+				udpTestAppSend(t, appConn, proxiedFrame)
+				control := udpTestWaitControl(t, p.control)
+				relaySrc := udpTestRelayDatagram(t, p.relay, "127.0.0.2", target.Port, []byte("query"))
+				protocolTestExpectNoUDP(t, targetConn)
+				if _, err := p.relay.WriteToUDP(socks5UDPDatagram("127.0.0.2", target.Port, []byte("reply")), relaySrc); err != nil {
+					t.Fatal(err)
+				}
+				flags, _, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+				if flags != 0 || port != uint16(target.Port) || ip != [4]byte{127, 0, 0, 2} || string(payload) != "reply" {
+					t.Fatalf("relay reply frame = flags %d, %v:%d, %q", flags, ip, port, payload)
+				}
+				udpTestAppSend(t, appConn, directFrame)
+				protocolTestRecvUDP(t, directConn, []byte("local"))
+				a.directMu.Lock()
+				directUDP := a.directUDP
+				a.directMu.Unlock()
+				if directUDP == nil {
+					t.Fatal("direct socket was not created before the break")
+				}
+				// One more relay reply is queued at the application endpoint
+				// and deliberately left unread until after the break.
+				if _, err := p.relay.WriteToUDP(socks5UDPDatagram("127.0.0.2", target.Port, []byte("pending")), relaySrc); err != nil {
+					t.Fatal(err)
+				}
+				udpTestWaitQueued(t, appConn)
+
+				// The proxy breaks the TCP control connection.
+				if err := br.sever(control); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-a.ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("control break did not close the association")
+				}
+				udpTestWaitAssocWG(t, s)
+				if n := udpTestAssociationCount(s); n != 0 {
+					t.Fatalf("registered associations = %d after the break, want 0", n)
+				}
+				a.relayMu.Lock()
+				relay, relayUDP := a.relay, a.relayUDP
+				a.relayMu.Unlock()
+				a.directMu.Lock()
+				directAfter := a.directUDP
+				a.directMu.Unlock()
+				if relay != nil || relayUDP != nil || directAfter != nil {
+					t.Fatal("association still references relay or direct sockets after the break")
+				}
+
+				// A closed association is never revived, not even by an
+				// explicit relay request: the proxy is not dialed again.
+				if _, _, err := a.ensureRelay(context.Background()); !errors.Is(err, context.Canceled) {
+					t.Fatalf("ensureRelay on a closed association = %v, want context canceled", err)
+				}
+				if err := a.sendDirect("127.0.0.1", direct.Port, []byte("after")); !errors.Is(err, context.Canceled) {
+					t.Fatalf("sendDirect on a closed association = %v, want context canceled", err)
+				}
+				if dials := p.dials.Load(); dials != 1 {
+					t.Fatalf("proxy was dialed %d times, want only the initial UDP ASSOCIATE", dials)
+				}
+
+				// The reply queued before the break is still delivered. Later
+				// application traffic fails at the endpoint: nothing is queued,
+				// so nothing reaches the relay, the proxied target or the
+				// direct destination.
+				if _, _, _, _, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn)); string(payload) != "pending" {
+					t.Fatalf("frame queued before the break = %q, want %q", payload, "pending")
+				}
+				udpTestExpectDeadEndpoint(t, appConn, proxiedFrame)
+				udpTestExpectDeadEndpoint(t, appConn, directFrame)
+				protocolTestExpectNoUDP(t, p.relay)
+				protocolTestExpectNoUDP(t, targetConn)
+				protocolTestExpectNoUDP(t, directConn)
+				if dials := p.dials.Load(); dials != 1 {
+					t.Fatalf("proxy was dialed %d times after the break, want no re-association", dials)
+				}
+
+				out := strings.TrimSpace(buf.String())
+				if quiet {
+					if out != "" {
+						t.Fatalf("quiet mode logged %q", out)
+					}
+					return
+				}
+				for _, want := range []string{
+					"[pxy] udp association closed",
+					"SOCKS5 control connection lost: ",
+					br.err,
+					"proxy=" + c.Proxies[0].Address(),
+				} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("association log %q missing %q", out, want)
+					}
+				}
+				if n := strings.Count(out, "\n") + 1; n != 1 {
+					t.Fatalf("control break logged %d lines, want one: %q", n, out)
+				}
+			})
+		}
+	}
+}
+
+func TestUDPAssociationCanceledWithLiveSockets(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	var logs bytes.Buffer
+	a, _, s := udpTestNewAssociationTo(t, p.config, slog.New(slog.NewTextHandler(&logs, nil)), [4]byte{8, 8, 8, 8}, 53)
+	udpTestWaitControl(t, p.control)
+	direct := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
+	port := direct.LocalAddr().(*net.UDPAddr).Port
+	if err := a.sendDirect("127.0.0.1", port, []byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	protocolTestRecvUDP(t, direct, []byte("before"))
+
+	// Model the interval after cancellation but before close has acquired the
+	// relay/direct locks: both sockets are still present and must not be reused.
+	a.cancel()
+	if _, _, err := a.ensureRelay(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ensureRelay after cancellation = %v, want context canceled", err)
+	}
+	if err := a.sendDirect("127.0.0.1", port, []byte("after")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("sendDirect after cancellation = %v, want context canceled", err)
+	}
+	a.close()
+	udpTestWaitAssocWG(t, s)
+	protocolTestExpectNoUDP(t, direct)
+	if logs.Len() != 0 {
+		t.Fatalf("intentional cancellation logged control loss: %q", logs.String())
+	}
+}
+
+func TestUDPAssociationLocalCloseWinsControlError(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	var logs bytes.Buffer
+	a, _, s := udpTestNewAssociationTo(t, p.config, slog.New(slog.NewTextHandler(&logs, nil)), [4]byte{8, 8, 8, 8}, 53)
+	udpTestWaitControl(t, p.control)
+	a.close()
+	// A concurrent observer reporting an error after normal teardown must not
+	// misattribute that teardown to a lost proxy control connection.
+	a.closeWithControlError(io.EOF)
+	udpTestWaitAssocWG(t, s)
+	if logs.Len() != 0 {
+		t.Fatalf("intentional close logged control loss: %q", logs.String())
+	}
+}
+
+func TestControlBreakRequiresNewAssociation(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	a, app, s := udpTestNewAssociation(t, p.config)
+	control := udpTestWaitControl(t, p.control)
+	if err := control.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("control break did not close the association")
+	}
+	udpTestWaitAssocWG(t, s)
+	old := udpTestAppConn(t, app)
+	frame := protocolTestFrame(0, 0, 0, [4]byte{}, []byte("new"))
+	udpTestExpectDeadEndpoint(t, old, frame)
+
+	ctx := context.Background()
+	_, newApp, err := s.newUDPAssociation(ctx, [4]byte{8, 8, 8, 8}, 53, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		newApp.Close()
+		s.closeUDPAssociations()
+		udpTestWaitAssocWG(t, s)
+	})
+	udpTestWaitControl(t, p.extra)
+	if got := p.dials.Load(); got != 2 {
+		t.Fatalf("proxy connections after creating a new association = %d, want 2", got)
+	}
+	udpTestAppSend(t, udpTestAppConn(t, newApp), frame)
+	udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("new"))
+	udpTestExpectDeadEndpoint(t, old, frame)
 }
