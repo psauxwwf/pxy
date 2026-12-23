@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -75,6 +77,118 @@ enum {
   UDP_MAX_FRAME = 65515,
   UDP_MAX_DATAGRAM = 65536
 };
+
+/* Internal UDP socket state (docs/udp-design.md Stage 2, 2.9 and 3.5).
+ *
+ * A per-process table maps fd numbers to per-fd slots. Every covered slot
+ * points at a reference-counted pxy_socket object shared by dup and fork copies
+ * in this process. Shared fields live in pxy_socket under obj->lock; only the
+ * fd number, slot generation and descriptor flags (FD_CLOEXEC) are per-fd.
+ * exec drops all shim state with the old address space; fork snapshots the
+ * table and objects through pxy_state_init()'s pthread_atfork handlers.
+ *
+ * Lock order is fixed: table.lock -> object locks in ascending id order
+ * (table.objects is kept sorted by id). Never take table.lock while holding
+ * an object lock; drop object locks before blocking on broker RPC or I/O.
+ */
+enum pxy_slot_state {
+  PXY_SLOT_EMPTY = 0, /* not a covered UDP descriptor */
+  PXY_SLOT_COVERED,   /* live fd entry pointing at obj */
+  PXY_SLOT_CLOSING    /* close() detached it; object ref drops at finish */
+};
+
+enum pxy_socket_state {
+  PXY_SOCKET_CREATED = 0,
+  PXY_SOCKET_BOUND,
+  PXY_SOCKET_CONNECTED,
+  PXY_SOCKET_DISCONNECTED
+};
+
+enum pxy_transport_state {
+  PXY_TRANSPORT_NATIVE = 0, /* inside socket() before broker fd swap */
+  PXY_TRANSPORT_ACTIVATED,  /* app fd is broker's Unix SOCK_SEQPACKET end */
+  PXY_TRANSPORT_CLOSED      /* terminal; object is being freed */
+};
+
+struct pxy_socket_options {
+  int reuseaddr;
+  int reuseport;
+  int broadcast;
+  int nonblock;      /* shadow O_NONBLOCK for the socket() swap */
+  int pending_error; /* emulated SO_ERROR */
+  struct timeval rcvtimeo;
+  struct timeval sndtimeo;
+};
+
+struct pxy_socket {
+  pthread_mutex_t lock;
+  unsigned int refs;               /* fd slots + transient pins in this process */
+  unsigned long long id;           /* process-local nonzero object identity */
+  uint32_t endpoint_generation;    /* bumped if the endpoint fd is replaced */
+  enum pxy_socket_state state;     /* logical endpoint lifecycle */
+  enum pxy_transport_state transport;
+  int activation_in_progress;      /* serializes activation/connect commit */
+  unsigned long long association_id; /* broker association identity, if known */
+  int reservation_fd;              /* -1 until bind/automatic bind; CLOEXEC */
+  int reservation_bound;
+  struct sockaddr_in shadow_local; /* logical bind for getsockname() */
+  struct sockaddr_in peer;         /* default destination while connected */
+  int connected;                   /* invariant: state == PXY_SOCKET_CONNECTED */
+  struct pxy_socket_options options;
+};
+
+struct pxy_fd_entry {
+  enum pxy_slot_state state;
+  int fd;              /* descriptor number this slot describes */
+  uint32_t generation; /* nonzero; fresh on every install */
+  int cloexec;         /* per-fd FD_CLOEXEC shadow; kernel is authoritative */
+  struct pxy_socket *obj; /* valid for COVERED and CLOSING */
+};
+
+struct pxy_fd_ref {
+  struct pxy_socket *obj; /* pinned object */
+  int fd;
+  uint32_t generation;    /* slot generation captured with the pin */
+  unsigned long long object_id;
+};
+
+struct pxy_table {
+  pthread_mutex_t lock;
+  struct pxy_fd_entry *fds;
+  size_t nfds;
+  struct pxy_socket **objects; /* registry sorted by object id for atfork */
+  size_t nobjects;
+  size_t cap_objects;
+  uint32_t next_generation;
+  unsigned long long next_object_id;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+#define PXY_INTERNAL_UNUSED __attribute__((unused))
+#else
+#define PXY_INTERNAL_UNUSED
+#endif
+
+static struct pxy_table table = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static _Thread_local unsigned int pxy_internal_depth;
+
+static void pxy_state_init(void);
+static void pxy_fork_prepare(void);
+static void pxy_fork_parent(void);
+static void pxy_fork_child(void);
+static struct pxy_socket *pxy_socket_create(void) PXY_INTERNAL_UNUSED;
+static void pxy_socket_destroy(struct pxy_socket *obj) PXY_INTERNAL_UNUSED;
+static int pxy_table_install(int fd, struct pxy_socket *obj, int cloexec,
+                             uint32_t *generation) PXY_INTERNAL_UNUSED;
+static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
+static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref)
+    PXY_INTERNAL_UNUSED;
+static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
+static int pxy_table_begin_close(int fd, uint32_t expected_generation,
+                                 uint32_t *generation) PXY_INTERNAL_UNUSED;
+static int pxy_table_finish_close(int fd, uint32_t generation)
+    PXY_INTERNAL_UNUSED;
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
 static int (*real_getaddrinfo)(const char *, const char *,
@@ -153,6 +267,350 @@ static void initialize(void) {
   real_sendmmsg = symbol("sendmmsg");
   real_recvmmsg = symbol("recvmmsg");
   real_shutdown = symbol("shutdown");
+  pxy_state_init();
+}
+
+static uint32_t pxy_next_generation_locked(void) {
+  table.next_generation++;
+  if (table.next_generation == 0)
+    table.next_generation = 1;
+  return table.next_generation;
+}
+
+static int pxy_table_reserve_locked(size_t needed) {
+  size_t target;
+  struct pxy_fd_entry *grown;
+  if (needed <= table.nfds)
+    return 0;
+  if (needed > SIZE_MAX / sizeof(*grown)) {
+    errno = ENOMEM;
+    return -1;
+  }
+  target = table.nfds ? table.nfds : 64;
+  while (target < needed) {
+    if (target > SIZE_MAX / 2) {
+      target = needed;
+      break;
+    }
+    target *= 2;
+  }
+  if (target > SIZE_MAX / sizeof(*grown)) {
+    errno = ENOMEM;
+    return -1;
+  }
+  grown = realloc(table.fds, target * sizeof(*grown));
+  if (!grown) {
+    errno = ENOMEM;
+    return -1;
+  }
+  memset(grown + table.nfds, 0, (target - table.nfds) * sizeof(*grown));
+  table.fds = grown;
+  table.nfds = target;
+  return 0;
+}
+
+static void pxy_socket_free(struct pxy_socket *obj) {
+  int saved;
+  if (!obj)
+    return;
+  saved = errno;
+  if (obj->reservation_fd >= 0) {
+    int reservation = obj->reservation_fd;
+    obj->reservation_fd = -1;
+    if (real_close)
+      real_close(reservation);
+    else
+      close(reservation);
+  }
+  pthread_mutex_destroy(&obj->lock);
+  free(obj);
+  errno = saved;
+}
+
+static int pxy_unregister_object_locked(struct pxy_socket *obj) {
+  for (size_t i = 0; i < table.nobjects; i++) {
+    if (table.objects[i] == obj) {
+      if (i + 1 < table.nobjects)
+        memmove(&table.objects[i], &table.objects[i + 1],
+                (table.nobjects - i - 1) * sizeof(table.objects[0]));
+      table.nobjects--;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int pxy_object_unref_locked(struct pxy_socket *obj) {
+  if (!obj || obj->refs == 0)
+    return 0;
+  obj->refs--;
+  if (obj->refs != 0)
+    return 0;
+  obj->transport = PXY_TRANSPORT_CLOSED;
+  pxy_unregister_object_locked(obj);
+  return 1;
+}
+
+static struct pxy_socket *pxy_socket_create(void) {
+  struct pxy_socket *obj = calloc(1, sizeof(*obj));
+  int err;
+  if (!obj) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  err = pthread_mutex_init(&obj->lock, NULL);
+  if (err != 0) {
+    free(obj);
+    errno = err;
+    return NULL;
+  }
+  obj->refs = 0;
+  obj->endpoint_generation = 1;
+  obj->state = PXY_SOCKET_CREATED;
+  obj->transport = PXY_TRANSPORT_NATIVE;
+  obj->reservation_fd = -1;
+  obj->shadow_local.sin_family = AF_INET;
+  obj->peer.sin_family = AF_INET;
+
+  pthread_mutex_lock(&table.lock);
+  if (table.nobjects == table.cap_objects) {
+    size_t cap = table.cap_objects ? table.cap_objects * 2 : 16;
+    if (cap < table.cap_objects ||
+        cap > SIZE_MAX / sizeof(table.objects[0])) {
+      pthread_mutex_unlock(&table.lock);
+      pthread_mutex_destroy(&obj->lock);
+      free(obj);
+      errno = ENOMEM;
+      return NULL;
+    }
+    struct pxy_socket **objects =
+        realloc(table.objects, cap * sizeof(*objects));
+    if (!objects) {
+      pthread_mutex_unlock(&table.lock);
+      pthread_mutex_destroy(&obj->lock);
+      free(obj);
+      errno = ENOMEM;
+      return NULL;
+    }
+    table.objects = objects;
+    table.cap_objects = cap;
+  }
+  if (table.next_object_id == ULLONG_MAX) {
+    pthread_mutex_unlock(&table.lock);
+    pthread_mutex_destroy(&obj->lock);
+    free(obj);
+    errno = EOVERFLOW;
+    return NULL;
+  }
+  obj->id = ++table.next_object_id;
+  table.objects[table.nobjects++] = obj;
+  pthread_mutex_unlock(&table.lock);
+  return obj;
+}
+
+static void pxy_socket_destroy(struct pxy_socket *obj) {
+  int free_obj = 0;
+  if (!obj)
+    return;
+  pthread_mutex_lock(&table.lock);
+  if (obj->refs == 0) {
+    pxy_unregister_object_locked(obj);
+    obj->transport = PXY_TRANSPORT_CLOSED;
+    free_obj = 1;
+  }
+  pthread_mutex_unlock(&table.lock);
+  if (free_obj)
+    pxy_socket_free(obj);
+}
+
+static int pxy_table_install(int fd, struct pxy_socket *obj, int cloexec,
+                             uint32_t *generation) {
+  struct pxy_fd_entry *slot;
+  uint32_t gen;
+  int saved;
+  if (!obj || fd < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  pthread_mutex_lock(&table.lock);
+  if (pxy_table_reserve_locked((size_t)fd + 1) < 0) {
+    saved = errno;
+    pthread_mutex_unlock(&table.lock);
+    errno = saved;
+    return -1;
+  }
+  slot = &table.fds[fd];
+  if (slot->state != PXY_SLOT_EMPTY) {
+    pthread_mutex_unlock(&table.lock);
+    errno = EEXIST;
+    return -1;
+  }
+  if (obj->refs == UINT_MAX) {
+    pthread_mutex_unlock(&table.lock);
+    errno = EOVERFLOW;
+    return -1;
+  }
+  gen = pxy_next_generation_locked();
+  slot->state = PXY_SLOT_COVERED;
+  slot->fd = fd;
+  slot->generation = gen;
+  slot->cloexec = cloexec ? 1 : 0;
+  slot->obj = obj;
+  obj->refs++;
+  if (generation)
+    *generation = gen;
+  pthread_mutex_unlock(&table.lock);
+  return 0;
+}
+
+static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) {
+  struct pxy_fd_entry *slot;
+  if (!ref) {
+    errno = EINVAL;
+    return -1;
+  }
+  memset(ref, 0, sizeof(*ref));
+  ref->fd = fd;
+  if (fd < 0)
+    return 0;
+  pthread_mutex_lock(&table.lock);
+  if ((size_t)fd >= table.nfds) {
+    pthread_mutex_unlock(&table.lock);
+    return 0;
+  }
+  slot = &table.fds[fd];
+  if (slot->state != PXY_SLOT_COVERED || slot->fd != fd || !slot->obj) {
+    pthread_mutex_unlock(&table.lock);
+    return 0;
+  }
+  if (slot->obj->refs == UINT_MAX) {
+    pthread_mutex_unlock(&table.lock);
+    errno = EOVERFLOW;
+    return -1;
+  }
+  slot->obj->refs++;
+  ref->obj = slot->obj;
+  ref->generation = slot->generation;
+  ref->object_id = slot->obj->id;
+  pthread_mutex_unlock(&table.lock);
+  return 1;
+}
+
+static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref) {
+  const struct pxy_fd_entry *slot;
+  int valid = 0;
+  if (!ref || !ref->obj || ref->fd < 0)
+    return 0;
+  pthread_mutex_lock(&table.lock);
+  if ((size_t)ref->fd < table.nfds) {
+    slot = &table.fds[ref->fd];
+    valid = slot->state == PXY_SLOT_COVERED && slot->fd == ref->fd &&
+            slot->generation == ref->generation && slot->obj == ref->obj &&
+            ref->obj->id == ref->object_id;
+  }
+  pthread_mutex_unlock(&table.lock);
+  return valid;
+}
+
+static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) {
+  struct pxy_socket *obj;
+  int free_obj = 0;
+  int saved;
+  if (!ref || !ref->obj)
+    return;
+  saved = errno;
+  obj = ref->obj;
+  ref->obj = NULL;
+  ref->generation = 0;
+  ref->object_id = 0;
+  pthread_mutex_lock(&table.lock);
+  free_obj = pxy_object_unref_locked(obj);
+  pthread_mutex_unlock(&table.lock);
+  if (free_obj)
+    pxy_socket_free(obj);
+  errno = saved;
+}
+
+static int pxy_table_begin_close(int fd, uint32_t expected_generation,
+                                 uint32_t *generation) {
+  struct pxy_fd_entry *slot;
+  if (fd < 0)
+    return 0;
+  pthread_mutex_lock(&table.lock);
+  if ((size_t)fd >= table.nfds) {
+    pthread_mutex_unlock(&table.lock);
+    return 0;
+  }
+  slot = &table.fds[fd];
+  if (slot->state != PXY_SLOT_COVERED || slot->fd != fd ||
+      (expected_generation != 0 &&
+       slot->generation != expected_generation)) {
+    pthread_mutex_unlock(&table.lock);
+    return 0;
+  }
+  slot->state = PXY_SLOT_CLOSING;
+  if (generation)
+    *generation = slot->generation;
+  pthread_mutex_unlock(&table.lock);
+  return 1;
+}
+
+static int pxy_table_finish_close(int fd, uint32_t generation) {
+  struct pxy_fd_entry *slot;
+  struct pxy_socket *obj = NULL;
+  int free_obj = 0;
+  int saved = errno;
+  if (fd < 0 || generation == 0)
+    return 0;
+  pthread_mutex_lock(&table.lock);
+  if ((size_t)fd >= table.nfds) {
+    pthread_mutex_unlock(&table.lock);
+    errno = saved;
+    return 0;
+  }
+  slot = &table.fds[fd];
+  if (slot->state != PXY_SLOT_CLOSING || slot->fd != fd ||
+      slot->generation != generation) {
+    pthread_mutex_unlock(&table.lock);
+    errno = saved;
+    return 0;
+  }
+  obj = slot->obj;
+  slot->state = PXY_SLOT_EMPTY;
+  slot->fd = -1;
+  slot->cloexec = 0;
+  slot->obj = NULL;
+  /* Keep the old nonzero generation; the next install gets a fresh one. */
+  if (obj)
+    free_obj = pxy_object_unref_locked(obj);
+  pthread_mutex_unlock(&table.lock);
+  if (free_obj)
+    pxy_socket_free(obj);
+  errno = saved;
+  return 1;
+}
+
+static void pxy_fork_prepare(void) {
+  pthread_mutex_lock(&table.lock);
+  for (size_t i = 0; i < table.nobjects; i++)
+    pthread_mutex_lock(&table.objects[i]->lock);
+}
+
+static void pxy_fork_parent(void) {
+  for (size_t i = table.nobjects; i > 0; i--)
+    pthread_mutex_unlock(&table.objects[i - 1]->lock);
+  pthread_mutex_unlock(&table.lock);
+}
+
+static void pxy_fork_child(void) {
+  for (size_t i = 0; i < table.nobjects; i++)
+    (void)pthread_mutex_init(&table.objects[i]->lock, NULL);
+  (void)pthread_mutex_init(&table.lock, NULL);
+  pxy_internal_depth = 0;
+}
+
+static void pxy_state_init(void) {
+  (void)pthread_atfork(pxy_fork_prepare, pxy_fork_parent, pxy_fork_child);
 }
 
 static void request(unsigned char *req, int op, const void *ip,
