@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s: %s\n", __LINE__, #x, strerror(errno)); exit(2); } } while (0)
@@ -1042,6 +1044,750 @@ static void udp_msg_ops(const char *host, const char *port) {
 	CHECK(close(unconn) == 0);
 }
 
+/* ---- Stage 11.7: MSG_PEEK, MSG_TRUNC, MSG_DONTWAIT, zero-length datagrams
+ * and short receive buffers, each in its own mode over the localnet direct
+ * UDP echo route. ---- */
+
+static long udp_elapsed_ms(const struct timespec *start) {
+	struct timespec now;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+	return (now.tv_sec - start->tv_sec) * 1000L +
+	       (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
+struct udp_delayed_send {
+	int fd;
+	struct sockaddr_in dest;
+	const char *payload;
+	size_t len;
+	long delay_ms;
+};
+
+/* Sends one datagram after a delay so a blocking receive can be shown to
+ * wait for it rather than return early. */
+static void *udp_delayed_sender(void *arg) {
+	struct udp_delayed_send *job = arg;
+	struct timespec ts = {job->delay_ms / 1000,
+	                      (job->delay_ms % 1000) * 1000000L};
+	while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+		;
+	CHECK(sendto(job->fd, job->payload, job->len, 0,
+	             (struct sockaddr *)&job->dest, sizeof(job->dest)) ==
+	      (ssize_t)job->len);
+	return NULL;
+}
+
+/* Waits until the endpoint has a datagram queued; used where a nonblocking
+ * socket must not race the echo reply. */
+static void udp_wait_readable(int fd) {
+	struct pollfd pfd = {fd, POLLIN, 0};
+	int ready;
+	do {
+		ready = poll(&pfd, 1, 5000);
+	} while (ready < 0 && errno == EINTR);
+	CHECK(ready == 1 && (pfd.revents & POLLIN));
+}
+
+#define UDP_EAGAIN (errno == EAGAIN || errno == EWOULDBLOCK)
+
+/* MSG_DONTWAIT (11.7): per-call nonblocking receive and send that works with
+ * and without O_NONBLOCK, never changes the descriptor flags, and leaves a
+ * queued datagram untouched. Without the flag a blocking socket waits. */
+static void udp_dontwait_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[64];
+	struct sockaddr_in src;
+	struct iovec iov = {buf, sizeof(buf)};
+	struct msghdr m = {0};
+	struct timespec start;
+	ssize_t n;
+
+	/* Fresh blocking socket: every receive API fails with EAGAIN/EWOULDBLOCK
+	 * on the empty queue instead of blocking, the msghdr stays untouched and
+	 * O_NONBLOCK stays clear. */
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	check_flags(fd, 0, 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	errno = 0;
+	CHECK(recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL) == -1);
+	CHECK(UDP_EAGAIN);
+	m.msg_name = &src;
+	m.msg_namelen = 12345;
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	m.msg_flags = 0x1234;
+	errno = 0;
+	CHECK(recvmsg(fd, &m, MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(m.msg_namelen == 12345 && m.msg_flags == 0x1234);
+	check_flags(fd, 0, 0);
+
+	/* Without the flag the same blocking socket waits for the datagram that
+	 * a helper thread sends 300 ms later. */
+	pthread_t thread;
+	struct udp_delayed_send job = {fd, echo, "delayed", 7, 300};
+	CHECK(pthread_create(&thread, NULL, udp_delayed_sender, &job) == 0);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 7 && memcmp(buf, "delayed", 7) == 0);
+	CHECK(udp_elapsed_ms(&start) >= 200);
+	CHECK(pthread_join(thread, NULL) == 0);
+
+	/* With a datagram queued, MSG_DONTWAIT returns it immediately. */
+	CHECK(sendto(fd, "queued", 6, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 6);
+	udp_wait_readable(fd);
+	n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+	CHECK(n == 6 && memcmp(buf, "queued", 6) == 0);
+	check_flags(fd, 0, 0);
+
+	/* Nonblocking socket: plain calls fail with EAGAIN/EWOULDBLOCK without
+	 * MSG_DONTWAIT, for recv/recvmsg and read/readv alike. */
+	int nb = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	CHECK(nb >= 0);
+	check_udp_endpoint(nb);
+	check_flags(nb, 1, 0);
+	errno = 0;
+	CHECK(recv(nb, buf, sizeof(buf), 0) == -1);
+	CHECK(UDP_EAGAIN);
+	errno = 0;
+	CHECK(recvmsg(nb, &m, 0) == -1);
+	CHECK(UDP_EAGAIN);
+	errno = 0;
+	CHECK(read(nb, buf, sizeof(buf)) == -1);
+	CHECK(UDP_EAGAIN);
+	struct iovec riov[2] = {{buf, 8}, {buf + 8, sizeof(buf) - 8}};
+	errno = 0;
+	CHECK(readv(nb, riov, 2) == -1);
+	CHECK(UDP_EAGAIN);
+	check_flags(nb, 1, 0);
+
+	/* Queued datagrams are delivered at once on the nonblocking socket,
+	 * with and without the flag. */
+	CHECK(sendto(nb, "nonblock", 8, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 8);
+	udp_wait_readable(nb);
+	n = recv(nb, buf, sizeof(buf), 0);
+	CHECK(n == 8 && memcmp(buf, "nonblock", 8) == 0);
+	CHECK(sendto(nb, "readv-nonblock", 14, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 14);
+	udp_wait_readable(nb);
+	n = readv(nb, riov, 2);
+	CHECK(n == 14 && memcmp(buf, "readv-nonblock", 14) == 0);
+	errno = 0;
+	CHECK(recv(nb, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* Clearing O_NONBLOCK makes the plain call block again while
+	 * MSG_DONTWAIT stays nonblocking on the same descriptor. */
+	int flags = fcntl(nb, F_GETFL);
+	CHECK(flags >= 0);
+	CHECK(fcntl(nb, F_SETFL, flags & ~O_NONBLOCK) == 0);
+	errno = 0;
+	CHECK(recv(nb, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(sendto(nb, "toggle", 6, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 6);
+	n = recv(nb, buf, sizeof(buf), 0);
+	CHECK(n == 6 && memcmp(buf, "toggle", 6) == 0);
+	check_flags(nb, 0, 0);
+
+	/* Send side: MSG_DONTWAIT is accepted on blocking and nonblocking
+	 * sockets, returns the payload length and does not alter the flags. */
+	CHECK(sendto(fd, "send-blocking", 13, MSG_DONTWAIT,
+	             (struct sockaddr *)&echo, sizeof(echo)) == 13);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 13 && memcmp(buf, "send-blocking", 13) == 0);
+	check_flags(fd, 0, 0);
+	CHECK(sendto(nb, "send-nonblock", 13, MSG_DONTWAIT,
+	             (struct sockaddr *)&echo, sizeof(echo)) == 13);
+	udp_wait_readable(nb);
+	n = recv(nb, buf, sizeof(buf), MSG_DONTWAIT);
+	CHECK(n == 13 && memcmp(buf, "send-nonblock", 13) == 0);
+	check_flags(nb, 0, 0);
+
+	CHECK(close(nb) == 0);
+	CHECK(close(fd) == 0);
+}
+
+/* MSG_PEEK (11.7): the next datagram is returned with its source without
+ * being consumed, so repeated peeks and the following receive all see the
+ * same data. Short buffers, MSG_TRUNC and zero-length datagrams follow the
+ * Linux rules, and the connected filter still applies to peeks. */
+static void udp_peek_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	const char *alt_spec = getenv("PXY_TEST_UDP_ALT");
+	CHECK(alt_spec != NULL);
+	struct sockaddr_in alt = udp_hostport(alt_spec);
+	char buf[64];
+	char shortbuf[5];
+	char a[2] = {0}, b[2] = {0};
+	struct sockaddr_in src;
+	socklen_t srclen;
+	struct iovec iov = {buf, sizeof(buf)};
+	struct msghdr m = {0};
+	struct iovec siov[2] = {{a, 2}, {b, 2}};
+	struct msghdr sm = {0};
+	struct timespec start;
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* Two datagrams in flight: every peek returns the first one with the
+	 * echo server as its source. */
+	CHECK(sendto(fd, "peek-first", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	CHECK(sendto(fd, "peek-second", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	for (int i = 0; i < 3; i++) {
+		memset(&src, 0, sizeof(src));
+		srclen = sizeof(src);
+		memset(buf, 0xCC, sizeof(buf));
+		n = recvfrom(fd, buf, sizeof(buf), MSG_PEEK,
+		             (struct sockaddr *)&src, &srclen);
+		CHECK(n == 10 && memcmp(buf, "peek-first\xCC", 11) == 0);
+		CHECK(srclen == sizeof(struct sockaddr_in));
+		CHECK(src.sin_family == AF_INET && src.sin_port == echo.sin_port);
+		CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+	}
+	m.msg_name = &src;
+	m.msg_namelen = sizeof(src);
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	m.msg_flags = 0x1234;
+	n = recvmsg(fd, &m, MSG_PEEK);
+	CHECK(n == 10 && memcmp(buf, "peek-first", 10) == 0);
+	CHECK(m.msg_flags == 0 && m.msg_namelen == sizeof(src));
+	CHECK(src.sin_port == echo.sin_port);
+
+	/* The consuming receive returns the same data and source, and the next
+	 * peek shows the second datagram. */
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 10 && memcmp(buf, "peek-first", 10) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_port == echo.sin_port);
+	n = recv(fd, buf, sizeof(buf), MSG_PEEK);
+	CHECK(n == 11 && memcmp(buf, "peek-second", 11) == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 11 && memcmp(buf, "peek-second", 11) == 0);
+
+	/* Short buffer: the peek copies a prefix and keeps the whole datagram;
+	 * MSG_PEEK|MSG_TRUNC reports the full length and still keeps it. */
+	CHECK(sendto(fd, "0123456789", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	memset(shortbuf, 0xCC, sizeof(shortbuf));
+	n = recv(fd, shortbuf, 4, MSG_PEEK);
+	CHECK(n == 4 && memcmp(shortbuf, "0123\xCC", 5) == 0);
+	memset(shortbuf, 0xCC, sizeof(shortbuf));
+	n = recv(fd, shortbuf, 4, MSG_PEEK | MSG_TRUNC);
+	CHECK(n == 10 && memcmp(shortbuf, "0123\xCC", 5) == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 10 && memcmp(buf, "0123456789", 10) == 0);
+
+	/* recvmsg peek with a short buffer reports MSG_TRUNC; the datagram is
+	 * only consumed by the final receive. */
+	CHECK(sendto(fd, "klmnopqrst", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	sm.msg_name = &src;
+	sm.msg_namelen = sizeof(src);
+	sm.msg_iov = siov;
+	sm.msg_iovlen = 2;
+	sm.msg_flags = 0x1234;
+	n = recvmsg(fd, &sm, MSG_PEEK);
+	CHECK(n == 4 && memcmp(a, "kl", 2) == 0 && memcmp(b, "mn", 2) == 0);
+	CHECK(sm.msg_flags == MSG_TRUNC && src.sin_port == echo.sin_port);
+	n = recvmsg(fd, &sm, MSG_PEEK | MSG_TRUNC);
+	CHECK(n == 10 && sm.msg_flags == MSG_TRUNC);
+	struct iovec fiov = {buf, sizeof(buf)};
+	sm.msg_iov = &fiov;
+	sm.msg_iovlen = 1;
+	sm.msg_flags = 0x1234;
+	n = recvmsg(fd, &sm, 0);
+	CHECK(n == 10 && memcmp(buf, "klmnopqrst", 10) == 0);
+	CHECK(sm.msg_flags == 0);
+
+	/* A zero-length datagram peeks as 0 with its source and is not consumed
+	 * by the peek; the datagram behind it is still next in order. */
+	CHECK(sendto(fd, NULL, 0, 0, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	CHECK(sendto(fd, "after-empty", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	memset(&src, 0, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), MSG_PEEK, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_port == echo.sin_port);
+	n = recv(fd, buf, sizeof(buf), MSG_PEEK);
+	CHECK(n == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 11 && memcmp(buf, "after-empty", 11) == 0);
+
+	/* Empty queue: MSG_PEEK|MSG_DONTWAIT reports EAGAIN; a blocking peek
+	 * waits for a datagram sent later and still leaves it queued. */
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	pthread_t thread;
+	struct udp_delayed_send job = {fd, echo, "peek-late", 9, 300};
+	CHECK(pthread_create(&thread, NULL, udp_delayed_sender, &job) == 0);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	n = recv(fd, buf, sizeof(buf), MSG_PEEK);
+	CHECK(n == 9 && memcmp(buf, "peek-late", 9) == 0);
+	CHECK(udp_elapsed_ms(&start) >= 200);
+	CHECK(pthread_join(thread, NULL) == 0);
+	n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+	CHECK(n == 9 && memcmp(buf, "peek-late", 9) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(close(fd) == 0);
+
+	/* Connected socket: the committed peer's datagram is peeked with its
+	 * source. The reply from the other echo server is filtered out and
+	 * never delivered, whether it is ahead of or behind the peer's reply. */
+	int conn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(conn >= 0);
+	CHECK(connect(conn, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	CHECK(sendto(conn, "from-alt", 8, 0, (struct sockaddr *)&alt,
+	             sizeof(alt)) == 8);
+	CHECK(send(conn, "from-peer", 9, 0) == 9);
+	memset(&src, 0, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(conn, buf, sizeof(buf), MSG_PEEK, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 9 && memcmp(buf, "from-peer", 9) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_port == echo.sin_port);
+	n = recv(conn, buf, sizeof(buf), 0);
+	CHECK(n == 9 && memcmp(buf, "from-peer", 9) == 0);
+	errno = 0;
+	CHECK(recv(conn, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(close(conn) == 0);
+}
+
+/* MSG_TRUNC (11.7): a short buffer returns the full datagram length while
+ * copying the prefix, the remainder is discarded, and recvmsg records
+ * MSG_TRUNC in msg_flags whenever the datagram did not fit. */
+static void udp_trunc_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[64];
+	char shortbuf[6];
+	char a[2] = {0}, b[2] = {0};
+	struct sockaddr_in src;
+	socklen_t srclen;
+	struct iovec siov[3] = {{a, 2}, {NULL, 0}, {b, 2}};
+	struct msghdr m = {0};
+	struct iovec fiov = {buf, sizeof(buf)};
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* recvfrom: full length, prefix copied, source reported, consumed. */
+	CHECK(sendto(fd, "trunc-recvfrom", 14, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 14);
+	memset(shortbuf, 0xCC, sizeof(shortbuf));
+	memset(&src, 0, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, shortbuf, 5, MSG_TRUNC, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 14 && memcmp(shortbuf, "trunc\xCC", 6) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* recv: the prefix is copied; a zero-length buffer still returns the
+	 * full length. Both consume the datagram. */
+	CHECK(sendto(fd, "trunc-recv", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	memset(shortbuf, 0xCC, sizeof(shortbuf));
+	n = recv(fd, shortbuf, 4, MSG_TRUNC);
+	CHECK(n == 10 && memcmp(shortbuf, "trun\xCC", 5) == 0);
+	CHECK(sendto(fd, "zero-buffer", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	n = recv(fd, NULL, 0, MSG_TRUNC);
+	CHECK(n == 11);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* A buffer that fits returns the ordinary length; a zero-length
+	 * datagram is not truncated and returns 0 rather than an error. */
+	CHECK(sendto(fd, "fits-buffer", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	memset(buf, 0, sizeof(buf));
+	n = recv(fd, buf, sizeof(buf), MSG_TRUNC);
+	CHECK(n == 11 && memcmp(buf, "fits-buffer", 11) == 0);
+	CHECK(sendto(fd, NULL, 0, 0, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	errno = 0;
+	n = recv(fd, buf, sizeof(buf), MSG_TRUNC);
+	CHECK(n == 0 && errno == 0);
+
+	/* recvmsg: a scattered prefix is copied in iovec order and msg_flags
+	 * carries MSG_TRUNC with and without the flag in the call. */
+	m.msg_name = &src;
+	m.msg_namelen = sizeof(src);
+	m.msg_iov = siov;
+	m.msg_iovlen = 3;
+	CHECK(sendto(fd, "0123456789", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	m.msg_flags = 0x1234;
+	n = recvmsg(fd, &m, 0);
+	CHECK(n == 4 && memcmp(a, "01", 2) == 0 && memcmp(b, "23", 2) == 0);
+	CHECK(m.msg_flags == MSG_TRUNC);
+	CHECK(m.msg_namelen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(sendto(fd, "0123456789", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	m.msg_flags = 0;
+	n = recvmsg(fd, &m, MSG_TRUNC);
+	CHECK(n == 10 && memcmp(a, "01", 2) == 0 && memcmp(b, "23", 2) == 0);
+	CHECK(m.msg_flags == MSG_TRUNC);
+	errno = 0;
+	CHECK(recvmsg(fd, &m, MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* A fitting buffer leaves msg_flags clear even with MSG_TRUNC passed. */
+	m.msg_iov = &fiov;
+	m.msg_iovlen = 1;
+	CHECK(sendto(fd, "fits-buffer", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	m.msg_flags = 0x1234;
+	n = recvmsg(fd, &m, 0);
+	CHECK(n == 11 && memcmp(buf, "fits-buffer", 11) == 0 && m.msg_flags == 0);
+	CHECK(sendto(fd, "fits-buffer", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	m.msg_flags = 0x1234;
+	n = recvmsg(fd, &m, MSG_TRUNC);
+	CHECK(n == 11 && m.msg_flags == 0);
+
+	/* No iovec at all: returns 0 with MSG_TRUNC for data and consumes it;
+	 * an empty datagram leaves the flag clear. */
+	struct msghdr empty = {0};
+	CHECK(sendto(fd, "0123456789", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	empty.msg_flags = 0;
+	n = recvmsg(fd, &empty, 0);
+	CHECK(n == 0 && empty.msg_flags == MSG_TRUNC);
+	errno = 0;
+	CHECK(recvmsg(fd, &empty, MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(sendto(fd, NULL, 0, 0, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	empty.msg_flags = 0x1234;
+	n = recvmsg(fd, &empty, 0);
+	CHECK(n == 0 && empty.msg_flags == 0);
+
+	/* Send side: MSG_TRUNC is accepted and ignored. */
+	CHECK(sendto(fd, "send-trunc", 10, MSG_TRUNC, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 10 && memcmp(buf, "send-trunc", 10) == 0);
+	CHECK(close(fd) == 0);
+}
+
+/* Zero-length datagrams (11.7): sendto(NULL, 0), send(NULL, 0), write(fd,
+ * buf, 0) and sendmsg with no or empty iovecs each create an empty datagram
+ * that the echo returns. Every receive API then returns 0 with a valid
+ * source instead of EOF or EAGAIN, and queue order is preserved. */
+static void udp_zero_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[64];
+	struct sockaddr_in src;
+	socklen_t srclen;
+	struct iovec iov = {buf, sizeof(buf)};
+	struct msghdr m = {0};
+	ssize_t n;
+
+	int unconn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(unconn >= 0);
+	check_udp_endpoint(unconn);
+
+	/* A destination is still required for an empty datagram. */
+	errno = 0;
+	CHECK(send(unconn, NULL, 0, 0) == -1 && errno == EDESTADDRREQ);
+	errno = 0;
+	CHECK(sendto(unconn, "", 0, 0, NULL, 0) == -1 && errno == EDESTADDRREQ);
+	errno = 0;
+	CHECK(sendmsg(unconn, &m, 0) == -1 && errno == EDESTADDRREQ);
+
+	/* sendto(NULL, 0) and sendto(buf, 0) create empty datagrams: recvfrom
+	 * and recv return 0 with the echo server as source and the buffer
+	 * untouched, then the queue is empty. */
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 0);
+	memset(buf, 0xCC, sizeof(buf));
+	memset(&src, 0, sizeof(src));
+	srclen = sizeof(src);
+	errno = 0;
+	n = recvfrom(unconn, buf, sizeof(buf), 0, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 0 && errno == 0 && buf[0] == (char)0xCC);
+	CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_family == AF_INET);
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+	CHECK(sendto(unconn, "", 0, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 0);
+	n = recv(unconn, buf, sizeof(buf), 0);
+	CHECK(n == 0 && buf[0] == (char)0xCC);
+	errno = 0;
+	CHECK(recv(unconn, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* sendmsg with no iovecs and with only empty iovecs creates two empty
+	 * datagrams; recvmsg returns 0 for each with msg_flags clear. */
+	struct iovec eio[2] = {{NULL, 0}, {"", 0}};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	CHECK(sendmsg(unconn, &m, 0) == 0);
+	m.msg_iov = eio;
+	m.msg_iovlen = 2;
+	CHECK(sendmsg(unconn, &m, 0) == 0);
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &src;
+	m.msg_namelen = sizeof(src);
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	for (int i = 0; i < 2; i++) {
+		memset(&src, 0, sizeof(src));
+		m.msg_flags = 0x1234;
+		n = recvmsg(unconn, &m, 0);
+		CHECK(n == 0 && m.msg_flags == 0 && m.msg_controllen == 0);
+		CHECK(m.msg_namelen == sizeof(struct sockaddr_in));
+		CHECK(src.sin_port == echo.sin_port && buf[0] == (char)0xCC);
+	}
+
+	/* An empty datagram is a real queue entry: the datagrams around it
+	 * keep their order, and MSG_TRUNC or a zero-length buffer report it as
+	 * 0 rather than EAGAIN. */
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 0);
+	CHECK(sendto(unconn, "second", 6, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 6);
+	n = recv(unconn, buf, sizeof(buf), 0);
+	CHECK(n == 0);
+	n = recv(unconn, buf, sizeof(buf), 0);
+	CHECK(n == 6 && memcmp(buf, "second", 6) == 0);
+	CHECK(sendto(unconn, "first", 5, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 5);
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 0);
+	n = recv(unconn, buf, sizeof(buf), 0);
+	CHECK(n == 5 && memcmp(buf, "first", 5) == 0);
+	n = recv(unconn, buf, sizeof(buf), 0);
+	CHECK(n == 0);
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 0);
+	n = recv(unconn, buf, sizeof(buf), MSG_TRUNC);
+	CHECK(n == 0);
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 0);
+	n = recv(unconn, NULL, 0, 0);
+	CHECK(n == 0);
+	errno = 0;
+	CHECK(recv(unconn, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* Connected socket: send(NULL, 0) and write(fd, buf, 0) send empty
+	 * datagrams; read and readv return 0 for them and the socket stays
+	 * usable afterwards, so 0 is not treated as EOF. */
+	int conn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(conn >= 0);
+	CHECK(connect(conn, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	CHECK(send(conn, NULL, 0, 0) == 0);
+	CHECK(send(conn, "", 0, 0) == 0);
+	CHECK(write(conn, "x", 0) == 0);
+	for (int i = 0; i < 3; i++) {
+		memset(buf, 0xCC, sizeof(buf));
+		n = read(conn, buf, sizeof(buf));
+		CHECK(n == 0 && buf[0] == (char)0xCC);
+	}
+	CHECK(write(conn, "x", 0) == 0);
+	struct iovec riov[2] = {{buf, 4}, {buf + 4, 4}};
+	memset(buf, 0xCC, sizeof(buf));
+	n = readv(conn, riov, 2);
+	CHECK(n == 0 && buf[0] == (char)0xCC);
+
+	/* read(fd, buf, 0) and zero-capacity readv return 0 without consuming
+	 * the queued datagram, unlike recv(fd, NULL, 0). */
+	CHECK(write(conn, "kept", 4) == 4);
+	CHECK(read(conn, buf, 0) == 0);
+	struct iovec zero[2] = {{NULL, 0}, {buf, 0}};
+	CHECK(readv(conn, zero, 2) == 0);
+	n = read(conn, buf, sizeof(buf));
+	CHECK(n == 4 && memcmp(buf, "kept", 4) == 0);
+	CHECK(write(conn, "alive", 5) == 5);
+	n = read(conn, buf, sizeof(buf));
+	CHECK(n == 5 && memcmp(buf, "alive", 5) == 0);
+	CHECK(close(conn) == 0);
+	CHECK(close(unconn) == 0);
+}
+
+/* Short receive buffers (11.7): a buffer smaller than the datagram copies
+ * the prefix and discards the rest for every receive API, so the following
+ * datagram is received whole. The full IPC frame is consumed first, which
+ * also holds for a datagram far larger than the buffer. */
+static void udp_short_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[64];
+	char a[3] = {0}, b[4] = {0};
+	struct sockaddr_in src;
+	socklen_t srclen;
+	struct iovec siov[3] = {{a, 3}, {NULL, 0}, {b, 4}};
+	struct msghdr m = {0};
+	struct iovec fiov = {buf, sizeof(buf)};
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* recvfrom: the prefix is copied and the source reported; the next
+	 * datagram arrives intact. */
+	CHECK(sendto(fd, "short-recvfrom-A", 16, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 16);
+	CHECK(sendto(fd, "short-recvfrom-B", 16, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 16);
+	memset(buf, 0xCC, sizeof(buf));
+	memset(&src, 0, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, 7, 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 7 && memcmp(buf, "short-r\xCC", 8) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_port == echo.sin_port);
+	n = recvfrom(fd, buf, sizeof(buf), 0, NULL, NULL);
+	CHECK(n == 16 && memcmp(buf, "short-recvfrom-B", 16) == 0);
+
+	/* recv. */
+	CHECK(sendto(fd, "short-recv-A", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	CHECK(sendto(fd, "short-recv-B", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	memset(buf, 0xCC, sizeof(buf));
+	n = recv(fd, buf, 7, 0);
+	CHECK(n == 7 && memcmp(buf, "short-r\xCC", 8) == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 12 && memcmp(buf, "short-recv-B", 12) == 0);
+
+	/* recvmsg: the prefix is scattered in iovec order with MSG_TRUNC set. */
+	m.msg_iov = siov;
+	m.msg_iovlen = 3;
+	CHECK(sendto(fd, "short-recvmsg-A", 15, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 15);
+	CHECK(sendto(fd, "short-recvmsg-B", 15, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 15);
+	m.msg_flags = 0x1234;
+	n = recvmsg(fd, &m, 0);
+	CHECK(n == 7 && memcmp(a, "sho", 3) == 0 && memcmp(b, "rt-r", 4) == 0);
+	CHECK(m.msg_flags == MSG_TRUNC);
+	m.msg_iov = &fiov;
+	m.msg_iovlen = 1;
+	m.msg_flags = 0x1234;
+	memset(buf, 0xCC, sizeof(buf));
+	n = recvmsg(fd, &m, 0);
+	CHECK(n == 15 && memcmp(buf, "short-recvmsg-B", 15) == 0);
+	CHECK(buf[15] == (char)0xCC && m.msg_flags == 0);
+
+	/* read/readv have no flags: the prefix is returned without any
+	 * MSG_TRUNC indication and the rest is dropped. */
+	CHECK(sendto(fd, "short-read-A", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	CHECK(sendto(fd, "short-read-B", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	memset(buf, 0xCC, sizeof(buf));
+	n = read(fd, buf, 7);
+	CHECK(n == 7 && memcmp(buf, "short-r\xCC", 8) == 0);
+	n = read(fd, buf, sizeof(buf));
+	CHECK(n == 12 && memcmp(buf, "short-read-B", 12) == 0);
+	CHECK(sendto(fd, "short-readv-A", 13, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 13);
+	CHECK(sendto(fd, "short-readv-B", 13, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 13);
+	memset(a, 0, sizeof(a));
+	memset(b, 0, sizeof(b));
+	n = readv(fd, siov, 3);
+	CHECK(n == 7 && memcmp(a, "sho", 3) == 0 && memcmp(b, "rt-r", 4) == 0);
+	memset(buf, 0xCC, sizeof(buf));
+	n = readv(fd, &fiov, 1);
+	CHECK(n == 13 && memcmp(buf, "short-readv-B", 13) == 0);
+	CHECK(buf[13] == (char)0xCC);
+
+	/* One byte short: only the last byte is lost and nothing leaks into the
+	 * next receive; MSG_TRUNC reports the real size. */
+	CHECK(sendto(fd, "nine-byte", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	memset(buf, 0xCC, sizeof(buf));
+	n = recv(fd, buf, 8, 0);
+	CHECK(n == 8 && memcmp(buf, "nine-byt\xCC", 9) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(sendto(fd, "nine-byte", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	n = recv(fd, buf, 8, MSG_TRUNC);
+	CHECK(n == 9 && memcmp(buf, "nine-byt", 8) == 0);
+
+	/* Zero-length buffers: recv() consumes the datagram and returns 0,
+	 * while read() and zero-capacity readv() return 0 without consuming. */
+	CHECK(sendto(fd, "consumed", 8, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 8);
+	n = recv(fd, NULL, 0, 0);
+	CHECK(n == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(sendto(fd, "kept", 4, 0, (struct sockaddr *)&echo, sizeof(echo)) ==
+	      4);
+	CHECK(read(fd, buf, 0) == 0);
+	struct iovec zero[2] = {{NULL, 0}, {buf, 0}};
+	CHECK(readv(fd, zero, 2) == 0);
+	n = read(fd, buf, sizeof(buf));
+	CHECK(n == 4 && memcmp(buf, "kept", 4) == 0);
+
+	/* A datagram far larger than the buffer: the frame is consumed whole,
+	 * the user gets its prefix and the next datagram is intact. */
+	enum { BIG = 40000 };
+	unsigned char *big = malloc(BIG);
+	unsigned char *prefix = malloc(1000);
+	CHECK(big != NULL && prefix != NULL);
+	for (size_t i = 0; i < BIG; i++)
+		big[i] = (unsigned char)(i * 31u + 7u);
+	CHECK(sendto(fd, big, BIG, 0, (struct sockaddr *)&echo, sizeof(echo)) ==
+	      BIG);
+	CHECK(sendto(fd, "after-big", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	memset(prefix, 0, 1000);
+	n = recv(fd, prefix, 1000, 0);
+	CHECK(n == 1000 && memcmp(prefix, big, 1000) == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 9 && memcmp(buf, "after-big", 9) == 0);
+	CHECK(sendto(fd, big, BIG, 0, (struct sockaddr *)&echo, sizeof(echo)) ==
+	      BIG);
+	n = recv(fd, prefix, 1000, MSG_TRUNC);
+	CHECK(n == BIG && memcmp(prefix, big, 1000) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	free(big);
+	free(prefix);
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -1118,6 +1864,16 @@ int main(int argc, char **argv) {
 		udp_msg_ops(host, port);
 	} else if (!strcmp(mode, "udp-rw")) {
 		udp_rw_ops(host, port);
+	} else if (!strcmp(mode, "udp-peek")) {
+		udp_peek_ops(host, port);
+	} else if (!strcmp(mode, "udp-trunc")) {
+		udp_trunc_ops(host, port);
+	} else if (!strcmp(mode, "udp-dontwait")) {
+		udp_dontwait_ops(host, port);
+	} else if (!strcmp(mode, "udp-zero")) {
+		udp_zero_ops(host, port);
+	} else if (!strcmp(mode, "udp-short")) {
+		udp_short_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

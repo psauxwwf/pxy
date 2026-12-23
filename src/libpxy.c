@@ -1090,11 +1090,14 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
     if (malformed || filtered) {
       if (read_flags & MSG_PEEK) {
         /* Discard the peeked bad/filtered record so the next iteration can
-         * advance to the following frame; keep MSG_DONTWAIT to avoid blocking
-         * if another reader already consumed it. */
+         * advance to the following frame. The discard is always nonblocking:
+         * the record was just seen in the queue, so waiting here could only
+         * stall when another reader consumed it first, and a blocking wait
+         * would then swallow the next (possibly valid) frame. The caller's
+         * MSG_DONTWAIT still decides whether the following peek waits. */
         for (;;) {
-          ssize_t discard = real_recvfrom(fd, frame, frame_cap,
-                                          read_flags & MSG_DONTWAIT, NULL, NULL);
+          ssize_t discard =
+              real_recvfrom(fd, frame, frame_cap, MSG_DONTWAIT, NULL, NULL);
           if (discard < 0 && errno == EINTR)
             continue;
           break;

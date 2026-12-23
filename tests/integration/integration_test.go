@@ -808,6 +808,74 @@ func TestUDPReadWriteReadvWritev(t *testing.T) {
 	}
 }
 
+// directUDPConf routes the loopback echo servers through the broker's direct
+// UDP route; the proxy entry is never contacted.
+func directUDPConf() string {
+	return "localnet: [{network: 127.0.0.1/32}]\n" +
+		"proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+}
+
+func TestUDPPeek(t *testing.T) {
+	echo := localUDPEcho(t)
+	alt := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-peek", "127.0.0.1", echo.port,
+		"PXY_TEST_UDP_ALT=127.0.0.1:"+alt.port); err != nil {
+		t.Fatalf("UDP MSG_PEEK client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{
+		"peek-first", "peek-second", "0123456789", "klmnopqrst", "",
+		"after-empty", "peek-late", "from-peer",
+	})
+	// The datagram sent to the other server reached it, although its reply
+	// was filtered on the connected socket and never delivered to the client.
+	waitUDPPayloads(t, alt, []string{"from-alt"})
+}
+
+func TestUDPTrunc(t *testing.T) {
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-trunc", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP MSG_TRUNC client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{
+		"trunc-recvfrom", "trunc-recv", "zero-buffer", "fits-buffer", "",
+		"0123456789", "send-trunc",
+	})
+}
+
+func TestUDPDontWait(t *testing.T) {
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-dontwait", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP MSG_DONTWAIT client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{
+		"delayed", "queued", "nonblock", "readv-nonblock", "toggle",
+		"send-blocking", "send-nonblock",
+	})
+}
+
+func TestUDPZeroPayload(t *testing.T) {
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-zero", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP zero-length datagram client: %v\n%s", err, out)
+	}
+	// The empty payload proves the zero-length datagrams reached the echo
+	// server through the broker rather than being dropped by the shim.
+	waitUDPPayloads(t, echo, []string{"", "second", "first", "kept", "alive"})
+}
+
+func TestUDPShortBuffer(t *testing.T) {
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-short", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP short buffer client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{
+		"short-recvfrom-A", "short-recvfrom-B", "short-recv-A", "short-recv-B",
+		"short-recvmsg-A", "short-recvmsg-B", "short-read-A", "short-read-B",
+		"short-readv-A", "short-readv-B", "nine-byte", "consumed", "kept",
+		"after-big",
+	})
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name, socket string

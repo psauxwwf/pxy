@@ -1,5 +1,6 @@
-/* Offline checks for the Stage 11.1 outbound UDP IPC frame helpers.
- * Includes the shim source directly to reach its internal static helpers. */
+/* Offline checks for the UDP IPC frame and datagram helpers (Stages 11.1,
+ * 11.4 and 11.7). Includes the shim source directly to reach its internal
+ * static helpers. */
 #define _GNU_SOURCE
 #include "../src/libpxy.c"
 
@@ -583,6 +584,671 @@ static void test_recv_message_malformed_filter_and_eof(void) {
   CHECK(real_close(sv[1]) == 0);
 }
 
+/* ---- Stage 11.7: MSG_PEEK, MSG_TRUNC, MSG_DONTWAIT, zero-length datagrams
+ * and short receive buffers, exercised on the shim helpers over a raw
+ * SOCK_SEQPACKET socketpair that stands in for the broker endpoint. ---- */
+
+#define IS_EAGAIN (errno == EAGAIN || errno == EWOULDBLOCK)
+
+static long long monotonic_ms(void) {
+  struct timespec ts;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Sleep, then either write one frame to the endpoint's peer or read a fixed
+ * number of records from it; proves that a blocking call really waits. The
+ * read count must empty the queue: Linux does not resume a SOCK_SEQPACKET
+ * sender blocked on a full queue after a single record is read, only once
+ * enough of the queue has been freed. */
+struct delayed_io {
+  int fd;
+  int write; /* 1: write one frame, 0: read len records */
+  unsigned char frame[64];
+  size_t len;
+  long delay_ms;
+};
+
+static void *delayed_io_thread(void *arg) {
+  struct delayed_io *job = arg;
+  struct timespec ts = {job->delay_ms / 1000,
+                        (job->delay_ms % 1000) * 1000000L};
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+    ;
+  if (job->write) {
+    send_test_record(job->fd, job->frame, job->len);
+    return NULL;
+  }
+  for (size_t i = 0; i < job->len; i++)
+    CHECK(real_recv(job->fd, job->frame, sizeof(job->frame), 0) >= 0);
+  return NULL;
+}
+
+/* MSG_PEEK: the next datagram is returned with its source without being
+ * consumed, so repeated peeks and the final receive all see the same data.
+ * Short buffers and MSG_TRUNC follow Linux, a zero-length datagram is a real
+ * queue entry rather than EOF, and the connected filter still applies. */
+static void test_peek_keeps_datagram_and_source(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, other, got;
+  socklen_t gotlen;
+  unsigned char frame[64];
+  unsigned char buf[32];
+  pthread_t thread;
+  struct delayed_io job;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "192.0.2.77", 7777);
+  make_addr(&other, "192.0.2.78", 7778);
+
+  /* Two queued datagrams: every peek returns the head and its source. */
+  size_t len = make_response_frame(frame, &src, "head", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  len = make_response_frame(frame, &other, "tail", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  for (int i = 0; i < 3; i++) {
+    memset(&got, 0, sizeof(got));
+    gotlen = sizeof(got);
+    memset(buf, 0xCC, sizeof(buf));
+    CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK,
+                               (struct sockaddr *)&got, &gotlen) == 4);
+    CHECK(memcmp(buf, "head\xCC", 5) == 0);
+    CHECK(gotlen == sizeof(struct sockaddr_in) && got.sin_family == AF_INET);
+    CHECK(got.sin_port == src.sin_port &&
+          got.sin_addr.s_addr == src.sin_addr.s_addr);
+  }
+  struct iovec iov = {buf, sizeof(buf)};
+  struct msghdr msg = {0};
+  msg.msg_name = &got;
+  msg.msg_namelen = sizeof(got);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_flags = 0x1234;
+  memset(&got, 0, sizeof(got));
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, MSG_PEEK) == 4);
+  CHECK(memcmp(buf, "head", 4) == 0 && msg.msg_flags == 0);
+  CHECK(msg.msg_namelen == sizeof(got) && got.sin_port == src.sin_port);
+
+  /* The consuming receive returns the same data and source; the next peek
+   * shows the following datagram. */
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0,
+                             (struct sockaddr *)&got, &gotlen) == 4);
+  CHECK(memcmp(buf, "head\xCC", 5) == 0 && got.sin_port == src.sin_port);
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK,
+                             (struct sockaddr *)&got, &gotlen) == 4);
+  CHECK(memcmp(buf, "tail", 4) == 0 && got.sin_port == other.sin_port);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        4);
+  CHECK(memcmp(buf, "tail", 4) == 0);
+
+  /* Short buffer: the peek copies a prefix and leaves the whole datagram. */
+  len = make_response_frame(frame, &src, "0123456789", 10, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, 4, MSG_PEEK, NULL, NULL) == 4);
+  CHECK(memcmp(buf, "0123\xCC", 5) == 0);
+  /* MSG_PEEK|MSG_TRUNC reports the full length and still keeps it queued. */
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, 4, MSG_PEEK | MSG_TRUNC, NULL,
+                             NULL) == 10);
+  CHECK(memcmp(buf, "0123\xCC", 5) == 0);
+  /* recvmsg peek with a short buffer sets MSG_TRUNC and keeps the frame. */
+  char a[2] = {0}, b[2] = {0};
+  struct iovec siov[2] = {{a, 2}, {b, 2}};
+  struct msghdr smsg = {0};
+  smsg.msg_iov = siov;
+  smsg.msg_iovlen = 2;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &smsg, MSG_PEEK) == 4);
+  CHECK(memcmp(a, "01", 2) == 0 && memcmp(b, "23", 2) == 0);
+  CHECK(smsg.msg_flags == MSG_TRUNC);
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &smsg, MSG_PEEK | MSG_TRUNC) ==
+        10);
+  CHECK(smsg.msg_flags == MSG_TRUNC);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        10);
+  CHECK(memcmp(buf, "0123456789", 10) == 0);
+
+  /* Peeking a zero-length datagram returns 0 and does not consume it. */
+  len = make_response_frame(frame, &src, NULL, 0, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK,
+                             (struct sockaddr *)&got, &gotlen) == 0);
+  CHECK(gotlen == sizeof(got) && got.sin_port == src.sin_port);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK, NULL,
+                             NULL) == 0);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        0);
+
+  /* Empty queue: MSG_PEEK|MSG_DONTWAIT reports EAGAIN; a frame arriving
+   * later is seen by a blocking peek, which then leaves it queued. */
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf),
+                             MSG_PEEK | MSG_DONTWAIT, NULL, NULL) == -1);
+  CHECK(IS_EAGAIN);
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "late", 4, 0, 0);
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  long long started = monotonic_ms();
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK, NULL,
+                             NULL) == 4);
+  CHECK(monotonic_ms() - started >= 150);
+  CHECK(memcmp(buf, "late", 4) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == 4);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* Connected filter applies to peeks on a blocking socket: the non-matching
+   * head is discarded and the peer's datagram is returned. */
+  obj.state = PXY_SOCKET_CONNECTED;
+  obj.connected = 1;
+  obj.peer = src;
+  len = make_response_frame(frame, &other, "drop", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  len = make_response_frame(frame, &src, "keep", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_PEEK,
+                             (struct sockaddr *)&got, &gotlen) == 4);
+  CHECK(memcmp(buf, "keep", 4) == 0 && got.sin_port == src.sin_port);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        4);
+  CHECK(memcmp(buf, "keep", 4) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
+/* MSG_TRUNC: a short buffer returns the full datagram length and copies the
+ * prefix; recvmsg records MSG_TRUNC in msg_flags whenever the datagram did
+ * not fit. The remainder is discarded so the queue continues with the next
+ * datagram, and the send side accepts and ignores the flag. */
+static void test_trunc_reports_full_length(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, got;
+  socklen_t gotlen;
+  unsigned char frame[64], raw[64];
+  unsigned char buf[32];
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "198.51.100.9", 6000);
+
+  /* recvfrom: full length, prefix copied, source reported, consumed. */
+  size_t len = make_response_frame(frame, &src, "truncation", 10, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(buf, 0xCC, sizeof(buf));
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, 5, MSG_TRUNC,
+                             (struct sockaddr *)&got, &gotlen) == 10);
+  CHECK(memcmp(buf, "trunc\xCC", 6) == 0);
+  CHECK(gotlen == sizeof(got) && got.sin_port == src.sin_port);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* A zero-length buffer still returns the full length and consumes. */
+  len = make_response_frame(frame, &src, "zero-buffer", 11, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, NULL, 0, MSG_TRUNC, NULL, NULL) ==
+        11);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* A buffer that fits returns the ordinary length. */
+  len = make_response_frame(frame, &src, "fits", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_TRUNC, NULL,
+                             NULL) == 4);
+  CHECK(memcmp(buf, "fits", 4) == 0);
+
+  /* A zero-length datagram is not truncated: 0, not an error. */
+  len = make_response_frame(frame, &src, NULL, 0, 0, 0);
+  send_test_record(sv[0], frame, len);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_TRUNC, NULL,
+                             NULL) == 0);
+  CHECK(errno == 0);
+
+  /* recvmsg: MSG_TRUNC is set with or without the flag in the call. */
+  char a[2] = {0}, b[3] = {0}, c[1] = {0};
+  struct iovec iov[4] = {{a, 2}, {NULL, 0}, {b, 3}, {c, 1}};
+  struct msghdr msg = {0};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = 4;
+  len = make_response_frame(frame, &src, "abcdefghijkl", 12, 0, 0);
+  send_test_record(sv[0], frame, len);
+  msg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, 0) == 6);
+  CHECK(memcmp(a, "ab", 2) == 0 && memcmp(b, "cde", 3) == 0 && c[0] == 'f');
+  CHECK(msg.msg_flags == MSG_TRUNC);
+  send_test_record(sv[0], frame, len);
+  msg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, MSG_TRUNC) == 12);
+  CHECK(memcmp(a, "ab", 2) == 0 && memcmp(b, "cde", 3) == 0 && c[0] == 'f');
+  CHECK(msg.msg_flags == MSG_TRUNC);
+  errno = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* A fitting datagram leaves msg_flags clear, even with MSG_TRUNC passed. */
+  len = make_response_frame(frame, &src, "fits", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  msg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, 0) == 4);
+  CHECK(msg.msg_flags == 0);
+  send_test_record(sv[0], frame, len);
+  msg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, MSG_TRUNC) == 4);
+  CHECK(msg.msg_flags == 0);
+
+  /* Zero total capacity returns 0: MSG_TRUNC for data, clear for empty. */
+  struct msghdr zmsg = {0};
+  len = make_response_frame(frame, &src, "0123456789", 10, 0, 0);
+  send_test_record(sv[0], frame, len);
+  zmsg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &zmsg, 0) == 0);
+  CHECK(zmsg.msg_flags == MSG_TRUNC);
+  errno = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &zmsg, MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  len = make_response_frame(frame, &src, NULL, 0, 0, 0);
+  send_test_record(sv[0], frame, len);
+  zmsg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &zmsg, 0) == 0);
+  CHECK(zmsg.msg_flags == 0);
+
+  /* Send side: MSG_TRUNC is accepted and ignored; the frame is unchanged. */
+  CHECK(pxy_udp_send_message(sv[1], &obj, "x", 1, MSG_TRUNC,
+                             (const struct sockaddr *)&src, sizeof(src)) == 1);
+  ssize_t n = real_recv(sv[0], raw, sizeof(raw), 0);
+  CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 1);
+  CHECK(raw[0] == UDP_FLAG_DEST && raw[UDP_FRAME_HEADER_SIZE] == 'x');
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
+/* MSG_DONTWAIT: per-call nonblocking behaviour on receive and send that is
+ * independent of O_NONBLOCK, never changes the descriptor flags, and leaves
+ * a queued datagram untouched. Without the flag a blocking endpoint waits. */
+static void test_dontwait_independent_of_nonblock(void) {
+  int sv[2], full[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src;
+  unsigned char buf[32], raw[64];
+  pthread_t thread;
+  struct delayed_io job;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "203.0.113.5", 5000);
+  CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) == 0);
+
+  /* Blocking endpoint: MSG_DONTWAIT turns an empty-queue receive into
+   * EAGAIN/EWOULDBLOCK for every receive API, leaves the msghdr untouched
+   * and does not set O_NONBLOCK. */
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+  struct iovec iov = {buf, sizeof(buf)};
+  struct msghdr msg = {0};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_flags = 0x1234;
+  msg.msg_controllen = 0x5A5A;
+  errno = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(msg.msg_flags == 0x1234 && msg.msg_controllen == 0x5A5A);
+  CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) == 0);
+
+  /* Without the flag the same blocking endpoint waits for the datagram. */
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "wait", 4, 0, 0);
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  long long started = monotonic_ms();
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        4);
+  CHECK(monotonic_ms() - started >= 150 && memcmp(buf, "wait", 4) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+
+  /* With a datagram queued, MSG_DONTWAIT returns it at once. */
+  size_t len = make_response_frame(raw, &src, "now", 3, 0, 0);
+  send_test_record(sv[0], raw, len);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == 3);
+  CHECK(memcmp(buf, "now", 3) == 0);
+  CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) == 0);
+
+  /* Nonblocking endpoint: plain calls fail with EAGAIN without MSG_DONTWAIT
+   * for recv/recvmsg and read/readv alike, and still deliver queued data. */
+  CHECK(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        -1);
+  CHECK(IS_EAGAIN);
+  errno = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, 0) == -1);
+  CHECK(IS_EAGAIN);
+  errno = 0;
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, sizeof(buf)) == -1);
+  CHECK(IS_EAGAIN);
+  errno = 0;
+  CHECK(pxy_udp_readv_message(sv[1], &obj, &iov, 1) == -1);
+  CHECK(IS_EAGAIN);
+  len = make_response_frame(raw, &src, "nb", 2, 0, 0);
+  send_test_record(sv[0], raw, len);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        2);
+  send_test_record(sv[0], raw, len);
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, sizeof(buf)) == 2);
+  send_test_record(sv[0], raw, len);
+  CHECK(pxy_udp_readv_message(sv[1], &obj, &iov, 1) == 2);
+  CHECK(memcmp(buf, "nb", 2) == 0);
+
+  /* Send side: a full queue is reported as EAGAIN by MSG_DONTWAIT on a
+   * blocking endpoint and by O_NONBLOCK alone; without either the send
+   * waits until the peer drains the queue. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, full) == 0);
+  int queued = 0;
+  for (;;) {
+    errno = 0;
+    if (pxy_udp_send_message(full[0], &obj, "f", 1, MSG_DONTWAIT,
+                             (const struct sockaddr *)&src, sizeof(src)) == 1) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  CHECK(queued > 0 && (fcntl(full[0], F_GETFL) & O_NONBLOCK) == 0);
+  errno = 0;
+  CHECK(pxy_udp_send_message(full[0], &obj, "f", 1, MSG_DONTWAIT,
+                             (const struct sockaddr *)&src, sizeof(src)) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(fcntl(full[0], F_SETFL, O_NONBLOCK) == 0);
+  errno = 0;
+  CHECK(pxy_udp_send_message(full[0], &obj, "f", 1, 0,
+                             (const struct sockaddr *)&src, sizeof(src)) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(fcntl(full[0], F_SETFL, 0) == 0);
+  job.fd = full[1];
+  job.write = 0;
+  job.len = (size_t)queued;
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  started = monotonic_ms();
+  CHECK(pxy_udp_send_message(full[0], &obj, "f", 1, 0,
+                             (const struct sockaddr *)&src, sizeof(src)) == 1);
+  CHECK(monotonic_ms() - started >= 150);
+  CHECK(pthread_join(thread, NULL) == 0);
+  /* The drained frames are gone, so the waited-for frame is the only one. */
+  CHECK(real_recv(full[1], raw, sizeof(raw), MSG_DONTWAIT) ==
+        (ssize_t)UDP_FRAME_HEADER_SIZE + 1);
+  errno = 0;
+  CHECK(real_recv(full[1], raw, sizeof(raw), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+  CHECK(real_close(full[0]) == 0 && real_close(full[1]) == 0);
+}
+
+/* Zero-length datagrams: send(NULL, 0), sendto(NULL, 0) and sendmsg with no
+ * or empty iovecs each produce one 8-byte frame, and every receive API
+ * returns 0 for it (never EOF/EAGAIN) while keeping queue order. read() and
+ * readv() with zero capacity return 0 without consuming a queued datagram,
+ * whereas recv() with a zero-length buffer consumes it. */
+static void test_zero_length_datagrams(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, other, got;
+  socklen_t gotlen;
+  unsigned char frame[64], raw[64];
+  unsigned char buf[32];
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "192.0.2.90", 9000);
+  make_addr(&other, "192.0.2.91", 9001);
+
+  /* Every zero-length send form writes exactly one header-only frame. */
+  CHECK(pxy_udp_send_message(sv[1], &obj, NULL, 0, 0,
+                             (const struct sockaddr *)&src, sizeof(src)) == 0);
+  CHECK(real_recv(sv[0], raw, sizeof(raw), 0) == UDP_FRAME_HEADER_SIZE);
+  obj.state = PXY_SOCKET_CONNECTED;
+  obj.connected = 1;
+  obj.peer = src;
+  CHECK(pxy_udp_send_message(sv[1], &obj, "", 0, 0, NULL, 0) == 0);
+  CHECK(real_recv(sv[0], raw, sizeof(raw), 0) == UDP_FRAME_HEADER_SIZE);
+  struct msghdr msg = {0};
+  msg.msg_iovlen = 0;
+  CHECK(pxy_udp_sendmsg_message(sv[1], &obj, &msg, 0) == 0);
+  CHECK(real_recv(sv[0], raw, sizeof(raw), 0) == UDP_FRAME_HEADER_SIZE);
+  struct iovec empty[2] = {{NULL, 0}, {"", 0}};
+  msg.msg_iov = empty;
+  msg.msg_iovlen = 2;
+  CHECK(pxy_udp_sendmsg_message(sv[1], &obj, &msg, 0) == 0);
+  CHECK(real_recv(sv[0], raw, sizeof(raw), 0) == UDP_FRAME_HEADER_SIZE);
+  obj.state = PXY_SOCKET_CREATED;
+  obj.connected = 0;
+
+  /* Without a peer the zero-length forms still need a destination. */
+  errno = 0;
+  CHECK(pxy_udp_send_message(sv[1], &obj, NULL, 0, 0, NULL, 0) == -1);
+  CHECK(errno == EDESTADDRREQ);
+  errno = 0;
+  CHECK(pxy_udp_send_message(sv[1], &obj, "", 0, 0, NULL, 0) == -1);
+  CHECK(errno == EDESTADDRREQ);
+  errno = 0;
+  CHECK(pxy_udp_sendmsg_message(sv[1], &obj, &msg, 0) == -1);
+  CHECK(errno == EDESTADDRREQ);
+
+  /* Empty datagrams followed by data: every receive API returns 0 for the
+   * empty one with its source and the buffer stays untouched. */
+  size_t len = make_response_frame(frame, &src, NULL, 0, 0, 0);
+  send_test_record(sv[0], frame, len);
+  send_test_record(sv[0], frame, len);
+  send_test_record(sv[0], frame, len);
+  send_test_record(sv[0], frame, len);
+  len = make_response_frame(frame, &other, "x", 1, 0, 0);
+  send_test_record(sv[0], frame, len);
+
+  memset(buf, 0xCC, sizeof(buf));
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0,
+                             (struct sockaddr *)&got, &gotlen) == 0);
+  CHECK(errno == 0 && buf[0] == 0xCC && gotlen == sizeof(got));
+  CHECK(got.sin_port == src.sin_port);
+  struct iovec iov = {buf, sizeof(buf)};
+  struct msghdr rmsg = {0};
+  rmsg.msg_name = &got;
+  rmsg.msg_namelen = sizeof(got);
+  rmsg.msg_iov = &iov;
+  rmsg.msg_iovlen = 1;
+  rmsg.msg_flags = 0x1234;
+  memset(&got, 0, sizeof(got));
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &rmsg, 0) == 0);
+  CHECK(buf[0] == 0xCC && rmsg.msg_flags == 0 && rmsg.msg_controllen == 0);
+  CHECK(rmsg.msg_namelen == sizeof(got) && got.sin_port == src.sin_port);
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, sizeof(buf)) == 0);
+  CHECK(buf[0] == 0xCC);
+  CHECK(pxy_udp_readv_message(sv[1], &obj, &iov, 1) == 0);
+  CHECK(buf[0] == 0xCC);
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, sizeof(buf)) == 1);
+  CHECK(buf[0] == 'x' && buf[1] == 0xCC);
+
+  /* read()/readv() with zero capacity do not consume a queued datagram. */
+  len = make_response_frame(frame, &other, "kept", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(pxy_udp_read_message(sv[1], &obj, NULL, 0) == 0);
+  CHECK(pxy_udp_readv_message(sv[1], &obj, empty, 2) == 0);
+  CHECK(pxy_udp_readv_message(sv[1], &obj, NULL, 0) == 0);
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, sizeof(buf)) == 4);
+  CHECK(memcmp(buf, "kept", 4) == 0);
+
+  /* recv() with a zero-length buffer consumes the datagram and returns 0. */
+  len = make_response_frame(frame, &other, "gone", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, NULL, 0, 0, NULL, NULL) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* A dead endpoint is EOF (ECONNRESET), never a zero-length datagram. */
+  CHECK(real_close(sv[0]) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        -1);
+  CHECK(errno == ECONNRESET);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[1]) == 0);
+}
+
+static void queue_two_datagrams(int fd, unsigned char *frame,
+                                const struct sockaddr_in *src) {
+  size_t len = make_response_frame(frame, src, "first-datagram!!", 16, 0, 0);
+  send_test_record(fd, frame, len);
+  len = make_response_frame(frame, src, "second-datagram", 14, 0, 0);
+  send_test_record(fd, frame, len);
+}
+
+/* Short receive buffers: every receive API copies the prefix, discards the
+ * rest of the datagram and leaves the next datagram intact. The whole IPC
+ * frame is consumed first, so a short user buffer never truncates the frame
+ * itself, not even for a maximum-size datagram. */
+static void test_short_buffer_keeps_next_datagram(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, got;
+  socklen_t gotlen;
+  unsigned char frame[64];
+  unsigned char buf[32], prefix[1000];
+  const char *second = "second-datagram";
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "203.0.113.20", 2000);
+
+  /* recvfrom/recv. */
+  queue_two_datagrams(sv[0], frame, &src);
+  memset(buf, 0xCC, sizeof(buf));
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, 7, 0,
+                             (struct sockaddr *)&got, &gotlen) == 7);
+  CHECK(memcmp(buf, "first-d\xCC", 8) == 0 && got.sin_port == src.sin_port);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        14);
+  CHECK(memcmp(buf, second, 14) == 0);
+
+  /* recvmsg: the prefix is scattered in iovec order and MSG_TRUNC is set. */
+  char a[3] = {0}, b[4] = {0};
+  struct iovec iov[3] = {{a, 3}, {NULL, 0}, {b, 4}};
+  struct msghdr msg = {0};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = 3;
+  queue_two_datagrams(sv[0], frame, &src);
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, 0) == 7);
+  CHECK(memcmp(a, "fir", 3) == 0 && memcmp(b, "st-d", 4) == 0);
+  CHECK(msg.msg_flags == MSG_TRUNC);
+  struct iovec whole = {buf, sizeof(buf)};
+  msg.msg_iov = &whole;
+  msg.msg_iovlen = 1;
+  msg.msg_flags = 0;
+  CHECK(pxy_udp_recvmsg_message(sv[1], &obj, &msg, 0) == 14);
+  CHECK(memcmp(buf, second, 14) == 0 && msg.msg_flags == 0);
+
+  /* read/readv: no flags, so the prefix is returned without indication. */
+  queue_two_datagrams(sv[0], frame, &src);
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, 7) == 7);
+  CHECK(memcmp(buf, "first-d\xCC", 8) == 0);
+  CHECK(pxy_udp_read_message(sv[1], &obj, buf, sizeof(buf)) == 14);
+  CHECK(memcmp(buf, second, 14) == 0);
+  queue_two_datagrams(sv[0], frame, &src);
+  memset(a, 0, sizeof(a));
+  memset(b, 0, sizeof(b));
+  CHECK(pxy_udp_readv_message(sv[1], &obj, iov, 3) == 7);
+  CHECK(memcmp(a, "fir", 3) == 0 && memcmp(b, "st-d", 4) == 0);
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_readv_message(sv[1], &obj, &whole, 1) == 14);
+  CHECK(memcmp(buf, second, 14) == 0 && buf[14] == 0xCC);
+
+  /* One byte short: the missing byte is dropped and nothing leaks. */
+  size_t len = make_response_frame(frame, &src, "nine-byte", 9, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(buf, 0xCC, sizeof(buf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, 8, 0, NULL, NULL) == 8);
+  CHECK(memcmp(buf, "nine-byt\xCC", 9) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* A maximum-size frame is consumed whole; only the user copy is short and
+   * MSG_TRUNC reports the real size. */
+  unsigned char *big = malloc(UDP_MAX_FRAME);
+  CHECK(big != NULL);
+  for (size_t i = 0; i < UDP_MAX_PAYLOAD; i++)
+    big[UDP_FRAME_HEADER_SIZE + i] = (unsigned char)(i * 7u + 3u);
+  len = make_response_frame(frame, &src, NULL, 0, 0, 0);
+  memcpy(big, frame, UDP_FRAME_HEADER_SIZE);
+  CHECK(real_send(sv[0], big, UDP_MAX_FRAME, 0) == UDP_MAX_FRAME);
+  len = make_response_frame(frame, &src, second, 14, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(prefix, 0, sizeof(prefix));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, prefix, sizeof(prefix), 0, NULL,
+                             NULL) == (ssize_t)sizeof(prefix));
+  CHECK(memcmp(prefix, big + UDP_FRAME_HEADER_SIZE, sizeof(prefix)) == 0);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0, NULL, NULL) ==
+        14);
+  CHECK(memcmp(buf, second, 14) == 0);
+  CHECK(real_send(sv[0], big, UDP_MAX_FRAME, 0) == UDP_MAX_FRAME);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, prefix, sizeof(prefix), MSG_TRUNC,
+                             NULL, NULL) == UDP_MAX_PAYLOAD);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT, NULL,
+                             NULL) == -1);
+  CHECK(IS_EAGAIN);
+  free(big);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -594,6 +1260,11 @@ int main(void) {
   test_recv_message_address_and_payload();
   test_recv_message_flags_and_short_buffers();
   test_recv_message_malformed_filter_and_eof();
+  test_peek_keeps_datagram_and_source();
+  test_trunc_reports_full_length();
+  test_dontwait_independent_of_nonblock();
+  test_zero_length_datagrams();
+  test_short_buffer_keeps_next_datagram();
   printf("udp frame helper tests: ok\n");
   return 0;
 }
