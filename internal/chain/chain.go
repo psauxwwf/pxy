@@ -216,14 +216,17 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			stop()
+			conn.Close()
+		}
+	}()
 	if err := conn.SetDeadline(time.Now().Add(c.ReadTimeout)); err != nil {
-		stop()
-		conn.Close()
 		return nil, err
 	}
 	if err := socks5Negotiate(conn, p); err != nil {
-		stop()
-		conn.Close()
 		return nil, err
 	}
 	var address [4]byte
@@ -235,30 +238,20 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	req := append([]byte{5, 3, 0, 1}, address[:]...)
 	req = binary.BigEndian.AppendUint16(req, uint16(port))
 	if err := writeAll(conn, req); err != nil {
-		stop()
-		conn.Close()
 		return nil, err
 	}
 	reply, err := read(conn, 4)
 	if err != nil {
-		stop()
-		conn.Close()
 		return nil, err
 	}
 	if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
-		stop()
-		conn.Close()
 		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE denied")
 	}
 	host, relayPort, err := readSOCKS5Address(conn, reply[3])
 	if err != nil {
-		stop()
-		conn.Close()
 		return nil, err
 	}
 	if relayPort == 0 {
-		stop()
-		conn.Close()
 		return nil, fmt.Errorf("SOCKS5 UDP relay has port zero")
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
@@ -266,16 +259,16 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	}
 	ip := net.ParseIP(host).To4()
 	if ip == nil {
-		stop()
-		conn.Close()
 		return nil, fmt.Errorf("SOCKS5 UDP relay address is not IPv4: %q", host)
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		stop()
-		conn.Close()
 		return nil, err
 	}
 	stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	handedOff = true
 	return &UDPRelay{Control: conn, Server: &net.UDPAddr{IP: ip, Port: relayPort}}, nil
 }
 

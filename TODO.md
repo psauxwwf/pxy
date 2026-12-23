@@ -312,7 +312,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
 
 ### 6. SOCKS5 control-соединение
 
-- [ ] 6.1. В `internal/chain/chain.go` проверить открытие TCP к адресу из
+- [x] 6.1. В `internal/chain/chain.go` проверить открытие TCP к адресу из
   `config.Proxy`, использование `ConnectTimeout` и отмену через context.
 - [ ] 6.2. Проверить `socks5Negotiate()` без auth и с username/password,
   включая отказ метода, неверную версию и обрыв ответа.
