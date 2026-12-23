@@ -850,6 +850,111 @@ static int udp_connect_request(unsigned char *reply, int *received) {
   return rpc(req, reply, received);
 }
 
+/* Build one application -> broker data frame (Stage 4.4/4.5/11.1):
+ *   [flags:1, reserved:1, port:2 BE, IPv4:4] + payload
+ * Early-activated associations have no default destination, so the caller
+ * always supplies an explicit IPv4 destination: flags = UDP_FLAG_DEST, reserved
+ * = 0, port and address copied from sockaddr_in in network byte order. Validate
+ * all arguments, address length/family, zero port, payload pointer/size and
+ * frame capacity before touching frame or *frame_len, so an error never leaves
+ * a partially written frame. Returns 0 or -1 with errno (EINVAL for arguments,
+ * family or port 0; EMSGSIZE for payload or frame size). */
+static int pxy_udp_build_frame(unsigned char *frame, size_t frame_cap,
+                               const struct sockaddr *addr, socklen_t addrlen,
+                               const void *payload, size_t payload_len,
+                               size_t *frame_len) PXY_INTERNAL_UNUSED;
+static int pxy_udp_build_frame(unsigned char *frame, size_t frame_cap,
+                               const struct sockaddr *addr, socklen_t addrlen,
+                               const void *payload, size_t payload_len,
+                               size_t *frame_len) {
+  struct sockaddr_in sin;
+  size_t total;
+  if (!frame || !frame_len || !addr ||
+      addrlen < (socklen_t)sizeof(struct sockaddr_in)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (addr->sa_family != AF_INET) {
+    errno = EINVAL;
+    return -1;
+  }
+  memcpy(&sin, addr, sizeof(sin));
+  if (sin.sin_port == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (payload_len > 0 && !payload) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (payload_len > UDP_MAX_PAYLOAD) {
+    errno = EMSGSIZE;
+    return -1;
+  }
+  total = UDP_FRAME_HEADER_SIZE + payload_len;
+  if (frame_cap < total) {
+    errno = EMSGSIZE;
+    return -1;
+  }
+  frame[0] = UDP_FLAG_DEST;
+  frame[1] = 0;
+  memcpy(frame + 2, &sin.sin_port, sizeof(sin.sin_port));
+  memcpy(frame + 4, &sin.sin_addr.s_addr, sizeof(sin.sin_addr.s_addr));
+  if (payload_len > 0)
+    memcpy(frame + UDP_FRAME_HEADER_SIZE, payload, payload_len);
+  *frame_len = total;
+  return 0;
+}
+
+/* Write one complete IPC frame as a single SOCK_SEQPACKET record. The caller's
+ * send flags (for example MSG_DONTWAIT) are preserved and MSG_NOSIGNAL is
+ * always added so a dead broker produces an errno rather than SIGPIPE. EINTR is
+ * retried before any bytes are queued; because SEQPACKET records are atomic, a
+ * positive short result is an incomplete record and fails with EIO instead of
+ * sending the remainder as a second frame. Returns 0 or -1 with errno. */
+static int pxy_udp_send_frame(int fd, const unsigned char *frame,
+                              size_t frame_len, int flags)
+    PXY_INTERNAL_UNUSED;
+static int pxy_udp_send_frame(int fd, const unsigned char *frame,
+                              size_t frame_len, int flags) {
+  struct iovec iov;
+  struct msghdr msg;
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  if (!frame || frame_len < UDP_FRAME_HEADER_SIZE) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (frame_len > UDP_MAX_FRAME) {
+    errno = EMSGSIZE;
+    return -1;
+  }
+  if (!real_sendmsg) {
+    errno = ENOSYS;
+    return -1;
+  }
+  iov.iov_base = (void *)frame;
+  iov.iov_len = frame_len;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  for (;;) {
+    ssize_t n = real_sendmsg(fd, &msg, flags | MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if ((size_t)n != frame_len) {
+      errno = EIO;
+      return -1;
+    }
+    return 0;
+  }
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));

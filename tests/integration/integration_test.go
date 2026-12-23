@@ -575,6 +575,24 @@ func TestUDPSocketActivation(t *testing.T) {
 	}
 }
 
+func TestUDPFrameHelpers(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "udp-frame-test")
+	build := exec.Command("cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+		"-pthread", "tests/udp_frame_test.c", "-ldl", "-o", binary)
+	build.Dir = root
+	build.Env = append(cleanEnv(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("compile UDP frame helper tests: %v\n%s", err, out)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	run := exec.CommandContext(ctx, binary)
+	run.Env = cleanEnv()
+	if out, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("UDP frame helper tests failed: %v\n%s", err, out)
+	}
+}
+
 func TestUDPConcurrentActivationCloseDup2(t *testing.T) {
 	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
 	if out, err := invoke(t, conf, "udp-threads", "127.0.0.1", "1"); err != nil {
