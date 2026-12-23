@@ -3892,7 +3892,9 @@ port; it is not replaced per destination. A `readDirect()` reader reports
 each received datagram's actual UDP sender address and port in the
 broker-to-application frame's source header, even when that sender differs
 from the destination used for the request. Since the socket is unconnected,
-the broker does not filter direct replies by destination at this stage.
+the broker does not filter direct replies by destination; this is the final
+transport contract, with logical connected-peer filtering left to the C shim
+as fixed in Stage 9.8.
 
 The direct socket lives with the association and is closed on every
 association teardown path (`close()`/`closeOnce`): application endpoint
@@ -4369,5 +4371,77 @@ No external network or `LD_PRELOAD` is used.
 Verification with `LD_PRELOAD` unset:
 `LD_PRELOAD= go test ./internal/broker -run '^(TestUDPResponseIPMapping|TestReadRelayResponseSourceMapping)$' -count=20 -timeout=120s`,
 `CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestUDPResponseIPMapping|TestReadRelayResponseSourceMapping)$' -count=20 -timeout=180s`,
+`LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.8: direct reply semantics and connected peer
+
+**Decision: the broker does not filter direct replies by the last destination,
+an association default destination, or a peer. `readDirect()` delivers every
+IPv4 datagram received on the association's direct UDP socket with its actual
+sender IPv4 and port in the broker-to-application frame header. Logical
+connected-peer filtering belongs to the C shim (Stage 11), which applies the
+Stage 2.7 contract to the source reported in the frame.**
+
+The current `readDirect()` already implements this contract: it reads with
+`udp.ReadFromUDP()`, converts `src.IP.To4()` into the four-byte frame source
+(skipping non-IPv4 senders), copies `src.Port` into the frame port, and writes
+the unchanged payload with flags and reserved zero. It never compares the
+sender with the requested destination, the association's `defaultIP`/
+`defaultPort`, or any previously seen peer, and a mismatching source does not
+close the association.
+
+This is intentional because:
+
+- Early activation (Stage 3.4) creates the association with zero IP/port: it
+  has no default peer, no relay and no direct socket. The same association is
+  shared by connected, unconnected and disconnected sockets and by all
+  descriptors created with `dup`/`fork` (2.9), while `connect()`,
+  re-connect and `connect(AF_UNSPEC)` change logical peer/filter state only in
+  the shim and perform no broker RPC on disconnect (2.2/2.3/3.4). The broker
+  therefore does not know the application's current committed peer or whether
+  a socket is connected, and filtering there would be stale or would require
+  new peer-update protocol traffic.
+- The single association direct socket is unconnected and reused for every
+  direct destination (8.6) and while alternating direct and proxy routes
+  (8.8). Legitimate replies can arrive from a source other than the last
+  destination: an unconnected socket accepts every sender, and a temporary
+  `sendto()` override on a connected socket sends to the explicit destination
+  while the committed-peer filter and reply rule stay unchanged (2.7).
+  Filtering by the last destination would break those contracts.
+- The broker's task is to report the actual source distinctly per direction:
+  the direct UDP sender for direct replies, and the relay-reported source
+  mapped as in Stage 9.7 for proxied replies, after the relay transport check
+  of Stage 9.6. A non-zero `ConnectUDP` initial default only selects the
+  destination for frames with flags clear in `readApp()`; it never restricts
+  direct replies.
+
+For a connected socket, the shim compares the frame source IPv4 and port with
+its committed peer per 2.7 (exact address and port on the direct route; the
+mapped source plus the documented synthetic-DNS rule on the proxied route) and
+discards non-matching frames at admission, so filtered datagrams do not signal
+readiness. For an unconnected or disconnected socket it reports the source
+without filtering. Because the broker preserves the exact direct sender, the
+shim can implement both behaviors without changing the direct transport.
+
+`TestUDPDirectSocketLazyCreationAndDestinations` already checks that a direct
+reply from a different address and port than the request destination is
+delivered with that actual source and does not replace the direct socket.
+`TestUDPDirectReplySourceWithProxyRoute` additionally drives an
+early-activated association with no initial default through a direct request
+answered from a different source, an interleaved proxied exchange with its own
+relay-supplied source, and a later direct request answered by the requested
+destination; it verifies each frame has the correct source and payload,
+neither route disturbs the other or the shared direct socket, there is exactly
+one association and one proxy dial, and no extra application frame is queued.
+`TestUDPAlternatingDirectAndProxyRoutes` continues to cover alternating direct
+and proxy replies for the three initial-default variants (8.8). No broker code
+change was needed; the C-shim filtering is implemented and tested in Stages
+11 and 15. All tests are offline loopback tests with bounded deadlines and no
+external DNS, network or `LD_PRELOAD`.
+
+Verification with `LD_PRELOAD` unset:
+`LD_PRELOAD= go test ./internal/broker -run '^(TestUDPDirectReplySourceWithProxyRoute|TestUDPDirectSocketLazyCreationAndDestinations|TestUDPAlternatingDirectAndProxyRoutes)$' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 LD_PRELOAD= go test -race ./internal/broker -run '^(TestUDPDirectReplySourceWithProxyRoute|TestUDPDirectSocketLazyCreationAndDestinations|TestUDPAlternatingDirectAndProxyRoutes)$' -count=20 -timeout=180s`,
 `LD_PRELOAD= go test ./... -count=1 -timeout=240s`, and
 `CGO_ENABLED=1 LD_PRELOAD= go test -race ./... -count=1 -timeout=300s`.

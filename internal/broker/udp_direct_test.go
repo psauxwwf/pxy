@@ -183,6 +183,114 @@ func TestUDPDirectSocketLazyCreationAndDestinations(t *testing.T) {
 	}
 }
 
+// TestUDPDirectReplySourceWithProxyRoute verifies the Stage 9.8 broker contract:
+// an early-activated association with no default peer is an unconnected
+// transport, so readDirect() delivers a reply from a source other than the last
+// destination with the actual sender IPv4/port, and direct replies stay
+// distinct from proxied replies on the same association without broker-side
+// peer filtering.
+func TestUDPDirectReplySourceWithProxyRoute(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	directTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
+	proxyTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
+	otherResponder := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
+	directAddr := directTarget.LocalAddr().(*net.UDPAddr)
+	proxyAddr := proxyTarget.LocalAddr().(*net.UDPAddr)
+	otherAddr := otherResponder.LocalAddr().(*net.UDPAddr)
+
+	c := p.config
+	// Only 127.0.0.1 is direct; 127.0.0.2 must use the proxy route.
+	c.LocalNets = []config.LocalNet{{
+		IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4(),
+	}}
+	a, app, s := udpTestNewAssociationTo(t, c, nil, [4]byte{}, 0)
+	appConn := udpTestAppConn(t, app)
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("direct UDP socket was created before the first direct datagram")
+	}
+
+	// Request to directTarget, but the reply comes from a different address
+	// and port. The broker must not filter it by the last destination.
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0,
+		uint16(directAddr.Port), [4]byte{127, 0, 0, 1}, []byte("direct-request")))
+	brokerAddr, gotRequest := udpDirectRecv(t, directTarget)
+	if !bytes.Equal(gotRequest, []byte("direct-request")) {
+		t.Fatalf("direct target payload = %q, want %q", gotRequest, "direct-request")
+	}
+	directSock := udpDirectSocket(a)
+	if directSock == nil {
+		t.Fatal("direct UDP socket missing after direct datagram")
+	}
+	directReply := []byte("direct-reply-other-source")
+	if _, err := otherResponder.WriteToUDP(directReply, brokerAddr); err != nil {
+		t.Fatal(err)
+	}
+	flags, reserved, port, ip, gotReply := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if flags != 0 || reserved != 0 || ip != udpDirectIPv4(t, otherAddr) ||
+		port != uint16(otherAddr.Port) || !bytes.Equal(gotReply, directReply) {
+		t.Fatalf("other-source direct reply frame = flags %#x reserved %#x %v:%d %q, want %v:%d %q",
+			flags, reserved, ip, port, gotReply, udpDirectIPv4(t, otherAddr), otherAddr.Port, directReply)
+	}
+
+	// Interleave a proxied exchange. Its relay-supplied source must remain
+	// distinct from the direct reply source on the same association.
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0,
+		uint16(proxyAddr.Port), [4]byte{127, 0, 0, 2}, []byte("proxy-request")))
+	udpTestWaitControl(t, p.control)
+	relaySrc := udpTestRelayDatagram(t, p.relay, "127.0.0.2", proxyAddr.Port, []byte("proxy-request"))
+	if got := udpDirectSocket(a); got != directSock {
+		t.Fatalf("proxied datagram changed direct UDP socket from %v to %v", directSock, got)
+	}
+	proxySource := [4]byte{203, 0, 113, 77}
+	const proxySourcePort = 5353
+	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("203.0.113.77", proxySourcePort, []byte("proxy-reply")), relaySrc); err != nil {
+		t.Fatal(err)
+	}
+	flags, reserved, port, ip, gotReply = protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if flags != 0 || reserved != 0 || ip != proxySource ||
+		port != uint16(proxySourcePort) || !bytes.Equal(gotReply, []byte("proxy-reply")) {
+		t.Fatalf("proxy reply frame = flags %#x reserved %#x %v:%d %q, want %v:%d %q",
+			flags, reserved, ip, port, gotReply, proxySource, proxySourcePort, "proxy-reply")
+	}
+
+	// A later direct exchange from the requested destination still reports its
+	// own actual source and is not confused with the earlier other-source or
+	// proxy replies.
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0,
+		uint16(directAddr.Port), [4]byte{127, 0, 0, 1}, []byte("direct-request-2")))
+	_, gotRequest = udpDirectRecv(t, directTarget)
+	if !bytes.Equal(gotRequest, []byte("direct-request-2")) {
+		t.Fatalf("second direct target payload = %q, want %q", gotRequest, "direct-request-2")
+	}
+	if _, err := directTarget.WriteToUDP([]byte("direct-reply-2"), brokerAddr); err != nil {
+		t.Fatal(err)
+	}
+	flags, reserved, port, ip, gotReply = protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if flags != 0 || reserved != 0 || ip != [4]byte{127, 0, 0, 1} ||
+		port != uint16(directAddr.Port) || !bytes.Equal(gotReply, []byte("direct-reply-2")) {
+		t.Fatalf("second direct reply frame = flags %#x reserved %#x %v:%d %q, want 127.0.0.1:%d %q",
+			flags, reserved, ip, port, gotReply, directAddr.Port, "direct-reply-2")
+	}
+	if got := p.dials.Load(); got != 1 {
+		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	}
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d, want 1", n)
+	}
+	if err := appConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	extra := make([]byte, udpHeaderSize+udpMaxDatagram)
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("unexpected extra application frame of %d bytes", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error after replies: %v", err)
+		}
+	}
+}
+
 // TestUDPDirectSocketClosedWithAssociation checks the explicit association
 // close path for a direct-only association and its direct UDP socket.
 func TestUDPDirectSocketClosedWithAssociation(t *testing.T) {
