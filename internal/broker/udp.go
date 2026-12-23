@@ -78,6 +78,11 @@ type udpAssociation struct {
 	defaultIP    [4]byte
 	defaultPort  int
 
+	// Locking: closeOnce may acquire relayMu, then directMu, then server.mu,
+	// but releases each before taking the next. Never call close while holding
+	// a resource mutex or writeMu: a concurrent closeOnce may be waiting for it.
+	// In particular, close must close app without taking writeMu, to unblock a
+	// reply writer. See docs/udp-design.md, Stage 7.5.
 	writeMu sync.Mutex
 
 	relayMu  sync.Mutex

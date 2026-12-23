@@ -3490,3 +3490,38 @@ errors, closes the association. The tests use only local sockets. Verification:
 `GOPROXY=off GOSUMDB=off go test -race ./internal/broker -run TestUDPGoroutines -count=100`,
 `go test ./...`, `go test -race ./...`, and `go vet ./...` (all with
 `LD_PRELOAD` unset and Go network downloads disabled).
+
+## Stage 7.5: association lock ordering
+
+`closeOnce` serializes teardown, including callers from `readApp`,
+`watchControl`, a failed `writeResponse`, and broker shutdown. Inside the
+winning call, cancellation and app close precede resource cleanup. The sequence
+is `relayMu`, then `directMu`, then `Server.mu` in `removeUDP`; each mutex is
+released before the next is acquired. `closeUDPAssociations` snapshots under
+`Server.mu` and releases it before calling `close`. Registration likewise
+releases `Server.mu` before closing on failure.
+
+`ensureRelay` holds `relayMu` through its handshake and starts the relay
+reader and control watcher without waiting for them. Association cancellation
+interrupts the handshake before teardown waits for `relayMu`. `sendDirect`
+holds `directMu` during socket installation and reader registration, but
+releases it before writing. Neither resource lock is held when a reader calls
+`close`. `writeResponse` holds only `writeMu` across the app write and releases
+it before calling `close` on error. Teardown must not acquire `writeMu`:
+closing the app socket instead interrupts a writer blocked by a full queue.
+No association goroutine is joined by `close`; `Serve` waits after teardown.
+Thus `closeOnce` may wait for a resource mutex, but holders do not wait for
+`closeOnce`, and the reply writer does not hold a mutex needed by teardown.
+Do not introduce calls to `close` under any of these mutexes or under `Server.mu`.
+
+`TestUDPLockingCloseWithBlockedReplyAndControlError` fills an actual Unix
+seqpacket reply queue and drives both the real direct and relay reader loops.
+For each reader it forces, in turn, explicit close, control EOF, and a reply
+write timeout to win `closeOnce`, while the resource locks delay teardown and
+the other close paths run. It checks that the write lock is released, relay
+cleanup completes, concurrent close returns and all tracked goroutines exit.
+The deadline is test-injected: production has no reply write deadline, so a
+live application that stops reading can apply backpressure until a teardown
+event closes the socket. These tests do not prove scheduling-independent
+correctness for arbitrary future changes or indefinitely blocking external
+operations.
