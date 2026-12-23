@@ -310,6 +310,279 @@ static void test_send_errors_and_flags(void) {
   CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
 }
 
+static void init_test_socket(struct pxy_socket *obj) {
+  memset(obj, 0, sizeof(*obj));
+  CHECK(pthread_mutex_init(&obj->lock, NULL) == 0);
+  obj->state = PXY_SOCKET_CREATED;
+}
+
+static void destroy_test_socket(struct pxy_socket *obj) {
+  CHECK(pthread_mutex_destroy(&obj->lock) == 0);
+}
+
+static size_t make_response_frame(unsigned char *frame,
+                                  const struct sockaddr_in *src,
+                                  const void *payload, size_t payload_len,
+                                  unsigned char flags, unsigned char reserved) {
+  CHECK(payload_len <= UDP_MAX_DATAGRAM);
+  frame[0] = flags;
+  frame[1] = reserved;
+  memcpy(frame + 2, &src->sin_port, sizeof(src->sin_port));
+  memcpy(frame + 4, &src->sin_addr.s_addr, sizeof(src->sin_addr.s_addr));
+  if (payload_len > 0)
+    memcpy(frame + UDP_FRAME_HEADER_SIZE, payload, payload_len);
+  return UDP_FRAME_HEADER_SIZE + payload_len;
+}
+
+static void send_test_record(int fd, const unsigned char *frame, size_t len) {
+  CHECK(real_send(fd, frame, len, 0) == (ssize_t)len);
+}
+
+static void test_recv_message_address_and_payload(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, got;
+  struct sockaddr_in expected;
+  socklen_t gotlen;
+  unsigned char frame[128];
+  unsigned char out[32];
+  const unsigned char payload[] = {'h', 'e', 'l', 'l', 'o'};
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "192.0.2.55", 4321);
+  memset(&expected, 0, sizeof(expected));
+  expected.sin_family = AF_INET;
+  expected.sin_port = src.sin_port;
+  expected.sin_addr.s_addr = src.sin_addr.s_addr;
+
+  /* Full source address and payload, with *addrlen updated to 16. */
+  size_t flen = make_response_frame(frame, &src, payload, sizeof(payload), 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = sizeof(got);
+  memset(&got, 0xAA, sizeof(got));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0,
+                             (struct sockaddr *)&got, &gotlen) == 5);
+  CHECK(memcmp(out, payload, sizeof(payload)) == 0);
+  CHECK(gotlen == sizeof(struct sockaddr_in));
+  CHECK(got.sin_family == AF_INET);
+  CHECK(got.sin_port == src.sin_port);
+  CHECK(got.sin_addr.s_addr == src.sin_addr.s_addr);
+
+  /* NULL addr and NULL addrlen are both accepted; source is not reported. */
+  flen = make_response_frame(frame, &src, payload, sizeof(payload), 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        5);
+  CHECK(memcmp(out, payload, sizeof(payload)) == 0);
+
+  /* NULL addr ignores a non-NULL addrlen and leaves it untouched. */
+  flen = make_response_frame(frame, &src, payload, sizeof(payload), 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = 12345;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL,
+                             &gotlen) == 5);
+  CHECK(gotlen == 12345);
+
+  /* Non-NULL addr with NULL addrlen fails EFAULT without consuming. */
+  flen = make_response_frame(frame, &src, payload, sizeof(payload), 0, 0);
+  send_test_record(sv[0], frame, flen);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0,
+                             (struct sockaddr *)&got, NULL) == -1);
+  CHECK(errno == EFAULT);
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0,
+                             (struct sockaddr *)&got, &gotlen) == 5);
+
+  /* Short address buffer gets only its prefix; *addrlen still reports 16. */
+  const unsigned char two[] = {'o', 'k'};
+  flen = make_response_frame(frame, &src, two, sizeof(two), 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = 4;
+  memset(&got, 0xAA, sizeof(got));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0,
+                             (struct sockaddr *)&got, &gotlen) == 2);
+  CHECK(gotlen == sizeof(struct sockaddr_in));
+  CHECK(memcmp(&got, &expected, 4) == 0);
+  CHECK(((unsigned char *)&got)[4] == 0xAA);
+  CHECK(((unsigned char *)&got)[sizeof(got) - 1] == 0xAA);
+
+  /* Empty datagram is an 8-byte frame returning payload length 0. */
+  flen = make_response_frame(frame, &src, NULL, 0, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, NULL, 0, 0,
+                             (struct sockaddr *)&got, &gotlen) == 0);
+  CHECK(gotlen == sizeof(struct sockaddr_in));
+  CHECK(got.sin_port == src.sin_port);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
+static void test_recv_message_flags_and_short_buffers(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src;
+  socklen_t gotlen;
+  unsigned char frame[128];
+  unsigned char out[32];
+  unsigned char shortbuf[4];
+  const unsigned char payload[] = "abcdefghij";
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "198.51.100.8", 9999);
+
+  /* Default short buffer copies a prefix and discards the rest. */
+  size_t flen =
+      make_response_frame(frame, &src, payload, sizeof(payload) - 1, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  memset(shortbuf, 0xCC, sizeof(shortbuf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, shortbuf, sizeof(shortbuf), 0, NULL,
+                             NULL) == 4);
+  CHECK(memcmp(shortbuf, "abcd", 4) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_DONTWAIT,
+                             NULL, NULL) == -1);
+  CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  /* MSG_TRUNC copies the prefix and returns the full datagram length. */
+  flen = make_response_frame(frame, &src, payload, sizeof(payload) - 1, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  memset(shortbuf, 0xCC, sizeof(shortbuf));
+  CHECK(pxy_udp_recv_message(sv[1], &obj, shortbuf, sizeof(shortbuf),
+                             MSG_TRUNC, NULL, NULL) == 10);
+  CHECK(memcmp(shortbuf, "abcd", 4) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_DONTWAIT,
+                             NULL, NULL) == -1);
+  CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  /* MSG_PEEK leaves the valid frame queued for the next receive. */
+  flen = make_response_frame(frame, &src, "peek", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = sizeof(src);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_PEEK,
+                             (struct sockaddr *)&src, &gotlen) == 4);
+  gotlen = sizeof(src);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0,
+                             (struct sockaddr *)&src, &gotlen) == 4);
+  CHECK(memcmp(out, "peek", 4) == 0);
+
+  /* MSG_WAITALL and MSG_CMSG_CLOEXEC are accepted and ignored. */
+  flen = make_response_frame(frame, &src, "wait", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out),
+                             MSG_WAITALL | MSG_CMSG_CLOEXEC, NULL, NULL) == 4);
+
+  /* Unsupported flags fail before consuming the queued frame. */
+  flen = make_response_frame(frame, &src, "flag", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_OOB, NULL,
+                             NULL) == -1);
+  CHECK(errno == EOPNOTSUPP);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        4);
+
+  /* NULL buffer with non-zero length fails EFAULT before consuming. */
+  flen = make_response_frame(frame, &src, "x", 1, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, NULL, 1, 0, NULL, NULL) == -1);
+  CHECK(errno == EFAULT);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        1);
+
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_DONTWAIT,
+                             NULL, NULL) == -1);
+  CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
+static void test_recv_message_malformed_filter_and_eof(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, other, got;
+  socklen_t gotlen;
+  unsigned char frame[128];
+  unsigned char out[32];
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "203.0.113.4", 4000);
+  make_addr(&other, "203.0.113.4", 4001);
+
+  /* Truncated header, non-zero flags and non-zero reserved are all skipped. */
+  memset(frame, 0, 7);
+  frame[6] = '?';
+  send_test_record(sv[0], frame, 7);
+  size_t flen = make_response_frame(frame, &src, "bad-flags", 9, 1, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &src, "bad-reserved", 12, 0, 1);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &src, "ok", 2, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0,
+                             (struct sockaddr *)&got, &gotlen) == 2);
+  CHECK(memcmp(out, "ok", 2) == 0);
+  CHECK(got.sin_port == src.sin_port);
+
+  /* MSG_PEEK consumes skipped malformed records but keeps the valid frame. */
+  memset(frame, 0, 3);
+  send_test_record(sv[0], frame, 3);
+  flen = make_response_frame(frame, &src, "peek-ok", 7, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_PEEK,
+                             (struct sockaddr *)&got, &gotlen) == 7);
+  CHECK(memcmp(out, "peek-ok", 7) == 0);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        7);
+  CHECK(memcmp(out, "peek-ok", 7) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_DONTWAIT,
+                             NULL, NULL) == -1);
+  CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+  /* Connected filter skips a non-matching source (including with MSG_PEEK). */
+  flen = make_response_frame(frame, &src, "keep", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        4);
+  CHECK(memcmp(out, "keep", 4) == 0);
+  obj.state = PXY_SOCKET_CONNECTED;
+  obj.connected = 1;
+  obj.peer = src;
+  flen = make_response_frame(frame, &other, "drop", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &src, "keep2", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), MSG_PEEK,
+                             (struct sockaddr *)&got, &gotlen) == 5);
+  CHECK(memcmp(out, "keep2", 5) == 0);
+  CHECK(got.sin_port == src.sin_port);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        5);
+
+  /* Endpoint EOF is ECONNRESET, not a zero-length datagram. */
+  CHECK(real_close(sv[0]) == 0);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, out, sizeof(out), 0, NULL, NULL) ==
+        -1);
+  CHECK(errno == ECONNRESET);
+
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[1]) == 0);
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -318,6 +591,9 @@ int main(void) {
   test_send_roundtrip();
   test_send_eintr_and_short_record();
   test_send_errors_and_flags();
+  test_recv_message_address_and_payload();
+  test_recv_message_flags_and_short_buffers();
+  test_recv_message_malformed_filter_and_eof();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

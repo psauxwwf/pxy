@@ -70,8 +70,8 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * the shim must treat as an activation failure (never direct fallback). New
  * brokers log an unsupported version or unknown opcode unless quiet; do not
  * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
- * window. Only ConnectUDP and the outbound send hooks use these so far; UDP
- * receive hooks are not implemented yet. */
+ * window. ConnectUDP, the outbound send hooks and recv/recvfrom use these;
+ * the remaining UDP receive/vector hooks are not implemented yet. */
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,
@@ -1008,6 +1008,161 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
   return (ssize_t)payload_len;
 }
 
+/* Read one complete broker -> application frame (Stage 4.4/4.5/11.4) into a
+ * caller-owned buffer of at least UDP_FRAME_HEADER_SIZE + UDP_MAX_DATAGRAM
+ * bytes. The caller's receive flags may include MSG_DONTWAIT and MSG_PEEK.
+ * Malformed frames (a record shorter than the 8-byte header, or a non-zero
+ * flags/reserved byte) are consumed and skipped without exposing their payload;
+ * a connected socket also skips frames whose source IPv4/port does not match
+ * the committed peer (Stage 2.7). With MSG_PEEK the returned valid frame stays
+ * queued, but skipped malformed/filtered records are already consumed so they
+ * cannot permanently hide the next valid datagram. A raw seqpacket EOF (0) is
+ * mapped to ECONNRESET (Stage 5.3); empty datagrams are 8-byte frames and
+ * return payload length 0. EAGAIN/EWOULDBLOCK and other local errors are
+ * returned unchanged. Returns 0 with source and payload length on success, or
+ * -1 with errno. */
+struct pxy_udp_datagram {
+  struct sockaddr_in source;
+  size_t payload_len;
+};
+
+static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
+                              unsigned char *frame, size_t frame_cap,
+                              int flags, struct pxy_udp_datagram *out)
+    PXY_INTERNAL_UNUSED;
+static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
+                              unsigned char *frame, size_t frame_cap,
+                              int flags, struct pxy_udp_datagram *out) {
+  struct sockaddr_in peer;
+  int connected = 0;
+  if (!frame || frame_cap < UDP_FRAME_HEADER_SIZE || !out) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (obj) {
+    pthread_mutex_lock(&obj->lock);
+    connected = obj->state == PXY_SOCKET_CONNECTED && obj->connected;
+    if (connected)
+      peer = obj->peer;
+    pthread_mutex_unlock(&obj->lock);
+  }
+  for (;;) {
+    int read_flags = flags & (MSG_DONTWAIT | MSG_PEEK);
+    ssize_t n;
+    struct sockaddr_in source;
+    int malformed, filtered = 0;
+    for (;;) {
+      n = real_recvfrom(fd, frame, frame_cap, read_flags, NULL, NULL);
+      if (n < 0 && errno == EINTR)
+        continue;
+      break;
+    }
+    if (n < 0)
+      return -1;
+    if (n == 0) {
+      errno = ECONNRESET;
+      return -1;
+    }
+    malformed = (size_t)n < UDP_FRAME_HEADER_SIZE || (size_t)n > frame_cap ||
+                frame[0] != 0 || frame[1] != 0;
+    if (!malformed) {
+      memset(&source, 0, sizeof(source));
+      source.sin_family = AF_INET;
+      memcpy(&source.sin_port, frame + 2, sizeof(source.sin_port));
+      memcpy(&source.sin_addr.s_addr, frame + 4,
+             sizeof(source.sin_addr.s_addr));
+      if (connected &&
+          (source.sin_port != peer.sin_port ||
+           source.sin_addr.s_addr != peer.sin_addr.s_addr))
+        filtered = 1;
+    }
+    if (malformed || filtered) {
+      if (read_flags & MSG_PEEK) {
+        /* Discard the peeked bad/filtered record so the next iteration can
+         * advance to the following frame; keep MSG_DONTWAIT to avoid blocking
+         * if another reader already consumed it. */
+        for (;;) {
+          ssize_t discard = real_recvfrom(fd, frame, frame_cap,
+                                          read_flags & MSG_DONTWAIT, NULL, NULL);
+          if (discard < 0 && errno == EINTR)
+            continue;
+          break;
+        }
+      }
+      continue;
+    }
+    out->source = source;
+    out->payload_len = (size_t)n - UDP_FRAME_HEADER_SIZE;
+    return 0;
+  }
+}
+
+/* Receive one covered UDP datagram (Stage 11.4) and copy its payload to the
+ * application buffer. The supported receive flag set is fixed by the Stage 2.8
+ * matrix: MSG_PEEK leaves a valid frame queued, MSG_TRUNC returns the full
+ * payload length even when the buffer is short (otherwise the copied prefix
+ * length is returned), MSG_DONTWAIT is passed to the endpoint read, and
+ * MSG_WAITALL/MSG_CMSG_CLOEXEC are accepted and ignored (datagram framing, no
+ * cmsgs). Any other flag fails with EOPNOTSUPP before consuming a frame.
+ * Source reporting follows recvfrom/Linux rules: when addr is NULL it is
+ * ignored (and *addrlen is left untouched even if non-NULL); when addr is
+ * non-NULL addrlen is required (NULL -> EFAULT), at most the caller's input
+ * capacity is copied, and *addrlen is set to sizeof(struct sockaddr_in).
+ * NULL buf with zero len is valid; NULL buf with non-zero len fails EFAULT
+ * before reading. Success returns the user payload length (0 for an empty
+ * datagram), never the 8-byte IPC header. */
+static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len, int flags,
+                                    struct sockaddr *addr,
+                                    socklen_t *addrlen)
+    PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len, int flags,
+                                    struct sockaddr *addr,
+                                    socklen_t *addrlen) {
+  const int supported = MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL |
+                        MSG_CMSG_CLOEXEC;
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + UDP_MAX_DATAGRAM];
+  struct pxy_udp_datagram datagram;
+  size_t copied;
+  socklen_t capacity = 0;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  if ((flags & ~supported) != 0) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (!buf && len > 0) {
+    errno = EFAULT;
+    return -1;
+  }
+  if (addr) {
+    if (!addrlen) {
+      errno = EFAULT;
+      return -1;
+    }
+    capacity = *addrlen;
+  }
+  if (pxy_udp_recv_frame(fd, obj, frame, sizeof(frame), flags, &datagram) < 0)
+    return -1;
+  copied = datagram.payload_len < len ? datagram.payload_len : len;
+  if (copied > 0)
+    memcpy(buf, frame + UDP_FRAME_HEADER_SIZE, copied);
+  if (addr) {
+    size_t ncopy = capacity;
+    if (ncopy > sizeof(datagram.source))
+      ncopy = sizeof(datagram.source);
+    if (ncopy > 0)
+      memcpy(addr, &datagram.source, ncopy);
+    *addrlen = (socklen_t)sizeof(datagram.source);
+  }
+  if (flags & MSG_TRUNC)
+    return (ssize_t)datagram.payload_len;
+  return (ssize_t)copied;
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
@@ -1394,6 +1549,45 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
     }
   }
   return real_send(fd, buf, len, flags);
+}
+
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+                 struct sockaddr *addr, socklen_t *addrlen) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result =
+          pxy_udp_recv_message(fd, ref.obj, buf, len, flags, addr, addrlen);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_recvfrom(fd, buf, len, flags, addr, addrlen);
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      ssize_t result =
+          pxy_udp_recv_message(fd, ref.obj, buf, len, flags, NULL, NULL);
+      int saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_recv(fd, buf, len, flags);
 }
 
 static int resolve(const char *name, struct in_addr *ip) {

@@ -530,6 +530,132 @@ static void udp_send_ops(const char *host, const char *port) {
 	CHECK(close(unconn) == 0);
 }
 
+static void udp_recv_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[128];
+	char small[4];
+	struct sockaddr_in src;
+	socklen_t srclen;
+	ssize_t n;
+
+	int unconn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(unconn >= 0);
+	check_udp_endpoint(unconn);
+
+	/* recvfrom reports the source address/port and copies the payload. */
+	CHECK(sendto(unconn, "full-addr", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(unconn, buf, sizeof(buf), 0, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 9 && memcmp(buf, "full-addr", 9) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+
+	/* NULL addr and NULL addrlen are accepted without reporting source. */
+	CHECK(sendto(unconn, "null-both", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	n = recvfrom(unconn, buf, sizeof(buf), 0, NULL, NULL);
+	CHECK(n == 9 && memcmp(buf, "null-both", 9) == 0);
+
+	/* NULL addr with non-NULL addrlen leaves *addrlen untouched. */
+	CHECK(sendto(unconn, "null-addr", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	srclen = 12345;
+	n = recvfrom(unconn, buf, sizeof(buf), 0, NULL, &srclen);
+	CHECK(n == 9 && memcmp(buf, "null-addr", 9) == 0);
+	CHECK(srclen == 12345);
+
+	/* Non-NULL addr with NULL addrlen fails EFAULT and keeps the datagram. */
+	CHECK(sendto(unconn, "null-len", 8, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 8);
+	errno = 0;
+	n = recvfrom(unconn, buf, sizeof(buf), 0, (struct sockaddr *)&src, NULL);
+	CHECK(n == -1 && errno == EFAULT);
+	srclen = sizeof(src);
+	n = recvfrom(unconn, buf, sizeof(buf), 0, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 8 && memcmp(buf, "null-len", 8) == 0);
+
+	/* A short buffer copies the prefix, discards the rest, and returns the
+	 * copied length; MSG_TRUNC returns the full datagram length. */
+	CHECK(sendto(unconn, "short-buffer", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	memset(buf, 0xCC, sizeof(buf));
+	n = recvfrom(unconn, buf, 5, 0, NULL, NULL);
+	CHECK(n == 5 && memcmp(buf, "short", 5) == 0 && buf[5] == (char)0xCC);
+	errno = 0;
+	CHECK(recvfrom(unconn, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL) == -1);
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+	CHECK(sendto(unconn, "abcdefghij", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	memset(small, 0xCC, sizeof(small));
+	n = recvfrom(unconn, small, sizeof(small), MSG_TRUNC, NULL, NULL);
+	CHECK(n == 10 && memcmp(small, "abcd", 4) == 0);
+	errno = 0;
+	CHECK(recvfrom(unconn, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL) == -1);
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+	/* An empty datagram returns 0 with a valid source, not EOF/EAGAIN. */
+	CHECK(sendto(unconn, NULL, 0, 0, (struct sockaddr *)&echo, sizeof(echo)) ==
+	      0);
+	srclen = sizeof(src);
+	memset(&src, 0, sizeof(src));
+	n = recvfrom(unconn, buf, sizeof(buf), 0, (struct sockaddr *)&src,
+	             &srclen);
+	CHECK(n == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+
+	/* MSG_PEEK leaves the datagram queued; unsupported flags fail explicitly. */
+	CHECK(sendto(unconn, "peekme", 6, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 6);
+	n = recvfrom(unconn, buf, sizeof(buf), MSG_PEEK, NULL, NULL);
+	CHECK(n == 6 && memcmp(buf, "peekme", 6) == 0);
+	n = recvfrom(unconn, buf, sizeof(buf), 0, NULL, NULL);
+	CHECK(n == 6 && memcmp(buf, "peekme", 6) == 0);
+	errno = 0;
+	CHECK(recvfrom(unconn, buf, sizeof(buf), MSG_OOB, NULL, NULL) == -1 &&
+	      errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(recv(unconn, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+	/* recv works on an unconnected socket and ignores the source. */
+	CHECK(sendto(unconn, "unconn-recv", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	n = recv(unconn, buf, sizeof(buf), 0);
+	CHECK(n == 11 && memcmp(buf, "unconn-recv", 11) == 0);
+
+	/* Connected socket: recv and recvfrom use the committed peer. */
+	int conn = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(conn >= 0);
+	check_udp_endpoint(conn);
+	CHECK(connect(conn, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	CHECK(send(conn, "connected-recv", 14, 0) == 14);
+	n = recv(conn, buf, sizeof(buf), 0);
+	CHECK(n == 14 && memcmp(buf, "connected-recv", 14) == 0);
+	CHECK(send(conn, "connected-from", 14, 0) == 14);
+	srclen = sizeof(src);
+	n = recvfrom(conn, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 14 && memcmp(buf, "connected-from", 14) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_port == echo.sin_port);
+	CHECK(src.sin_addr.s_addr == echo.sin_addr.s_addr);
+	CHECK(send(conn, NULL, 0, 0) == 0);
+	n = recv(conn, buf, sizeof(buf), 0);
+	CHECK(n == 0);
+
+	CHECK(close(conn) == 0);
+	CHECK(close(unconn) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -600,6 +726,8 @@ int main(int argc, char **argv) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-send")) {
 		udp_send_ops(host, port);
+	} else if (!strcmp(mode, "udp-recv")) {
+		udp_recv_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {
