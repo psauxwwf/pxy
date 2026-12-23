@@ -179,10 +179,18 @@ func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int,
 	}
 
 	s.mu.Lock()
+	// The control watcher can tear the association down as soon as ensureRelay
+	// starts it. Check under s.mu so a closed association is never registered
+	// after removeUDP has already run.
+	if err := a.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		a.close()
+		appFile.Close()
+		return nil, nil, err
+	}
 	s.associations[id] = a
 	s.mu.Unlock()
-	s.assocWG.Add(1)
-	go a.readApp()
+	s.assocWG.Go(a.readApp)
 	return a, appFile, nil
 }
 
@@ -207,7 +215,9 @@ func (s *Server) closeUDPAssociations() {
 func (a *udpAssociation) close() {
 	a.closeOnce.Do(func() {
 		a.cancel()
-		a.app.Close()
+		if a.app != nil {
+			a.app.Close()
+		}
 		a.relayMu.Lock()
 		if a.relay != nil {
 			a.relay.Control.Close()
@@ -234,6 +244,9 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 	if a.relay != nil {
 		return a.relay, a.relayUDP, nil
 	}
+	if err := a.ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	c := a.server.config
 	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
 		return nil, nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
@@ -257,13 +270,44 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 		relayUDP.Close()
 		return nil, nil, fmt.Errorf("proxy %s: %w", c.Proxies[0].Address(), err)
 	}
+	// close() cancels a.ctx before waiting for relayMu, so a watcher-triggered
+	// close may have happened during the handshake. Do not install a dead relay.
+	if err := a.ctx.Err(); err != nil {
+		relay.Control.Close()
+		relayUDP.Close()
+		return nil, nil, err
+	}
 	a.relay, a.relayUDP = relay, relayUDP
-	go a.readRelay(relayUDP)
+	// Add both goroutines to assocWG before launching and while relayMu is
+	// held, so closeUDPAssociations/assocWG.Wait cannot observe a partial set.
+	a.server.assocWG.Go(func() { a.readRelay(relayUDP) })
+	a.server.assocWG.Go(func() { a.watchControl(relay.Control) })
 	return relay, relayUDP, nil
 }
 
+// watchControl observes the SOCKS5 TCP control connection. RFC 1928 exchanges
+// no control data after the UDP ASSOCIATE reply, so any read error (EOF, reset,
+// or the local close performed by close()) means the association is over. An
+// unexpected error tears down the whole association via the idempotent close();
+// an intentional close already canceled a.ctx and lets the watcher exit without
+// entering close again.
+func (a *udpAssociation) watchControl(control net.Conn) {
+	var buf [1]byte
+	for {
+		n, err := control.Read(buf[:])
+		if err != nil {
+			if a.ctx.Err() == nil {
+				a.close()
+			}
+			return
+		}
+		if n == 0 {
+			continue
+		}
+	}
+}
+
 func (a *udpAssociation) readApp() {
-	defer a.server.assocWG.Done()
 	defer a.close()
 	buf := make([]byte, udpHeaderSize+udpMaxDatagram)
 	for {
@@ -325,13 +369,17 @@ func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error
 	}
 	a.directMu.Lock()
 	if a.directUDP == nil {
+		if err := a.ctx.Err(); err != nil {
+			a.directMu.Unlock()
+			return err
+		}
 		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 		if err != nil {
 			a.directMu.Unlock()
 			return err
 		}
 		a.directUDP = udp
-		go a.readDirect(udp)
+		a.server.assocWG.Go(func() { a.readDirect(udp) })
 	}
 	udp := a.directUDP
 	a.directMu.Unlock()

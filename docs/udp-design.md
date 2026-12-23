@@ -2464,7 +2464,7 @@ diagnostics unless `quiet`, or not at all:
 | Relay response loop (`readRelay()`) | `ReadFromUDP` error currently returns silently (no log, no close), so replies simply stop while the stored relay remains non-nil. Malformed SOCKS5 reply (`parseSOCKS5UDP` fails) is dropped silently. Unknown/synthetic hostname mapping in `responseIP()` falls back to `0.0.0.0` rather than an error. |
 | Direct response loop (`readDirect()`) | `ReadFromUDP` error returns silently; non-IPv4 source is dropped; otherwise response is framed to the app. |
 | Response delivery to application | `writeResponse()` `a.app.Write` failure closes the association. The application sees socketpair EOF/HUP (read) or `EPIPE`/`ECONNRESET` (later write), not an errno for the original send. Frames rejected by the shim parser are Stage 11.9 scope. |
-| Relay TCP control failure | No control EOF/error watcher exists in the current scaffold (Stage 6.7/6.8); a dropped proxy control connection is not detected until relay/send behavior or a later policy check. There is no automatic re-associate/recreate in Stage 5.1. |
+| Relay TCP control failure | A per-relay control watcher (Stage 6.7) reads the TCP control connection; unexpected EOF/error tears down the whole association (app endpoint, relay UDP/control and direct UDP), so later I/O observes association closure. There is no automatic re-associate/recreate yet (Stage 6.8); no direct fallback. |
 | Final errno/`SO_ERROR` | Currently logs only and datagram loss; any future `SO_ERROR`/error-frame behavior is Stage 5.2/5.5, per-socket-object and not per-send, and never a direct fallback. |
 
 ### Broker down / association death
@@ -3003,7 +3003,7 @@ Stage 17.6.
 | Control request error in `handle()` (unsupported protocol version, unknown opcode, `Lookup`/`Reverse` error, `Connect` destination/dial error, `ConnectUDP` destination/association/relay-setup error) | One `WARN` `[pxy] request failed` with `error=<message>`. Emitted before the reply and only for errors reported as a non-nil `error`; a partial/EOF request read, a destination rewritten to port 0 in `Connect`, and a reply-write failure are silent in the current scaffold. | No line. |
 | Datagram routing or send failure in `readApp()` (`destination()` error such as unknown synthetic DNS, target port 0 after rewrite, `sendDirect()`/`sendProxied()` encode, size, lazy relay/direct setup, `ensureRelay`/`UDP ASSOCIATE` or `WriteToUDP` error) | One `WARN` `[pxy] datagram failed` with `error`, `destination`, `route` and, for proxied routes, `proxy`. The datagram is dropped and the association stays open. | No line. |
 | Malformed application frame (`readApp()` validation: short record, non-zero reserved byte, unknown flags, explicit zero port, flags 0 without a default) | Dropped silently with no warning, as fixed in Stage 4.5/5.1. | Silent. |
-| Association lifecycle (`readApp()` EOF/read error, `readRelay()`/`readDirect()` UDP read error/closure, `writeResponse()` failure closing the association, broker shutdown) | Silent; normal teardown and loop exit are not logged. Any future association-error logging policy belongs to Stages 6.7/7.4/7.5. | Silent. |
+| Association lifecycle (`readApp()` EOF/read error, `readRelay()`/`readDirect()` UDP read error/closure, control watcher EOF/error closing the association (Stage 6.7), `writeResponse()` failure closing the association, broker shutdown) | Silent; normal teardown and loop exit are not logged. Any future association-error logging policy belongs to Stages 7.4/7.5. | Silent. |
 | Shim-local error (`socket`/`connect`/`send*`/`recv*`/control RPC `errno`) | Returned synchronously to the application; no broker log. | Same (unsuppressed, because it is not a broker log). |
 | `--debug` syscall trace | Separate `/tmp/pxy-debug-*.log` plus its `[pxy] diagnostic log:` line; not part of the broker logger and not changed here (Stage 17.6). | Separate diagnostic mechanism; not a broker warning. |
 
@@ -3094,3 +3094,51 @@ server: `0.0.0.0` and `::` wildcard fallback to a distinct configured proxy host
 (`127.0.0.2`), domain replies (including `localhost`) fail without resolution,
 non-unspecified IPv6 literals fail explicitly, and invalid literals/fallback
 hosts fail with explicit errors. Verification: `go test ./...`.
+
+## Stage 6.7: TCP control watcher and association teardown
+
+**Decision: every live relay has a tracked control watcher goroutine. An
+unexpected EOF or read error on the SOCKS5 TCP control connection tears down the
+whole association through the same idempotent `close()` path used by `readApp()`
+and broker shutdown; an intentional `close()` unblocks the watcher without a
+second teardown.** `watchControl()` reads the control connection with a small
+buffer (discarding unexpected data) until EOF/error. RFC 1928 sends no further
+data on this connection after the `UDP ASSOCIATE` reply, so a read failure means
+the association is gone. If `a.ctx` is already canceled (intentional
+`close()`), the watcher simply exits; otherwise it calls `a.close()`.
+
+### Ownership and ordering
+
+| Goroutine | Launched by | Tracked by | Exits on |
+| --- | --- | --- | --- |
+| `readApp` | `newUDPAssociation` after registering in `Server.associations` | `Server.assocWG` | application endpoint EOF/error or local `close()` |
+| `readRelay` | `ensureRelay` while holding `relayMu` | `Server.assocWG` | relay UDP `ReadFromUDP` error (including local `close()`) |
+| `watchControl` | `ensureRelay` while holding `relayMu` | `Server.assocWG` | control `Read` EOF/error (remote close or local `close()`) |
+| `readDirect` | `sendDirect` while holding `directMu` | `Server.assocWG` | direct UDP `ReadFromUDP` error (including local `close()`) |
+
+All four are registered with `assocWG.Go`/`Add` before launch, and only under
+the appropriate lifecycle lock (`relayMu`/`directMu`) or before the association
+is returned/handler exits, so positive `Add` cannot race with `Serve()`'s final
+`assocWG.Wait()` (which runs after handlers and `closeUDPAssociations()`).
+`close()` itself never waits for goroutines, so it is safe to call from
+`readApp`, `writeResponse`, the control watcher, or another association goroutine.
+
+`close()` remains guarded by `closeOnce`: cancel the association context, close
+the app endpoint, close relay control/UDP under `relayMu`, close direct UDP under
+`directMu`, then remove the association from `Server.associations`. The context
+is canceled before acquiring either lock, and the watcher does not hold a lock
+while blocked in `Read`, so local control close unblocks it and concurrent
+`close()`/watcher-triggered `close()` cannot deadlock. `ensureRelay` rechecks
+`a.ctx.Err()` under `relayMu` after the handshake before installing sockets or
+launching goroutines; `sendDirect` checks it under `directMu` before lazily
+creating a direct socket; and `newUDPAssociation` checks it under `s.mu` before
+registering the association, preventing a watcher teardown that wins the race
+during relay setup from leaving a stale registered association. Association
+teardown is silent (no extra warning) and there is no automatic re-association
+yet; Stage 6.8 defines the recovery policy.
+
+`internal/broker/udp_test.go` covers this offline with a mock SOCKS5 handshake:
+server closing control tears down relay UDP/association and all goroutines exit,
+`association.close()` closes control and lets the watcher exit, repeated and
+concurrent close remain safe under `-race`. Verification:
+`go test -race ./internal/broker ./internal/chain` and `go test -race ./...`.
