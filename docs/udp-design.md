@@ -931,9 +931,12 @@ event-loop behavior for covered UDP sockets.
   open file description is replaced/closed); the application must re-add the
   fd to the epoll instance after activation (2.8, 3.3). Early activation avoids
   this because registration already targets the Unix endpoint. Duplicated
-  descriptors share the endpoint open file description; adding a second
-  duplicate of the same endpoint returns `EEXIST` as on Linux, and events
-  through any duplicate refer to the shared object.
+  descriptors share the endpoint open file description; Linux keys epoll
+  registrations by `(open file description, fd number)`, so adding a *different
+  duplicate fd number* of the same endpoint succeeds and is tracked separately
+  (`EEXIST` applies only when the same fd number is added again; 3.3). Each
+  registered duplicate receives its own event notification, and readiness
+  refers to the shared object.
 - **Level-triggered** readiness is reported on every wait while a complete
   datagram remains unread (`MSG_PEEK` keeps it readable), and write readiness
   repeats while the endpoint can accept frames. **Edge-triggered** (`EPOLLET`)
@@ -1059,3 +1062,66 @@ in 3.2):
   (or the asynchronous error mechanism chosen in Stage 5 when only the broker
   can detect the domain-length case). These constants and enforcement points
   may be adjusted in later implementation stages (e.g. 4.5).
+
+## Stage 3.3: `dup2()` and epoll behavior across fd replacement
+
+A temporary C program at `/tmp/opencode/dup2_epoll_exp.c` (not committed) was
+compiled and run on Linux 7.3.9-200.fc44.x86_64 using `AF_UNIX`/`SOCK_DGRAM`
+socketpairs. Observed results:
+
+1. **`dup2()` over a socket after `dup()` leaves the old duplicate on the old
+   object.** After `d = dup(s)`, `dup2(new_socket, s)` and closing the source
+   `new_socket` fd, sending `"OLD"` on the old peer and `"NEW"` on the new peer
+   gave: recv on the replaced fd `s` returned `"NEW"`; recv on the old duplicate
+   `d` returned `"OLD"`. `dup2` changes only the target descriptor's reference;
+   it does not retarget existing duplicates of the replaced open file
+   description.
+2. **A `dup()` of an already epoll-registered fd is a separate registration
+   key.** With `s` registered in epoll (`EPOLLIN`), `d = dup(s)` and
+   `epoll_ctl(ep, EPOLL_CTL_ADD, d, ...)` succeeded (`rc=0`), while adding `s`
+   again failed with `EEXIST` (`errno=17`). After data arrived on the peer,
+   `epoll_wait` returned two events, one for each registered fd number (`s` and
+   `d`), both watching the shared open file description. Removing `d` with
+   `EPOLL_CTL_DEL` succeeded and left only the `s` registration, which still
+   notified for the same peer. Thus Linux matches epoll registrations by
+   `(open file description, fd number)`, not by open file description alone.
+3. **An existing epoll registration is not moved to the new object by `dup2()`
+   onto its fd.** After registering `s` (`EPOLLIN`), keeping `d = dup(s)`, and
+   then `dup2(new_socket, s)`:
+   - sending on the new object's peer produced no event (`epoll_wait` returned
+     0 within 200 ms);
+   - sending on the old object's peer produced an event whose numeric fd was
+     `s` even though `s` now referred to the new socket; the old registration
+     still watched the old open file description;
+   - recv on `s` returned the new object's data, while recv on `d` returned the
+     old object's data;
+   - `epoll_ctl(ep, EPOLL_CTL_DEL, s, NULL)` failed with `ENOENT` (`errno=2`),
+     because lookup through `s` found the new file, not the stale
+     registration; the stale registration continued to fire for old-peer data;
+   - `EPOLL_CTL_ADD` on the same numeric fd `s` for the new object succeeded,
+     after which both old and new readiness could produce two events with the
+     same numeric fd `s` (distinguishable only by user `data`, if set);
+   - closing the old duplicate `d` released the last reference to the old open
+     file description, after which the stale old-object registration no longer
+     fired, while the new `s` registration remained active.
+
+Implications for activation timing and descriptor replacement:
+
+- **Replacing an fd after `epoll_ctl()` does not migrate pre-existing epoll
+  registrations.** Lazy activation that replaces the original `AF_INET` fd with
+  a Unix endpoint via `dup2`/`dup3` leaves registrations pointing at the old
+  open file description. Applications must re-add the replacement fd after
+  activation; the shim must not assume old registrations follow the number.
+  Closing all remaining old-description duplicates removes stale entries, but
+  until then they can report events under a numeric fd that now designates
+  another object, and `DEL` through that fd can fail with `ENOENT` while the
+  stale entry lives.
+- **`dup` keeps the old object.** Replacing the original fd does not switch
+  existing duplicates; if activation requires all application descriptors to
+  refer to the Unix endpoint, the shim must replace every descriptor sharing
+  the logical socket object, and each old duplicate that was epoll-registered
+  can retain a stale registration just like the original fd. With early
+  activation, the endpoint open file description is established before
+  application `epoll_ctl` registrations, so they target the endpoint that
+  remains valid afterwards; early activation therefore avoids both the stale
+  registration and the post-activation re-add requirement.
