@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -189,6 +190,18 @@ static int pxy_table_begin_close(int fd, uint32_t expected_generation,
 static int pxy_table_finish_close(int fd, uint32_t generation)
     PXY_INTERNAL_UNUSED;
 
+/* A covered socket is an IPv4 datagram socket with protocol 0 or UDP.
+ * SOCK_NONBLOCK/SOCK_CLOEXEC are flags in the socket() type argument, not part
+ * of the base type. The original domain/type/protocol must be classified from
+ * the socket() arguments before any descriptor replacement: after activation
+ * the application fd is a Unix SOCK_SEQPACKET endpoint. */
+#define PXY_SOCKET_TYPE_FLAGS (SOCK_NONBLOCK | SOCK_CLOEXEC)
+static int pxy_is_covered_udp(int domain, int type, int protocol) {
+  int base_type = type & ~PXY_SOCKET_TYPE_FLAGS;
+  return domain == AF_INET && base_type == SOCK_DGRAM &&
+         (protocol == 0 || protocol == IPPROTO_UDP);
+}
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
 static int (*real_getaddrinfo)(const char *, const char *,
@@ -225,6 +238,27 @@ static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
 static int (*real_recvmmsg)(int, struct mmsghdr *, unsigned int, int,
                             struct timespec *);
 static int (*real_shutdown)(int, int);
+
+/* Probe a descriptor that has not been replaced yet (for example an inherited
+ * native socket). Uses the real libc pointer so it is safe from within hooks
+ * and never reports an activated Unix endpoint as IPv4 UDP. */
+static int pxy_fd_is_native_udp(int fd) PXY_INTERNAL_UNUSED;
+static int pxy_fd_is_native_udp(int fd) {
+  int domain = 0, type = 0, protocol = 0;
+  socklen_t len = sizeof(domain);
+  if (fd < 0 || !real_getsockopt)
+    return 0;
+  if (real_getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) < 0)
+    return 0;
+  len = sizeof(type);
+  if (real_getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+    return 0;
+  len = sizeof(protocol);
+  if (real_getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &len) < 0)
+    return 0;
+  return domain == AF_INET && type == SOCK_DGRAM &&
+         (protocol == 0 || protocol == IPPROTO_UDP);
+}
 
 static void *symbol(const char *name) {
   void *p = dlsym(RTLD_NEXT, name);
@@ -630,14 +664,19 @@ static int rpc(const unsigned char *req, unsigned char *reply, int *received) {
   struct sockaddr_un addr = {0};
   int fd = -1, result = -1, saved;
   size_t done = 0;
+  unsigned int saved_depth = pxy_internal_depth;
   *received = -1;
+  pxy_internal_depth = saved_depth + 1;
   if (!path || strlen(path) >= sizeof(addr.sun_path)) {
     errno = ECONNREFUSED;
-    return -1;
+    goto out;
   }
-  fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  /* Own RPC is a Unix stream socket and must never enter the UDP path. Call
+   * real_socket directly and keep the internal depth guard around the whole
+   * exchange so future hooks bypass shim handling for these descriptors. */
+  fd = real_socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
-    return -1;
+    goto out;
   if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
     goto out;
   addr.sun_family = AF_UNIX;
@@ -702,7 +741,9 @@ out:
     close(*received);
     *received = -1;
   }
-  close(fd);
+  if (fd >= 0)
+    close(fd);
+  pxy_internal_depth = saved_depth;
   errno = saved;
   return result;
 }
@@ -711,6 +752,22 @@ static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
   return (int)ntohl(value);
+}
+
+int socket(int domain, int type, int protocol) {
+  int fd, covered;
+  pthread_once(&once, initialize);
+  /* Determine coverage from the caller's original arguments, before any
+   * descriptor replacement can turn a socket into a Unix endpoint. Internal
+   * RPC calls (Unix stream sockets) and ordinary TCP/Unix/IPv6 sockets stay on
+   * the native path. Stage 10.4-10.6 will activate covered sockets via
+   * ConnectUDP; here the native descriptor is returned unchanged. */
+  covered = pxy_internal_depth == 0 &&
+            pxy_is_covered_udp(domain, type, protocol);
+  fd = real_socket(domain, type, protocol);
+  if (!covered || fd < 0)
+    return fd;
+  return fd;
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
