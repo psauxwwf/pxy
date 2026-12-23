@@ -3744,3 +3744,25 @@ Stages 8.2–8.8.
 Verification with `LD_PRELOAD` unset and Go downloads disabled:
 `go test ./internal/broker -run '^(TestDestinationOrdinaryIPv4|TestConnectOrdinaryIPv4DirectReply)$' -count=1`
 and `task test` (including build, checks, all tests and race tests).
+
+## Stage 8.2: synthetic IPv4 to SOCKS5 domain
+
+`TestUDPLookupSyntheticIPv4ToSOCKS5Domain` calls `Lookup` on a mixed-case
+hostname with a trailing dot and checks that the normalized spelling returns
+the same synthetic IPv4. It feeds that IPv4 into both an initial-default UDP
+association and an explicit-destination application frame. A local mock SOCKS5
+proxy performs UDP ASSOCIATE; its relay checks the actual datagram bytes:
+zero RSV and FRAG, domain ATYP and length, the normalized hostname, original
+big-endian port and unchanged binary payload. A localnet matching the synthetic
+subnet must not cause a direct route, and no direct UDP socket is created.
+
+The test clears hosts entries, disables localname rules, uses only loopback
+proxy addresses and passes an already-canceled lookup context; it does not
+require real DNS or external network access. It checks outgoing traffic only,
+not relay responses or other DNS and routing cases. No implementation change was
+needed.
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run '^TestUDPLookupSyntheticIPv4ToSOCKS5Domain$' -count=100 -timeout=120s`,
+the same test with `-race -count=30`, `go test ./...`, and
+`go test -race ./internal/broker`.
