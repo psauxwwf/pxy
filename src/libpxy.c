@@ -120,9 +120,13 @@ enum pxy_transport_state {
 };
 
 struct pxy_socket_options {
-  int reuseaddr;
-  int reuseport;
-  int broadcast;
+  /* Bind options are shadowed by setsockopt (2.8/12.3): they are never
+   * applied to the Unix endpoint and are consumed when the 2.4 bind/
+   * automatic-bind path creates the hidden AF_INET reservation socket. */
+  int reuseaddr;     /* shadow SO_REUSEADDR for the reservation socket */
+  int reuseport;     /* shadow SO_REUSEPORT for the reservation socket */
+  int broadcast;     /* shadow SO_BROADCAST; the send path must require it
+                      * to reach broadcast destinations (2.8/16.3) */
   int nonblock;      /* shadow O_NONBLOCK for the socket() swap */
   int pending_error; /* emulated SO_ERROR */
   struct timeval rcvtimeo;
@@ -1554,18 +1558,21 @@ static int pxy_udp_copy_option(const void *value, size_t valuesize,
   return 0;
 }
 
-/* Covered UDP getsockopt (Stage 2.8 matrix / 12.2). The application fd is a
+/* Covered UDP getsockopt (2.8 matrix / 12.2/12.3). The application fd is a
  * Unix SOCK_SEQPACKET endpoint whose kernel answers would leak the transport
  * identity, so the identity options are emulated from shim logical state:
  * SO_TYPE reports SOCK_DGRAM, SO_DOMAIN AF_INET and SO_PROTOCOL IPPROTO_UDP
  * before and after activation, never AF_UNIX/SOCK_SEQPACKET/0. SO_ERROR
  * returns and clears the shim-recorded pending error (0 when none) without
  * consulting the endpoint. SO_RCVTIMEO/SO_SNDTIMEO report the shadow values
- * recorded by setsockopt. SO_SNDBUF/SO_RCVBUF are delegated to the endpoint
- * kernel socket, whose queues are the local datagram buffers (2.8). Unlisted
- * SOL_SOCKET option names and every other level, including all IPPROTO_IP
- * and multicast options, fail explicitly with ENOPROTOOPT instead of
- * returning or silently accepting Unix-endpoint values. */
+ * recorded by setsockopt. SO_REUSEADDR/SO_REUSEPORT/SO_BROADCAST report the
+ * shadowed bind options recorded by setsockopt (12.3), which the 2.4 bind
+ * path will apply to the hidden reservation socket. SO_SNDBUF/SO_RCVBUF are
+ * delegated to the endpoint kernel socket, whose queues are the local
+ * datagram buffers (2.8). Unlisted SOL_SOCKET option names and every other
+ * level, including all IPPROTO_IP and multicast options, fail explicitly
+ * with ENOPROTOOPT instead of returning or silently accepting Unix-endpoint
+ * values. */
 static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
                               int optname, void *optval, socklen_t *optlen) {
   int value;
@@ -1591,6 +1598,20 @@ static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
       obj->options.pending_error = 0;
       pthread_mutex_unlock(&obj->lock);
       return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
+    case SO_REUSEADDR:
+    case SO_REUSEPORT:
+    case SO_BROADCAST:
+      /* 2.8/12.3: shadowed bind options, reported until the 2.4 bind path
+       * applies them to the hidden reservation socket. */
+      pthread_mutex_lock(&obj->lock);
+      if (optname == SO_REUSEADDR)
+        value = obj->options.reuseaddr;
+      else if (optname == SO_REUSEPORT)
+        value = obj->options.reuseport;
+      else
+        value = obj->options.broadcast;
+      pthread_mutex_unlock(&obj->lock);
+      return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
     case SO_RCVTIMEO:
     case SO_SNDTIMEO:
       pthread_mutex_lock(&obj->lock);
@@ -1613,19 +1634,45 @@ static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
   return -1;
 }
 
-/* Covered UDP setsockopt (Stage 2.8 matrix / 12.2). A timeout is first
+/* Covered UDP setsockopt (Stage 2.8 matrix / 12.2/12.3). A timeout is first
  * applied to the endpoint, so it bounds the local frame send/receive waits
  * with the kernel's own validation (EFAULT/EINVAL/EDOM), and the shadow then
  * records the applied value read back from the endpoint so getsockopt reports
  * what the kernel enforces; a rejected set changes no state. SO_SNDBUF and
- * SO_RCVBUF are delegated to the endpoint. Everything else, including all
- * IPPROTO_IP and multicast options, fails with ENOPROTOOPT without state
- * change: no silent no-op and no fake success (2.8). */
+ * SO_RCVBUF are delegated to the endpoint. SO_REUSEADDR, SO_REUSEPORT and
+ * SO_BROADCAST are shadowed bind options (12.3): they are meaningless on the
+ * Unix endpoint, so only the strict 0/1 int value is recorded (malformed
+ * arguments and other values fail with the kernel argument errors and
+ * EINVAL) and the 2.4 bind/automatic-bind path applies the recorded options
+ * when it creates the hidden reservation socket. Everything else, including
+ * all IPPROTO_IP and multicast options, fails with ENOPROTOOPT without
+ * state change: no silent no-op and no fake success (2.8). */
+static int pxy_udp_bool_option(const void *optval, socklen_t optlen,
+                               int *stored) {
+  int value;
+  if (optlen < sizeof(value)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (!optval) {
+    errno = EFAULT;
+    return -1;
+  }
+  memcpy(&value, optval, sizeof(value));
+  if (value != 0 && value != 1) {
+    errno = EINVAL;
+    return -1;
+  }
+  *stored = value;
+  return 0;
+}
+
 static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
                               int optname, const void *optval,
                               socklen_t optlen) {
   struct timeval applied;
   socklen_t applied_len = sizeof(applied);
+  int value;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1656,6 +1703,23 @@ static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
         return -1;
       }
       return real_setsockopt(fd, level, optname, optval, optlen);
+    case SO_REUSEADDR:
+    case SO_REUSEPORT:
+    case SO_BROADCAST:
+      /* 2.4/12.3: shadowed bind options. Never applied to the Unix
+       * endpoint; the 2.4 bind/automatic-bind path must apply these
+       * recorded fields to the hidden reservation socket it creates. */
+      if (pxy_udp_bool_option(optval, optlen, &value) < 0)
+        return -1;
+      pthread_mutex_lock(&obj->lock);
+      if (optname == SO_REUSEADDR)
+        obj->options.reuseaddr = value;
+      else if (optname == SO_REUSEPORT)
+        obj->options.reuseport = value;
+      else
+        obj->options.broadcast = value;
+      pthread_mutex_unlock(&obj->lock);
+      return 0;
     }
   }
   errno = ENOPROTOOPT;
@@ -2243,7 +2307,7 @@ int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen) {
   return real_getpeername(fd, addr, addrlen);
 }
 
-/* Covered UDP getsockopt/setsockopt (Stage 2.8/12.2). Both dispatch through
+/* Covered UDP getsockopt/setsockopt (2.8/12.2/12.3). Both dispatch through
  * the helpers above so a covered descriptor never reports the Unix
  * SOCK_SEQPACKET endpoint's own option values; non-covered fds, TCP and
  * other families keep the libc path unchanged, so unknown fds still fail

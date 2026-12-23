@@ -2684,6 +2684,102 @@ static void test_sockopts_timeouts(void) {
   CHECK(real_close(sv[0]) == 0);
 }
 
+/* Stage 2.8/12.3: SO_REUSEADDR/SO_REUSEPORT/SO_BROADCAST are shadowed bind
+ * options. setsockopt records only strict 0/1 int values in shim state and
+ * never configures the Unix endpoint; getsockopt reports the stored value,
+ * which the 2.4 bind path must apply to the hidden reservation socket when
+ * it creates one. */
+static void test_sockopts_shadowed_bind_options(void) {
+  int sv[2], value, on = 1, off = 0, bad = 42;
+  unsigned char one;
+  struct pxy_socket *obj;
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+
+  /* Unset shadow options report 0. */
+  len = sizeof(value);
+  memset(&value, 0xAA, sizeof(value));
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_REUSEPORT, &value, &len) == 0);
+  CHECK(value == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &value, &len) == 0);
+  CHECK(value == 0);
+
+  /* Setting round-trips through the shadow state, not the endpoint. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &on, sizeof(on)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == 1);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_REUSEPORT, &value, &len) == 0);
+  CHECK(value == 1);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &value, &len) == 0);
+  CHECK(value == 1);
+
+  /* The Unix endpoint kernel socket itself was never configured: its real
+   * SO_BROADCAST is still off, proving only the shadow was written. */
+  value = 0x5A5A5A5A;
+  len = sizeof(value);
+  CHECK(real_getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &value, &len) == 0);
+  CHECK(value == 0);
+
+  /* The recorded fields are directly visible to the future 2.4
+   * reservation-socket consumer. */
+  pthread_mutex_lock(&obj->lock);
+  CHECK(obj->options.reuseaddr == 1);
+  CHECK(obj->options.reuseport == 1);
+  CHECK(obj->options.broadcast == 1);
+  pthread_mutex_unlock(&obj->lock);
+
+  /* Clearing stores 0 again. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &off, sizeof(off)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(value == 0);
+
+  /* Non-boolean int values fail EINVAL and change no stored state. */
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &bad, sizeof(bad)) == -1);
+  CHECK(errno == EINVAL);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEPORT, &bad, sizeof(bad)) == -1);
+  CHECK(errno == EINVAL);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &bad, sizeof(bad)) == -1);
+  CHECK(errno == EINVAL);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &value, &len) == 0);
+  CHECK(value == 1);
+
+  /* Malformed arguments fail with the native kernel errors. */
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &on, 2) == -1);
+  CHECK(errno == EINVAL);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &on, 0) == -1);
+  CHECK(errno == EINVAL);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, NULL, sizeof(on)) == -1);
+  CHECK(errno == EFAULT);
+
+  /* getsockopt keeps the native length conventions for shadow values. */
+  one = 0;
+  len = 1;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &one, &len) == 0);
+  CHECK(len == 1 && one == 1);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
 /* Stage 2.8/12.2: options outside the supported set fail explicitly with
  * ENOPROTOOPT on both calls instead of reporting or silently accepting
  * endpoint values, and failed calls change no state. */
@@ -2714,6 +2810,10 @@ static void test_sockopts_unsupported_explicit_errors(void) {
   CHECK(errno == ENOPROTOOPT);
   errno = 0;
   CHECK(getsockopt(sv[1], IPPROTO_IP, IP_ADD_MEMBERSHIP, &value, &len) == -1);
+  CHECK(errno == ENOPROTOOPT);
+  errno = 0;
+  CHECK(setsockopt(sv[1], IPPROTO_IP, IP_ADD_MEMBERSHIP, &value,
+                   sizeof(value)) == -1);
   CHECK(errno == ENOPROTOOPT);
 
   /* Any other level is unsupported too; the kernel would answer an
@@ -2818,6 +2918,7 @@ int main(void) {
   test_sockopts_identity();
   test_sockopts_so_error();
   test_sockopts_timeouts();
+  test_sockopts_shadowed_bind_options();
   test_sockopts_unsupported_explicit_errors();
   test_sockopts_dispatch_and_bad_fds();
   printf("udp frame helper tests: ok\n");

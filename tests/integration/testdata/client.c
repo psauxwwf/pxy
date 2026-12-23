@@ -550,6 +550,37 @@ static void udp_sockopts(void) {
 	CHECK(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0);
 	CHECK(tv.tv_sec == 1 && tv.tv_usec == 0);
 
+	/* Bind options are shadowed in shim state (12.3): only strict 0/1
+	 * int values are recorded, the Unix endpoint is never configured,
+	 * and getsockopt reports the stored value until bind applies it to
+	 * the reservation socket. */
+	int on = 1, off = 0, bad = 42;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on)) == 0);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+	CHECK(len == sizeof(value) && value == 1);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &value, &len) == 0);
+	CHECK(value == 1);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_BROADCAST, &value, &len) == 0);
+	CHECK(value == 1);
+	errno = 0;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bad, sizeof(bad)) == -1);
+	CHECK(errno == EINVAL);
+	errno = 0;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, 2) == -1);
+	CHECK(errno == EINVAL);
+	errno = 0;
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_BROADCAST, NULL, sizeof(on)) == -1);
+	CHECK(errno == EFAULT);
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &off, sizeof(off)) == 0);
+	len = sizeof(value);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+	CHECK(value == 0);
+
 	/* Unlisted options fail explicitly on both calls. */
 	errno = 0;
 	len = sizeof(value);
