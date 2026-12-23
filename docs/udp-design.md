@@ -2477,3 +2477,140 @@ diagnostics unless `quiet`, or not at all:
 | Last application endpoint closed | Broker `readApp()` sees EOF and calls `close()` (`closeOnce`), cancels context, closes relay control/relayUDP/directUDP, and removes the association. Application `close()` returns 0; broker teardown is asynchronous and not reported as a data error. |
 | `ConnectUDP` reply `WriteMsgUnix` failure | Broker closes the just-created association (`handle()`), so no registered association or leaked relay remains; shim treats the RPC as failed with no direct fallback. |
 | Association partial failure / relay or direct loop exit | No fallback to a fresh native socket or alternate route; the association remains until `close()`/broker shutdown or the Stage 6.8/7 recovery and cleanup policy is implemented. |
+
+## Stage 5.2: datagram acknowledgment model decision
+
+**Decision: the documented asynchronous datagram model is chosen. Protocol v1
+has no per-send broker acknowledgment and no broker-to-application error frame
+for datagram sends.** This formally confirms and carries forward the Stage 4.6
+contract; it does not change the protocol, frame format or code.
+
+A successful send from the application means that the complete frame was
+accepted locally and queued toward the broker on the association's Unix
+`SOCK_SEQPACKET` endpoint. It does **not** confirm broker-side routing,
+configuration support, relay setup or `UDP ASSOCIATE`, relay acceptance, network
+transmission or delivery to the remote peer. Per Stage 4.6 and Stage 5.1, the
+only synchronous broker-to-shim replies remain the protocol v1 control RPC
+replies (`ConnectUDP` and the Stage 4 validation exchange); every v1
+broker-to-application frame is data/source, never an ack.
+
+### Rationale
+
+- **UDP does not guarantee delivery even after a successful network-socket
+  write.** A successful `sendto`/`sendmsg` on a UDP socket only queues the
+  datagram to the local network stack; it can still be dropped by the host, the
+  network, the SOCKS5 relay or the remote peer, and ICMP/remote errors are
+  asynchronous. An acknowledgment from the broker after its own send would
+  still not guarantee delivery: it would prove only that the broker processed
+  the frame up to local relay/direct send, not that the datagram reached the
+  destination.
+- **An ack would add complexity without a delivery guarantee.** It would need a
+  second frame direction or a request-id/error mechanism, timeout handling and
+  per-send correlation. On the shared `SOCK_SEQPACKET` endpoint, concurrent
+  threads and `dup`ed descriptors can send simultaneously, so matching replies
+  to callers would require request ids or serialization, with extra latency and
+  head-of-line/failure handling. A synchronous per-send reply is not needed for
+  UDP request/response applications: they correlate their own payloads or rely
+  on timeouts, as with native UDP. Protocol v1 data frames have no request-id
+  field; `udpFlagError = 2` is reserved for a future optional asynchronous error
+  event (Stage 4.6), not a v1 ack.
+- **The socketpair already provides local ordering and atomic records.**
+  `SOCK_SEQPACKET` preserves datagram boundaries and FIFO order; each write is a
+  whole record (no byte interleaving), the broker's single `readApp()` goroutine
+  processes frames in order, and `writeMu` serializes reply frames. The kernel
+  queue provides ordinary local backpressure (blocking or `EAGAIN`/`EMSGSIZE`
+  on a full/nonblocking endpoint) before write success. No shim-side request-id
+  correlation is required when no per-send reply is awaited.
+- **Lower latency and native-like send semantics.** A send returns immediately
+  after local frame acceptance, without a broker round trip, matching the
+  observable behavior of native UDP where `sendto` does not wait for network
+  delivery. This matters for high-rate and nonblocking UDP applications.
+- **Consistent with earlier stages.** Stage 1, 2.2, 4.5, 4.6 and 5.1 already
+  describe post-write routing/relay errors as asynchronous datagram losses with
+  diagnostics only. Choosing acks now would contradict those contracts and
+  require protocol changes plus a new shim/broker error path.
+
+### What success of `sendto`/`sendmsg`/`send`/`write` means
+
+- The covered send call builds one Stage 4.4/4.5 frame for the datagram and
+  writes it to the association socketpair. On success it returns the **user
+  payload length**, never the frame length (including an 8-byte header) and
+  never an internal header byte count; a valid empty datagram returns `0`
+  while still sending an 8-byte frame. This is the Stage 11.3/11.4 contract.
+- Success means only that the complete frame was accepted by the local kernel
+  socketpair queue toward the broker. It does not wait for the broker to read
+  it and does not confirm destination validation, unsupported-configuration
+  detection, relay creation/`UDP ASSOCIATE`, SOCKS5 datagram encoding, relay
+  `WriteToUDP` success or end-to-end delivery.
+- Local frame errors and errors detected by the shim before the write are
+  synchronous (below). Errors detected only after the broker reads the frame
+  are asynchronous datagram losses, logged by the broker unless `quiet`, and
+  dropped without an error frame or per-send errno (Stage 5.1). A future
+  association-level error may surface through shim diagnostics or per-socket
+  `SO_ERROR` as fixed in Stage 5.3–5.6, but it is still not a per-send
+  delivery acknowledgment.
+
+### When synchronous errors can be returned
+
+Synchronous errors are limited to local/shim work and protocol v1 control RPCs
+that complete before the covered call returns; no send waits for a broker ack.
+
+- **`socket()` activation (local socket setup and `ConnectUDP` control RPC):**
+  native socket creation, fd swap/flag restoration, local `SOCK_SEQPACKET`
+  setup, broker unreachable/control RPC failure, `Failed` reply, missing or
+  malformed `SCM_RIGHTS` descriptor, truncated/`MSG_CTRUNC`/`MSG_TRUNC` reply
+  and similar failures are reported synchronously by the covered `socket()`
+  call, which fails closed with no fd and no direct fallback (Stages 3.4, 4.3,
+  4.5, 5.1).
+- **Synchronous validation/control calls (principally `connect(IPv4)`):**
+  invalid arguments, unsupported UDP configuration, `destination()`/routing
+  errors and a proxied candidate's initial relay setup/`UDP ASSOCIATE` failure
+  are returned by the Stage 2.2/4 validation exchange before `connect()`
+  returns; the previous peer/association remains on failure. A later control
+  RPC to an unavailable broker fails at that call. `connect()` is still only a
+  "lucky connect" and proves no remote reachability. Local-only `bind()` and
+  `connect(AF_UNSPEC)` perform no broker RPC and do not discover broker/relay
+  failures (Stages 2.3, 2.4, 2.2).
+- **Local send-path checks and frame write:** descriptor/state/argument errors
+  (`EBADF`, `EDESTADDRREQ`, invalid address/family/length, unsupported flags),
+  local payload/frame size above `65507`/`65515` (`EMSGSIZE`), and socketpair
+  write errors (`EMSGSIZE` for a local record, `EAGAIN`/`EWOULDBLOCK` on a
+  nonblocking/full queue, `EPIPE`/`ECONNRESET` when the broker endpoint is
+  closed/association is dead, `ENOBUFS`/`ENOMEM`, other local write errno) are
+  returned synchronously by the covered send call (Stages 4.5, 5.1, 11).
+  These confirm only local framing/queue acceptance, not routing or relay
+  handling. An error that the broker discovers in `readApp()` after the write
+  succeeded (malformed frame drop, routing failure, per-route SOCKS5 payload
+  limit, lazy direct/relay setup or `UDP ASSOCIATE` failure on an unconnected
+  socket without a synchronous validation RPC, `WriteToUDP` error) is
+  asynchronous unless a future covered call performs an explicit synchronous
+  control check before returning; Stage 5.4 fixes its visibility for connected
+  versus unconnected sockets.
+- **Broker/relay failure after accepted sends:** the shim never waits for an
+  error reply. Subsequent local endpoint observations may show EOF/HUP on
+  receive or `EPIPE`/`ECONNRESET` on a later write; that is an association-level
+  condition, not a negative ack for a previous datagram.
+
+### No implicit direct fallback
+
+Every covered path stays fail-closed or loss-asynchronous; no failure causes a
+silent switch to the original native `AF_INET` UDP socket or unrestricted direct
+networking:
+
+- `socket()` activation failure returns `-1` with no fd (no native/direct
+  socket is returned).
+- Synchronous validation failure on `connect(IPv4)` leaves the old peer and
+  association unchanged and returns an error.
+- A local send error returns that error without sending directly; an
+  asynchronous broker/relay/routing error drops the datagram (optionally logged)
+  and does not route it outside the broker. Broker death makes later writes
+  fail locally (`EPIPE`/`ECONNRESET`) rather than bypassing the association;
+  association recreation/recovery remains the Stage 6.8/7 policy.
+- A direct route occurs only when the normal `destination()` rules deliberately
+  select one (for example `localnet`, `localname` or `DNAT`, Stage 1/8), never
+  as a fallback from a failed proxy, relay or broker operation.
+
+This Stage 5.2 decision is a documentation/contract record only; no code or
+protocol bytes change. Stages 5.3–5.6 align broker-unavailable errors,
+configuration/association failures, queue/frame limits and diagnostics with
+this asynchronous model and the Stage 4.6 reserved error-frame format.
