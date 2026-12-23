@@ -1453,6 +1453,78 @@ static ssize_t pxy_udp_writev_message(int fd, struct pxy_socket *obj,
   return pxy_udp_send_message(fd, obj, payload, total, 0, NULL, 0);
 }
 
+/* Copy a logical IPv4 name to the caller with the Linux getsockname/
+ * getpeername length conventions (Stage 2.5/12.1). addrlen is value-result:
+ * at most the caller's input capacity is copied, always from the start of the
+ * sockaddr_in (family first), and *addrlen reports sizeof(struct sockaddr_in)
+ * even when the buffer was shorter; a larger buffer still receives only the
+ * 16-byte structure. Null addr or null addrlen fails with EFAULT without
+ * writing anything. */
+static int pxy_udp_copy_name(const struct sockaddr_in *src,
+                             struct sockaddr *addr, socklen_t *addrlen) {
+  socklen_t capacity, ncopy;
+  if (!addr || !addrlen) {
+    errno = EFAULT;
+    return -1;
+  }
+  capacity = *addrlen;
+  ncopy = capacity < sizeof(*src) ? capacity : (socklen_t)sizeof(*src);
+  if (ncopy > 0)
+    memcpy(addr, src, ncopy);
+  *addrlen = (socklen_t)sizeof(*src);
+  return 0;
+}
+
+/* Local name of a covered UDP socket (Stage 2.5/12.1), answered from the
+ * shadow bind state and never from the replaced Unix SOCK_SEQPACKET fd. With
+ * no explicit or automatic bind the zeroed shadow reports 0.0.0.0:0; an
+ * explicit or automatic bind records its address in shadow_local, including
+ * the kernel-chosen port for a zero bind port, so the recorded value is
+ * reported exactly. The shadow bind survives connect() and
+ * connect(AF_UNSPEC), so the name is stable across them (an INADDR_ANY bind
+ * keeps reporting 0.0.0.0 even while connected). The shim never invents an
+ * address or port here. */
+static int pxy_udp_getsockname(struct pxy_socket *obj, struct sockaddr *addr,
+                               socklen_t *addrlen) {
+  struct sockaddr_in local;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  pthread_mutex_lock(&obj->lock);
+  local = obj->shadow_local;
+  pthread_mutex_unlock(&obj->lock);
+  return pxy_udp_copy_name(&local, addr, addrlen);
+}
+
+/* Committed default peer of a covered UDP socket (Stage 2.3/2.7/12.1),
+ * answered from shim state and never read from the Unix endpoint. A socket
+ * that was never connected, or whose peer was cleared by
+ * connect(AF_UNSPEC), has no peer: getpeername fails with ENOTCONN and
+ * leaves the caller's address buffer and length unchanged, matching Linux
+ * (the ENOTCONN check precedes the argument checks, as in the kernel).
+ * While connected the committed sockaddr_in is reported; a later reconnect
+ * atomically replaces it. */
+static int pxy_udp_getpeername(struct pxy_socket *obj, struct sockaddr *addr,
+                               socklen_t *addrlen) {
+  struct sockaddr_in peer;
+  int connected;
+  if (!obj) {
+    errno = EBADF;
+    return -1;
+  }
+  pthread_mutex_lock(&obj->lock);
+  connected = obj->state == PXY_SOCKET_CONNECTED && obj->connected;
+  if (connected)
+    peer = obj->peer;
+  pthread_mutex_unlock(&obj->lock);
+  if (!connected) {
+    errno = ENOTCONN;
+    return -1;
+  }
+  return pxy_udp_copy_name(&peer, addr, addrlen);
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
@@ -1986,6 +2058,51 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
     }
   }
   return real_writev(fd, iov, iovcnt);
+}
+
+/* Covered UDP getsockname/getpeername (Stage 12.1). Both are answered from
+ * shim logical state (2.5/2.3) because the application fd is a Unix
+ * SOCK_SEQPACKET endpoint whose kernel name is AF_UNIX and would otherwise
+ * leak. Only pinned covered descriptors take this path: non-covered fds,
+ * TCP and other families keep the libc path unchanged, so a closed or
+ * unknown fd still fails with EBADF and a native socket still reports its
+ * real kernel name. */
+int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+  struct pxy_fd_ref ref;
+  int pinned, result, saved;
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      result = pxy_udp_getsockname(ref.obj, addr, addrlen);
+      saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_getsockname(fd, addr, addrlen);
+}
+
+int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+  struct pxy_fd_ref ref;
+  int pinned, result, saved;
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      result = pxy_udp_getpeername(ref.obj, addr, addrlen);
+      saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_getpeername(fd, addr, addrlen);
 }
 
 static int resolve(const char *name, struct in_addr *ip) {

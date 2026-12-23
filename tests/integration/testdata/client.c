@@ -412,6 +412,99 @@ static void udp_connect_state(void) {
 	CHECK(close(fd) == 0);
 }
 
+static void udp_names(void) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in got, peer = udp_addr("127.0.0.1", 5353);
+	struct sockaddr_in other = udp_addr("203.0.113.7", 53);
+	struct { sa_family_t family; } unspec = {AF_UNSPEC};
+	socklen_t len;
+	unsigned char raw[16];
+
+	/* Before any bind getsockname reports 0.0.0.0:0 from shim state,
+	 * never the AF_UNIX name of the replaced endpoint. */
+	len = sizeof(got);
+	memset(&got, 0xAA, sizeof(got));
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(len == sizeof(got));
+	CHECK(got.sin_family == AF_INET && got.sin_port == 0);
+	CHECK(got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+	/* A socket that was never connected fails ENOTCONN with the buffer
+	 * and length unchanged (the endpoint's socketpair peer would answer). */
+	memset(raw, 0xAA, sizeof(raw));
+	len = 12345;
+	errno = 0;
+	CHECK(getpeername(fd, (struct sockaddr *)raw, &len) == -1 &&
+	      errno == ENOTCONN);
+	CHECK(len == 12345);
+	for (size_t i = 0; i < sizeof(raw); i++)
+		CHECK(raw[i] == 0xAA);
+
+	/* While connected the committed peer is reported with addrlen 16. */
+	CHECK(connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(len == sizeof(got));
+	CHECK(got.sin_family == AF_INET && got.sin_port == peer.sin_port &&
+	      got.sin_addr.s_addr == peer.sin_addr.s_addr);
+
+	/* Short buffer: only the leading bytes are copied, *addrlen is 16. */
+	len = 8;
+	memset(raw, 0xAA, sizeof(raw));
+	CHECK(getpeername(fd, (struct sockaddr *)raw, &len) == 0);
+	CHECK(len == sizeof(got));
+	CHECK(memcmp(raw, &peer, 8) == 0 && raw[8] == 0xAA);
+
+	/* Null addr and null addrlen fail EFAULT while connected. */
+	len = sizeof(got);
+	errno = 0;
+	CHECK(getpeername(fd, NULL, &len) == -1 && errno == EFAULT);
+	errno = 0;
+	CHECK(getsockname(fd, (struct sockaddr *)&got, NULL) == -1 &&
+	      errno == EFAULT);
+
+	/* A reconnect replaces the reported peer. */
+	CHECK(connect(fd, (struct sockaddr *)&other, sizeof(other)) == 0);
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port == other.sin_port &&
+	      got.sin_addr.s_addr == other.sin_addr.s_addr);
+
+	/* After disconnect getpeername is ENOTCONN again and getsockname
+	 * still reports the local IPv4 name, not AF_UNSPEC. */
+	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	errno = 0;
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == ENOTCONN);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(len == sizeof(got) && got.sin_family == AF_INET &&
+	      got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+	/* Non-covered descriptors keep the libc path. */
+	int unixpair[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, unixpair) == 0);
+	struct sockaddr_storage un;
+	memset(&un, 0, sizeof(un));
+	len = sizeof(un);
+	CHECK(getsockname(unixpair[0], (struct sockaddr *)&un, &len) == 0);
+	CHECK(un.ss_family == AF_UNIX);
+	CHECK(close(unixpair[0]) == 0 && close(unixpair[1]) == 0);
+
+	/* A closed covered fd fails EBADF for both calls. */
+	CHECK(close(fd) == 0);
+	errno = 0;
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == EBADF);
+	errno = 0;
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == EBADF);
+}
+
 static struct sockaddr_in udp_hostport(const char *spec) {
 	const char *colon = strrchr(spec, ':');
 	CHECK(colon != NULL && colon != spec);
@@ -1913,6 +2006,8 @@ int main(int argc, char **argv) {
 		udp_reuse();
 	} else if (!strcmp(mode, "udp-connect")) {
 		udp_connect_state();
+	} else if (!strcmp(mode, "udp-names")) {
+		udp_names();
 	} else if (!strcmp(mode, "udp-send")) {
 		udp_send_ops(host, port);
 	} else if (!strcmp(mode, "udp-recv")) {

@@ -2247,6 +2247,269 @@ static void test_recvmsg_reports_no_ancillary_data(void) {
   CHECK(real_close(sv[0]) == 0);
 }
 
+/* Stage 12.1: getsockname()/getpeername() are answered from shim logical
+ * state. The covered descriptor below is an AF_UNIX SOCK_SEQPACKET endpoint,
+ * so any value taken from the kernel fd (an AF_UNIX name or the socketpair
+ * peer) instead of the shadow state would fail these checks. */
+static void test_getsockname_bind_states(void) {
+  int sv[2];
+  struct pxy_socket *obj;
+  struct sockaddr_in peer, got;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+
+  /* Before any bind or automatic bind the shadow reports 0.0.0.0:0. */
+  len = sizeof(got);
+  memset(&got, 0xAA, sizeof(got));
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(got.sin_family == AF_INET);
+  CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+  /* After an explicit bind the recorded shadow bind is reported exactly. */
+  make_addr(&obj->shadow_local, "127.0.0.1", 5353);
+  obj->state = PXY_SOCKET_BOUND;
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(&got, &obj->shadow_local, sizeof(got)) == 0);
+
+  /* The value is stable across connect() and connect(AF_UNSPEC). */
+  make_addr(&peer, "192.0.2.1", 9999);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(&got, &obj->shadow_local, sizeof(got)) == 0);
+  CHECK(got.sin_port == htons(5353) &&
+        got.sin_addr.s_addr == inet_addr("127.0.0.1"));
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &obj->shadow_local, sizeof(got)) == 0);
+
+  /* An INADDR_ANY bind stays 0.0.0.0 with the bound or kernel-chosen port
+   * even while connected, and an automatic bind reports 0.0.0.0 with the
+   * ephemeral port recorded from the reservation socket. */
+  make_addr(&obj->shadow_local, "0.0.0.0", 41000);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(got.sin_family == AF_INET && got.sin_port == htons(41000));
+  CHECK(got.sin_addr.s_addr == htonl(INADDR_ANY));
+  make_addr(&obj->shadow_local, "0.0.0.0", 55555);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == htons(55555) &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+static void test_getpeername_peer_states(void) {
+  int sv[2];
+  struct sockaddr_in first, second, got;
+  unsigned char raw[16];
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  make_addr(&first, "192.0.2.1", 1111);
+  make_addr(&second, "198.51.100.2", 2222);
+
+  /* A socket that was never connected has no peer: ENOTCONN with the caller's
+   * buffer and length untouched. A bare socketpair endpoint would answer its
+   * real AF_UNIX peer here, so this must come from shim state. */
+  memset(raw, 0xAA, sizeof(raw));
+  len = 0x5A5A5A5A;
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)raw, &len) == -1);
+  CHECK(errno == ENOTCONN);
+  CHECK(len == 0x5A5A5A5A);
+  CHECK(raw[0] == 0xAA && raw[sizeof(raw) - 1] == 0xAA);
+
+  /* connect() commits the peer atomically and getpeername reports it. */
+  CHECK(connect(sv[1], (struct sockaddr *)&first, sizeof(first)) == 0);
+  len = sizeof(got);
+  memset(&got, 0xAA, sizeof(got));
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(&got, &first, sizeof(got)) == 0);
+
+  /* Re-connect atomically replaces the reported peer. */
+  CHECK(connect(sv[1], (struct sockaddr *)&second, sizeof(second)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &second, sizeof(got)) == 0);
+
+  /* Null addr and null addrlen fail EFAULT while connected. */
+  len = 0x33333333;
+  errno = 0;
+  CHECK(getpeername(sv[1], NULL, &len) == -1);
+  CHECK(errno == EFAULT && len == 0x33333333);
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, NULL) == -1);
+  CHECK(errno == EFAULT);
+
+  /* After AF_UNSPEC the peer is gone: ENOTCONN again, buffer untouched, and
+   * the previous peer is never reported. */
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  memset(raw, 0x5A, sizeof(raw));
+  len = 0x11111111;
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)raw, &len) == -1);
+  CHECK(errno == ENOTCONN);
+  CHECK(len == 0x11111111);
+  CHECK(raw[0] == 0x5A && raw[sizeof(raw) - 1] == 0x5A);
+
+  /* A reconnect reports the new peer again. */
+  CHECK(connect(sv[1], (struct sockaddr *)&first, sizeof(first)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &first, sizeof(got)) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+static void test_name_length_conventions(void) {
+  int sv[2];
+  struct pxy_socket *obj;
+  struct sockaddr_in bound, peer;
+  unsigned char raw[sizeof(struct sockaddr_storage)];
+  socklen_t len;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&bound, "127.0.0.1", 5353);
+  obj->state = PXY_SOCKET_BOUND;
+  obj->shadow_local = bound;
+  make_addr(&peer, "192.0.2.9", 1234);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+  /* Exact capacity: the full sockaddr_in with *addrlen set to 16. */
+  len = sizeof(struct sockaddr_in);
+  memset(raw, 0xAA, sizeof(raw));
+  CHECK(getsockname(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(raw, &bound, sizeof(bound)) == 0);
+  CHECK(raw[sizeof(bound)] == 0xAA);
+
+  /* A larger buffer still receives only the 16-byte structure. */
+  len = sizeof(raw);
+  memset(raw, 0xAA, sizeof(raw));
+  CHECK(getsockname(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(raw, &bound, sizeof(bound)) == 0);
+  CHECK(raw[sizeof(bound)] == 0xAA && raw[sizeof(raw) - 1] == 0xAA);
+
+  /* A short buffer copies only its leading bytes (family first) while
+   * *addrlen still reports the full 16-byte size. */
+  len = 4;
+  memset(raw, 0xAA, sizeof(raw));
+  CHECK(getsockname(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(raw, &bound, 4) == 0);
+  CHECK(raw[4] == 0xAA && raw[sizeof(raw) - 1] == 0xAA);
+
+  len = sizeof(sa_family_t);
+  memset(raw, 0xAA, sizeof(raw));
+  CHECK(getsockname(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(raw, &bound, sizeof(sa_family_t)) == 0);
+  CHECK(raw[2] == 0xAA);
+
+  /* Zero capacity copies nothing and still reports 16. */
+  len = 0;
+  memset(raw, 0xAA, sizeof(raw));
+  CHECK(getsockname(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(raw[0] == 0xAA);
+
+  /* Null addr leaves *addrlen untouched; null addrlen is EFAULT. */
+  len = 0x33333333;
+  errno = 0;
+  CHECK(getsockname(sv[1], NULL, &len) == -1);
+  CHECK(errno == EFAULT && len == 0x33333333);
+  errno = 0;
+  CHECK(getsockname(sv[1], (struct sockaddr *)raw, NULL) == -1);
+  CHECK(errno == EFAULT);
+
+  /* getpeername follows the same length conventions while connected. */
+  len = 4;
+  memset(raw, 0xAA, sizeof(raw));
+  CHECK(getpeername(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(raw, &peer, 4) == 0);
+  CHECK(raw[4] == 0xAA);
+
+  len = sizeof(raw);
+  CHECK(getpeername(sv[1], (struct sockaddr *)raw, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in));
+  CHECK(memcmp(raw, &peer, sizeof(peer)) == 0);
+  CHECK(raw[sizeof(peer)] == 0xAA);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+static void test_name_dispatch_and_bad_fds(void) {
+  int sv[2], plain[2];
+  struct sockaddr_storage got;
+  socklen_t len;
+
+  /* Non-covered descriptors keep the libc path: an uninstalled socketpair
+   * end reports its real AF_UNIX name from both calls. */
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, plain) == 0);
+  len = sizeof(struct sockaddr_un);
+  memset(&got, 0, sizeof(got));
+  CHECK(getsockname(plain[0], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.ss_family == AF_UNIX);
+  len = sizeof(struct sockaddr_un);
+  CHECK(getpeername(plain[0], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.ss_family == AF_UNIX);
+
+  /* A covered descriptor never reports the Unix endpoint's own name:
+   * getsockname is AF_INET and getpeername has no peer. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(struct sockaddr_in) && got.ss_family == AF_INET);
+  errno = 0;
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == -1);
+  CHECK(errno == ENOTCONN);
+
+  /* A negative fd is not covered and fails EBADF on the libc path. */
+  errno = 0;
+  len = sizeof(got);
+  CHECK(getsockname(-1, (struct sockaddr *)&got, &len) == -1);
+  CHECK(errno == EBADF);
+  errno = 0;
+  CHECK(getpeername(-1, (struct sockaddr *)&got, &len) == -1);
+  CHECK(errno == EBADF);
+
+  /* A closed covered fd fails EBADF without returning Unix-socket data. */
+  CHECK(close(sv[1]) == 0);
+  errno = 0;
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == -1);
+  CHECK(errno == EBADF);
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == -1);
+  CHECK(errno == EBADF);
+
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(close(plain[0]) == 0 && close(plain[1]) == 0);
+}
+
 int main(void) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -2271,6 +2534,10 @@ int main(void) {
   test_send_never_raises_sigpipe();
   test_sendmsg_refuses_ancillary_data();
   test_recvmsg_reports_no_ancillary_data();
+  test_getsockname_bind_states();
+  test_getpeername_peer_states();
+  test_name_length_conventions();
+  test_name_dispatch_and_bad_fds();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

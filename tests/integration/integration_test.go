@@ -616,6 +616,15 @@ func TestUDPConnectState(t *testing.T) {
 	}
 }
 
+func TestUDPNames(t *testing.T) {
+	// No UDP proxy is contacted: getsockname/getpeername are answered from
+	// shim state, and connect is local in the current scaffold.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-names", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 type udpEchoServer struct {
 	port     string
 	received chan string
