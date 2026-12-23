@@ -644,6 +644,25 @@ func TestUDPFork(t *testing.T) {
 	}
 }
 
+func TestUDPExec(t *testing.T) {
+	// Stage 12.7: exec() with and without FD_CLOEXEC. With FD_CLOEXEC the
+	// descriptor is closed by execve (the exec'd image sees EBADF) while
+	// this process's association copy stays usable. Without FD_CLOEXEC the
+	// descriptor survives as the bare Unix SOCK_SEQPACKET endpoint with no
+	// shim state in the new image — the documented Stage 2.9 explicit
+	// limitation: identity queries report AF_UNIX/SOCK_SEQPACKET instead of
+	// the emulated IPv4 UDP socket, UDP-style calls act on the raw endpoint
+	// (fail closed or pass through verbatim), both with and without
+	// LD_PRELOAD in the exec'd image. Malformed raw records written by such
+	// an fd are dropped by the broker without crashing or hanging it: a
+	// fresh covered socket still activates afterwards. The SOCKS5 proxy
+	// stays unreachable: only broker RPC is exercised, no network.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-exec", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestUDPConnectState(t *testing.T) {
 	// No UDP proxy is contacted: connect is local in the current scaffold,
 	// even for a proxied destination with an unreachable SOCKS5 proxy.

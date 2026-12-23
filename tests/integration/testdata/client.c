@@ -562,6 +562,156 @@ static void udp_fork(const char *host, const char *port) {
 	CHECK(count_fds() == baseline);
 }
 
+/* Stage 12.7: exec() keeps only descriptors without FD_CLOEXEC, without
+ * their shim state: the exec'd image re-runs the shim constructor with an
+ * empty table, and the inherited covered descriptor is the bare Unix
+ * SOCK_SEQPACKET endpoint of the old association. This is the documented
+ * explicit limitation (2.9): the fd is not resurrected as a covered socket
+ * — identity queries report the Unix endpoint instead of the emulated
+ * IPv4 UDP socket, and UDP-style calls act on the raw endpoint, failing
+ * closed or passing through verbatim (no crash, no fake success). */
+static void udp_exec_check_uncovered(int fd) {
+	CHECK(fcntl(fd, F_GETFD) >= 0);
+	int domain = 0, socktype = 0, protocol = 0;
+	socklen_t size = sizeof(domain);
+	errno = 0;
+	if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0) {
+		CHECK(domain == AF_UNIX);
+	} else {
+		CHECK(errno == ENOPROTOOPT);
+	}
+	size = sizeof(socktype);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
+	CHECK(socktype == SOCK_SEQPACKET);
+	size = sizeof(protocol);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &size) == 0);
+	CHECK(protocol != IPPROTO_UDP);
+	struct sockaddr_storage ss;
+	size = sizeof(ss);
+	CHECK(getsockname(fd, (struct sockaddr *)&ss, &size) == 0);
+	CHECK(ss.ss_family == AF_UNIX);
+	size = sizeof(ss);
+	CHECK(getpeername(fd, (struct sockaddr *)&ss, &size) == 0);
+	CHECK(ss.ss_family == AF_UNIX);
+	/* A UDP-style connect fails closed on the AF_UNIX endpoint (EINVAL);
+	 * it reaches no broker RPC and changes no state. */
+	struct sockaddr_in sin = udp_addr("192.0.2.10", 1234);
+	errno = 0;
+	CHECK(connect(fd, (struct sockaddr *)&sin, sizeof(sin)) == -1);
+	CHECK(errno == EINVAL || errno == EAFNOSUPPORT);
+}
+
+/* Exec'd child image of the FD_CLOEXEC companion: execve already closed
+ * the descriptor, so even the kernel fd is gone (EBADF), let alone any
+ * shim state. */
+static void udp_exec_cloexec_child(const char *fdstr) {
+	int fd = atoi(fdstr);
+	CHECK(getenv("LD_PRELOAD") != NULL); /* shim active in this image */
+	errno = 0;
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	errno = 0;
+	int type = 0;
+	socklen_t size = sizeof(type);
+	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) == -1);
+	CHECK(errno == EBADF);
+}
+
+/* Exec'd child image without LD_PRELOAD: the inherited descriptor is a
+ * plain Unix endpoint for raw libc calls. Raw garbage written with send()
+ * reaches the broker as one malformed IPC record and must be dropped
+ * there without crashing or hanging it; the parent proves the broker
+ * still serves new activations afterwards. */
+static void udp_exec_noshim_child(const char *fdstr) {
+	int fd = atoi(fdstr);
+	CHECK(getenv("LD_PRELOAD") == NULL); /* raw libc image, as intended */
+	udp_exec_check_uncovered(fd);
+	static const unsigned char garbage[10] = {0x7f, 0x7f, 1, 2, 3, 4, 5, 6, 7, 8};
+	CHECK(send(fd, garbage, sizeof(garbage), MSG_DONTWAIT) ==
+	      (ssize_t)sizeof(garbage));
+	char buf[16];
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+/* Final exec'd child image, LD_PRELOAD still active: the fresh shim has no
+ * state for the inherited fd (negative test), and a new covered socket in
+ * the same image activates normally over a fresh broker RPC. */
+static void udp_exec_shim_child(const char *fdstr) {
+	int fd = atoi(fdstr);
+	CHECK(getenv("LD_PRELOAD") != NULL); /* shim active in this image */
+	udp_exec_check_uncovered(fd);
+	/* Raw send on the inherited fd: one verbatim record for the broker to
+	 * drop; this process staying alive is part of the no-crash contract. */
+	static const unsigned char garbage[10] = {0x7f, 0x7f, 1, 2, 3, 4, 5, 6, 7, 8};
+	CHECK(send(fd, garbage, sizeof(garbage), MSG_DONTWAIT) ==
+	      (ssize_t)sizeof(garbage));
+	/* Prove the fresh shim is really active: without PXY_SOCKET a covered
+	 * socket() fails closed instead of falling back to a native socket
+	 * (Stage 2.9; same pattern as the fork test). */
+	const char *saved = getenv("PXY_SOCKET");
+	CHECK(saved != NULL);
+	CHECK(unsetenv("PXY_SOCKET") == 0);
+	errno = 0;
+	CHECK(socket(AF_INET, SOCK_DGRAM, 0) == -1 && errno == ECONNREFUSED);
+	CHECK(setenv("PXY_SOCKET", saved, 1) == 0);
+	/* A new covered socket in the exec'd image activates normally over a
+	 * fresh broker RPC (fresh constructor, fresh table). */
+	int fresh = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fresh >= 0);
+	check_udp_endpoint(fresh);
+	CHECK(close(fresh) == 0);
+}
+
+static void udp_exec(const char *self) {
+	int baseline = count_fds();
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(fcntl(fd, F_GETFD) == 0); /* no FD_CLOEXEC: kept across exec */
+	char fdstr[16];
+	snprintf(fdstr, sizeof(fdstr), "%d", fd);
+
+	/* FD_CLOEXEC companion: the descriptor is closed by execve (the exec'd
+	 * image sees EBADF) while this process's association copy stays
+	 * fully usable. */
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		CHECK(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
+		execl(self, self, "udp-exec-cloexec-child", fdstr, (char *)NULL);
+		CHECK(0);
+	}
+	int status;
+	CHECK(waitpid(child, &status, 0) == child && status == 0);
+	check_udp_endpoint(fd);
+
+	/* Non-CLOEXEC inherited descriptor in an exec'd image WITHOUT the
+	 * shim: defined raw Unix-endpoint behavior, and the broker survives
+	 * the malformed record. */
+	child = fork();
+	CHECK(child >= 0);
+	if (child == 0) {
+		CHECK(unsetenv("LD_PRELOAD") == 0);
+		execl(self, self, "udp-exec-noshim", fdstr, (char *)NULL);
+		CHECK(0);
+	}
+	CHECK(waitpid(child, &status, 0) == child && status == 0);
+	/* The broker is alive after the garbage record: a fresh covered socket
+	 * still activates over a new control connection. */
+	int fresh = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fresh >= 0);
+	check_udp_endpoint(fresh);
+	CHECK(close(fresh) == 0);
+	CHECK(count_fds() == baseline + 1);
+
+	/* Final exec keeps the descriptor (no FD_CLOEXEC) with LD_PRELOAD
+	 * active and replaces this image: it never returns. */
+	execl(self, self, "udp-exec-child", fdstr, (char *)NULL);
+	CHECK(0);
+}
+
 static void udp_connect_state(void) {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	CHECK(fd >= 0);
@@ -2284,6 +2434,20 @@ static void *worker(void *arg) {
 }
 
 int main(int argc, char **argv) {
+	/* Stage 12.7 exec'd child images run with their own argument shape
+	 * (mode and inherited fd number only). */
+	if (argc == 3 && (!strcmp(argv[1], "udp-exec-cloexec-child") ||
+	                  !strcmp(argv[1], "udp-exec-noshim") ||
+	                  !strcmp(argv[1], "udp-exec-child"))) {
+		if (!strcmp(argv[1], "udp-exec-cloexec-child"))
+			udp_exec_cloexec_child(argv[2]);
+		else if (!strcmp(argv[1], "udp-exec-noshim"))
+			udp_exec_noshim_child(argv[2]);
+		else
+			udp_exec_shim_child(argv[2]);
+		puts("OK");
+		return 0;
+	}
 	CHECK(argc == 4);
 	const char *mode = argv[1], *host = argv[2], *port = argv[3];
 	const char *control_socket = getenv("PXY_SOCKET");
@@ -2349,6 +2513,8 @@ int main(int argc, char **argv) {
 		udp_close(host, port);
 	} else if (!strcmp(mode, "udp-fork")) {
 		udp_fork(host, port);
+	} else if (!strcmp(mode, "udp-exec")) {
+		udp_exec(argv[0]);
 	} else if (!strcmp(mode, "udp-connect")) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-names")) {

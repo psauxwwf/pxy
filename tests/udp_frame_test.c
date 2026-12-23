@@ -3771,9 +3771,228 @@ static void test_fork_multithreaded_no_deadlock(void) {
   }
 }
 
-int main(void) {
+/* ---- Stage 12.7: exec() with and without FD_CLOEXEC ----
+ *
+ * execve discards all shim state: the new program image re-runs the shim
+ * constructor from scratch with an empty table (2.9). Only descriptors
+ * without FD_CLOEXEC survive exec, and they survive as bare kernel fds
+ * without their shim state: the fresh shim must not treat them as covered
+ * sockets. The child image here is this same binary re-executed through
+ * /proc/self/exe with a mode argument, so the exec'd main() runs a fresh
+ * constructor (initialize()) exactly like a fresh LD_PRELOAD load. The
+ * documented limitation (2.9/16.6): the inherited covered fd is the Unix
+ * SOCK_SEQPACKET endpoint of the old association — identity queries report
+ * AF_UNIX/SOCK_SEQPACKET (no emulated IPv4 UDP answers), reads return raw
+ * header-bearing IPC frames, and UDP-style calls act on the Unix endpoint
+ * (fail closed or pass through verbatim, no crash, no fake success, no
+ * silent translation). alarm() bounds every exec chain like the fork tests. */
+
+/* Child image of test_exec_keeps_uncovered_fd: the inherited fd must NOT be
+ * resurrected as a covered socket (negative test for Stage 12.7/16.6). */
+static void exec_child_uncovered(int fd) {
+  alarm(30);
+  /* The descriptor survived exec as a plain kernel fd. */
+  CHECK_CHILD(fcntl(fd, F_GETFD) >= 0);
+  /* All shim state was discarded: the fresh image's table is empty even
+   * though the parent had a covered slot and a connected peer for this fd. */
+  CHECK_CHILD(count_covered_slots() == 0);
+  CHECK_CHILD(count_objects() == 0);
+  /* Identity queries go to libc and see the Unix endpoint, never the
+   * emulated IPv4 UDP socket (SOCK_DGRAM/AF_INET/IPPROTO_UDP). */
+  int value;
+  socklen_t len = sizeof(value);
+  CHECK_CHILD(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK_CHILD(value == SOCK_SEQPACKET);
+  len = sizeof(value);
+  errno = 0;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &value, &len) == 0)
+    CHECK_CHILD(value == AF_UNIX);
+  else
+    CHECK_CHILD(errno == ENOPROTOOPT);
+  len = sizeof(value);
+  CHECK_CHILD(getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &value, &len) == 0);
+  CHECK_CHILD(value != IPPROTO_UDP);
+  struct sockaddr_storage ss;
+  len = sizeof(ss);
+  CHECK_CHILD(getsockname(fd, (struct sockaddr *)&ss, &len) == 0);
+  CHECK_CHILD(ss.ss_family == AF_UNIX);
+  len = sizeof(ss);
+  CHECK_CHILD(getpeername(fd, (struct sockaddr *)&ss, &len) == 0);
+  CHECK_CHILD(ss.ss_family == AF_UNIX);
+  /* A UDP-style connect fails closed on the AF_UNIX endpoint (observed
+   * EINVAL) without an RPC or any state change. */
+  struct sockaddr_in sin;
+  make_addr(&sin, "192.0.2.10", 1234);
+  errno = 0;
+  CHECK_CHILD(connect(fd, (struct sockaddr *)&sin, sizeof(sin)) == -1);
+  /* Raw read: the frame queued by the broker side before the exec arrives
+   * verbatim including the 8-byte IPC header ("header-bearing raw read"). */
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 4];
+  size_t frame_len = 0;
+  struct sockaddr_in dest;
+  const unsigned char payload[4] = {'h', 'd', 'r', '!'};
+  make_addr(&dest, "198.51.100.7", 1234);
+  CHECK_CHILD(pxy_udp_build_frame(frame, sizeof(frame),
+                                  (const struct sockaddr *)&dest, sizeof(dest),
+                                  payload, sizeof(payload),
+                                  &frame_len) == 0);
+  unsigned char buf[UDP_FRAME_HEADER_SIZE + 4];
+  ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+  CHECK_CHILD(n == (ssize_t)frame_len);
+  CHECK_CHILD(memcmp(buf, frame, frame_len) == 0);
+  /* Raw send: the application bytes leave as one IPC record with no shim
+   * framing or translation; the parent reads them back verbatim. */
+  const unsigned char app[9] = {'R', 'A', 'W', 'A', 'P', 'P', 'D', 'A', 'T'};
+  CHECK_CHILD(send(fd, app, sizeof(app), MSG_DONTWAIT) == (ssize_t)sizeof(app));
+  _exit(42);
+}
+
+static void test_exec_keeps_uncovered_fd(void) {
+  int sv[2];
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  /* sv[1] stands for the covered endpoint and must survive exec: create the
+   * pair without SOCK_CLOEXEC and clear FD_CLOEXEC on the endpoint copy. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+  CHECK(fcntl(sv[0], F_SETFD, FD_CLOEXEC) == 0);
+  CHECK(fcntl(sv[1], F_SETFD, 0) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  /* Committed state that must be lost across exec: a default peer. */
+  struct sockaddr_in peer;
+  make_addr(&peer, "192.0.2.7", 7001);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+  /* Queue one broker-format frame for the endpoint before the exec. */
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 4];
+  size_t frame_len = 0;
+  struct sockaddr_in dest;
+  const unsigned char payload[4] = {'h', 'd', 'r', '!'};
+  make_addr(&dest, "198.51.100.7", 1234);
+  CHECK(pxy_udp_build_frame(frame, sizeof(frame),
+                            (const struct sockaddr *)&dest, sizeof(dest),
+                            payload, sizeof(payload), &frame_len) == 0);
+  CHECK(real_send(sv[0], frame, frame_len, MSG_DONTWAIT) ==
+        (ssize_t)frame_len);
+
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    char fdstr[16];
+    snprintf(fdstr, sizeof(fdstr), "%d", sv[1]);
+    execl("/proc/self/exe", "udp-frame-test", "udp-exec-uncovered", fdstr,
+          (char *)NULL);
+    _exit(98); /* exec failed */
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 98)
+    fail("exec /proc/self/exe failed");
+  CHECK(WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  /* The child's raw send reached the broker side as one verbatim record:
+   * exactly the 9 application bytes, no shim framing added or consumed. */
+  const unsigned char app[9] = {'R', 'A', 'W', 'A', 'P', 'P', 'D', 'A', 'T'};
+  unsigned char got[16];
+  ssize_t n = real_recv(sv[0], got, sizeof(got), MSG_DONTWAIT);
+  CHECK(n == (ssize_t)sizeof(app));
+  CHECK(memcmp(got, app, sizeof(app)) == 0);
+
+  /* The parent's own copy is untouched by the child's exec. */
+  CHECK(close(sv[1]) == 0);
+  CHECK(close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Child image of test_exec_closes_cloexec_fd: execve closed the descriptor
+ * before the new program started. */
+static void exec_child_cloexec(int fd) {
+  alarm(30);
+  errno = 0;
+  CHECK_CHILD(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+  errno = 0;
+  int value;
+  socklen_t len = sizeof(value);
+  CHECK_CHILD(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+  CHECK_CHILD(errno == EBADF);
+  /* The fresh image has no shim state regardless of the kernel fd. */
+  CHECK_CHILD(count_covered_slots() == 0);
+  CHECK_CHILD(count_objects() == 0);
+  _exit(42);
+}
+
+static void test_exec_closes_cloexec_fd(void) {
+  int sv[2];
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(fcntl(sv[1], F_GETFD) & FD_CLOEXEC);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  struct sockaddr_in peer;
+  make_addr(&peer, "192.0.2.8", 7002);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    char fdstr[16];
+    snprintf(fdstr, sizeof(fdstr), "%d", sv[1]);
+    execl("/proc/self/exe", "udp-frame-test", "udp-exec-cloexec", fdstr,
+          (char *)NULL);
+    _exit(98); /* exec failed */
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 98)
+    fail("exec /proc/self/exe failed");
+  CHECK(WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  /* The parent's association analog remains fully usable after the exec
+   * closed the child's copy: the emulated identity still answers from the
+   * parent's shim state and covered frames still flow on the endpoint. */
+  int value;
+  socklen_t len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(value == SOCK_DGRAM);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+  CHECK(value == AF_INET);
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 3];
+  unsigned char got[UDP_FRAME_HEADER_SIZE + 3];
+  size_t frame_len = 0;
+  const unsigned char payload[3] = {'e', 'x', 'e'};
+  /* The covered send frames the committed default peer. */
+  CHECK(pxy_udp_build_frame(frame, sizeof(frame),
+                            (const struct sockaddr *)&peer, sizeof(peer),
+                            payload, sizeof(payload), &frame_len) == 0);
+  CHECK(send(sv[1], payload, sizeof(payload), MSG_DONTWAIT) == 3);
+  CHECK(real_recv(sv[0], got, sizeof(got), MSG_DONTWAIT) ==
+        (ssize_t)frame_len);
+  CHECK(memcmp(got, frame, frame_len) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+int main(int argc, char **argv) {
   initialize();
   CHECK(real_sendmsg != NULL);
+  /* Re-exec'd child images for the Stage 12.7 exec tests: a fresh program
+   * image with a fresh shim constructor and empty table. */
+  if (argc >= 3 && !strcmp(argv[1], "udp-exec-uncovered"))
+    exec_child_uncovered(atoi(argv[2]));
+  if (argc >= 3 && !strcmp(argv[1], "udp-exec-cloexec"))
+    exec_child_cloexec(atoi(argv[2]));
   test_build_valid();
   test_build_errors();
   test_send_roundtrip();
@@ -3812,6 +4031,8 @@ int main(void) {
   test_close_concurrent_io();
   test_fork_child_state_and_independence();
   test_fork_multithreaded_no_deadlock();
+  test_exec_keeps_uncovered_fd();
+  test_exec_closes_cloexec_fd();
   printf("udp frame helper tests: ok\n");
   return 0;
 }
