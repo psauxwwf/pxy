@@ -942,3 +942,293 @@ func TestSOCKS5UDPDatagramDomainLengthRejectedBeforeByteConversion(t *testing.T)
 		})
 	}
 }
+
+// udpLimitPayload returns n bytes with a non-repeating pattern so tests can
+// detect truncation, extension or byte reordering in a large payload.
+func udpLimitPayload(n int) []byte {
+	payload := make([]byte, n)
+	for i := range payload {
+		payload[i] = byte(i*31 + i/251 + 7)
+	}
+	return payload
+}
+
+// udpLimitWantWire builds the exact SOCKS5 UDP request datagram for host,
+// port and payload, independently of socks5UDPDatagram, and returns its
+// header length.
+func udpLimitWantWire(t *testing.T, host string, port int, payload []byte) ([]byte, int) {
+	t.Helper()
+	var header []byte
+	if ip := net.ParseIP(host).To4(); ip != nil {
+		header = append(header, 0, 0, 0, 1)
+		header = append(header, ip...)
+	} else {
+		if len(host) < 1 || len(host) > 255 {
+			t.Fatalf("test domain length = %d, want 1..255", len(host))
+		}
+		header = append(header, 0, 0, 0, 3, byte(len(host)))
+		header = append(header, host...)
+	}
+	header = binary.BigEndian.AppendUint16(header, uint16(port))
+	want := append(header, payload...)
+	return want, len(header)
+}
+
+// TestSOCKS5UDPDatagramEmptyAndMaxPayload verifies the SOCKS5 UDP wire limit
+// (65507 bytes including the address header) for both supported address types:
+// empty datagrams and the exact maximum payload for IPv4 (10-byte header) and
+// domain names (7+N-byte header, N=1..255).
+func TestSOCKS5UDPDatagramEmptyAndMaxPayload(t *testing.T) {
+	longName := strings.Repeat("d", 255)
+	cases := []struct {
+		name    string
+		host    string
+		port    int
+		payload []byte
+		wantLen int
+	}{
+		{
+			name:    "ipv4-empty-nil",
+			host:    "192.0.2.10",
+			port:    53,
+			payload: nil,
+			wantLen: 10,
+		},
+		{
+			name:    "ipv4-empty-non-nil",
+			host:    "203.0.113.7",
+			port:    0x1234,
+			payload: []byte{},
+			wantLen: 10,
+		},
+		{
+			name:    "ipv4-max-payload",
+			host:    "203.0.113.7",
+			port:    0x1234,
+			payload: udpLimitPayload(udpMaxPayload - 10),
+			wantLen: udpMaxPayload,
+		},
+		{
+			name:    "domain-empty-nil",
+			host:    "example.invalid",
+			port:    53,
+			payload: nil,
+			wantLen: 7 + len("example.invalid"),
+		},
+		{
+			name:    "domain-empty-non-nil",
+			host:    "Empty.Example",
+			port:    53,
+			payload: []byte{},
+			wantLen: 7 + len("Empty.Example"),
+		},
+		{
+			name:    "domain-min-name-max-payload",
+			host:    "a",
+			port:    0x0102,
+			payload: udpLimitPayload(udpMaxPayload - (7 + 1)),
+			wantLen: udpMaxPayload,
+		},
+		{
+			name:    "domain-max-name-max-payload",
+			host:    longName,
+			port:    65535,
+			payload: udpLimitPayload(udpMaxPayload - (7 + 255)),
+			wantLen: udpMaxPayload,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hostBefore := tc.host
+			payloadBefore := append([]byte(nil), tc.payload...)
+			want, headerLen := udpLimitWantWire(t, tc.host, tc.port, tc.payload)
+			if len(want) != tc.wantLen {
+				t.Fatalf("test wire length = %d, want %d", len(want), tc.wantLen)
+			}
+
+			got := socks5UDPDatagram(tc.host, tc.port, tc.payload)
+
+			if len(got) != tc.wantLen {
+				t.Fatalf("datagram length = %d, want %d", len(got), tc.wantLen)
+			}
+			if len(got) != headerLen+len(tc.payload) {
+				t.Fatalf("datagram length = %d, want header %d + payload %d", len(got), headerLen, len(tc.payload))
+			}
+			if len(got) > udpMaxPayload {
+				t.Fatalf("datagram length = %d, exceeds %d", len(got), udpMaxPayload)
+			}
+			if !bytes.Equal(got[:headerLen], want[:headerLen]) {
+				t.Fatalf("header = %x, want %x", got[:headerLen], want[:headerLen])
+			}
+			if !bytes.Equal(got[headerLen:], tc.payload) {
+				t.Fatalf("payload length = %d, want %d", len(got)-headerLen, len(tc.payload))
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("datagram differs from exact expected bytes")
+			}
+			if tc.host != hostBefore {
+				t.Fatalf("input host mutated: got %q, want %q", tc.host, hostBefore)
+			}
+			if !bytes.Equal(tc.payload, payloadBefore) {
+				t.Fatalf("input payload mutated: got length %d, want length %d", len(tc.payload), len(payloadBefore))
+			}
+		})
+	}
+}
+
+// TestSendProxiedEmptyAndMaxPayload verifies the exact route limit enforced by
+// sendProxied() for IPv4 and domain destinations over the offline mock relay:
+// empty payloads stay header-only, maximum payloads fit exactly in 65507 wire
+// bytes, and the relay receives the complete payload unchanged.
+func TestSendProxiedEmptyAndMaxPayload(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	a, _, _ := udpTestNewAssociationTo(t, p.config, nil, [4]byte{}, 0)
+	if _, _, err := a.ensureRelay(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	udpTestWaitControl(t, p.control)
+
+	longName := strings.Repeat("d", 255)
+	cases := []struct {
+		name    string
+		host    string
+		port    int
+		payload []byte
+	}{
+		{name: "ipv4-empty-nil", host: "203.0.113.7", port: 5353, payload: nil},
+		{name: "ipv4-empty-non-nil", host: "203.0.113.7", port: 5353, payload: []byte{}},
+		{name: "ipv4-max", host: "203.0.113.7", port: 0x1234, payload: udpLimitPayload(udpMaxPayload - 10)},
+		{name: "domain-empty-nil", host: "empty.example", port: 5353, payload: nil},
+		{name: "domain-empty-non-nil", host: "empty.example", port: 5353, payload: []byte{}},
+		{name: "domain-min-name-max", host: "a", port: 1, payload: udpLimitPayload(udpMaxPayload - (7 + 1))},
+		{name: "domain-max-name-max", host: longName, port: 65535, payload: udpLimitPayload(udpMaxPayload - (7 + 255))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, headerLen := udpLimitWantWire(t, tc.host, tc.port, tc.payload)
+			payloadBefore := append([]byte(nil), tc.payload...)
+
+			if err := a.sendProxied(tc.host, tc.port, tc.payload); err != nil {
+				t.Fatalf("sendProxied: %v", err)
+			}
+			got := udpProxyDNSReadRelayRaw(t, p.relay)
+
+			if len(got) != headerLen+len(tc.payload) {
+				t.Fatalf("relay datagram length = %d, want header %d + payload %d", len(got), headerLen, len(tc.payload))
+			}
+			if len(got) > udpMaxPayload {
+				t.Fatalf("relay datagram length = %d, exceeds %d", len(got), udpMaxPayload)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("relay datagram differs from exact header+payload (got %d bytes, want %d)", len(got), len(want))
+			}
+			if !bytes.Equal(got[headerLen:], tc.payload) {
+				t.Fatalf("relay payload differs from input payload")
+			}
+			if !bytes.Equal(tc.payload, payloadBefore) {
+				t.Fatalf("input payload mutated")
+			}
+			udpProxyDNSCheckNoDirectSocket(t, a)
+		})
+	}
+	if got := p.dials.Load(); got != 1 {
+		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	}
+	protocolTestExpectNoUDP(t, p.relay)
+}
+
+// TestSendProxiedOversizeRejectedBeforeRelay verifies that one byte above each
+// supported address type's maximum payload returns EMSGSIZE before relay
+// resources are created.
+func TestSendProxiedOversizeRejectedBeforeRelay(t *testing.T) {
+	longName := strings.Repeat("d", 255)
+	cases := []struct {
+		name    string
+		host    string
+		payload int
+	}{
+		{name: "ipv4-max-plus-one", host: "203.0.113.7", payload: udpMaxPayload - 10 + 1},
+		{name: "domain-min-name-max-plus-one", host: "a", payload: udpMaxPayload - (7 + 1) + 1},
+		{name: "domain-max-name-max-plus-one", host: longName, payload: udpMaxPayload - (7 + 255) + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &udpAssociation{ctx: context.Background(), server: New(config.Defaults(), nil)}
+			err := a.sendProxied(tc.host, 53, udpLimitPayload(tc.payload))
+			if !errors.Is(err, syscall.EMSGSIZE) {
+				t.Fatalf("sendProxied error = %v, want EMSGSIZE", err)
+			}
+			if a.relay != nil || a.relayUDP != nil || a.directUDP != nil {
+				t.Fatal("oversized payload created relay or direct resources")
+			}
+		})
+	}
+}
+
+// TestUDPAppFrameProxiedEmptyAndMaxPayload verifies empty and maximum proxied
+// datagrams through readApp() and the 8-byte IPC frame: the frame is not
+// truncated after the 65544-byte read buffer and both IPv4 and domain
+// destinations reach the relay as exact SOCKS5 UDP wire datagrams.
+func TestUDPAppFrameProxiedEmptyAndMaxPayload(t *testing.T) {
+	const domain = "app-path.example.invalid"
+	const port = 5353
+
+	p := udpTestStartRelayProxy(t)
+	c := p.config
+	c.ProxyDNS = true
+	c.RemoteSubnet = 198
+	c.LocalNames = nil
+	c.LocalNets = nil
+	s := New(c, nil)
+	s.hosts = make(map[string][4]byte)
+	lookupCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	domainIP, status, err := s.Lookup(lookupCtx, domain)
+	if err != nil || status != OK {
+		t.Fatalf("Lookup = %v, %d, %v", domainIP, status, err)
+	}
+
+	a, app := udpProxyDNSNewAssociation(t, s)
+	if _, _, err := a.ensureRelay(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	udpTestWaitControl(t, p.control)
+
+	cases := []struct {
+		name    string
+		ip      [4]byte
+		host    string
+		payload []byte
+	}{
+		{name: "ipv4-empty", ip: [4]byte{203, 0, 113, 7}, host: "203.0.113.7", payload: nil},
+		{name: "domain-empty", ip: domainIP, host: domain, payload: []byte{}},
+		{name: "ipv4-max", ip: [4]byte{203, 0, 113, 7}, host: "203.0.113.7", payload: udpLimitPayload(udpMaxPayload - 10)},
+		{name: "domain-max", ip: domainIP, host: domain, payload: udpLimitPayload(udpMaxPayload - (7 + len(domain)))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, headerLen := udpLimitWantWire(t, tc.host, port, tc.payload)
+			frame := protocolTestFrame(udpFlagDest, 0, uint16(port), tc.ip, tc.payload)
+			if len(frame) != udpHeaderSize+len(tc.payload) {
+				t.Fatalf("test frame length = %d, want %d", len(frame), udpHeaderSize+len(tc.payload))
+			}
+			udpTestAppSend(t, app, frame)
+			got := udpProxyDNSReadRelayRaw(t, p.relay)
+
+			if len(got) != headerLen+len(tc.payload) {
+				t.Fatalf("relay datagram length = %d, want header %d + payload %d", len(got), headerLen, len(tc.payload))
+			}
+			if len(got) > udpMaxPayload {
+				t.Fatalf("relay datagram length = %d, exceeds %d", len(got), udpMaxPayload)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("relay datagram differs from exact header+payload (got %d bytes, want %d)", len(got), len(want))
+			}
+			udpProxyDNSCheckNoDirectSocket(t, a)
+		})
+	}
+	if got := p.dials.Load(); got != 1 {
+		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	}
+	protocolTestExpectNoUDP(t, p.relay)
+}

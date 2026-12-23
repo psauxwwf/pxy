@@ -40,9 +40,10 @@ const (
 	// udpMaxPayload is the largest application payload for a direct IPv4 UDP
 	// datagram (65 507 bytes). The largest valid IPC frame is
 	// udpHeaderSize+udpMaxPayload = 65 515 bytes. Proxied routes have a smaller
-	// payload limit because the SOCKS5 UDP header consumes wire budget:
-	// 65 497 bytes for IPv4 and 65500-N for a domain name of N bytes (1..255).
-	// Oversized sends fail with EMSGSIZE rather than truncating.
+	// payload limit because the SOCKS5 UDP header consumes wire budget (10
+	// bytes for IPv4; 7+N bytes for a domain name of N bytes, 1..255):
+	// 65 497 bytes for IPv4 and 65500-N for a domain. Oversized sends fail with
+	// EMSGSIZE rather than truncating.
 	udpMaxPayload = 65507
 
 	// udpMaxDatagram is the read/allocation ceiling for a payload or SOCKS5 UDP
@@ -452,6 +453,10 @@ func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error
 	return err
 }
 
+// sendProxied encodes one SOCKS5 UDP datagram and sends it to the relay. It
+// enforces the 65507-byte wire limit before creating or using the relay:
+// payload plus the 10-byte IPv4 header or 7+N-byte domain header must fit,
+// otherwise it returns EMSGSIZE without truncation.
 func (a *udpAssociation) sendProxied(host string, port int, payload []byte) error {
 	headerLen := 10 // RSV(2) + FRAG(1) + ATYP(1) + IPv4(4) + port(2)
 	if net.ParseIP(host).To4() == nil {

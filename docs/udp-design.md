@@ -4090,3 +4090,64 @@ Verification with `LD_PRELOAD` unset:
 `CGO_ENABLED=1 go test -race ./internal/broker -run '^(TestSOCKS5UDPDatagramDomain|TestSOCKS5UDPDatagramDomainLengthRejectedBeforeByteConversion)$' -count=20 -timeout=180s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.3: empty datagrams and maximum payload by address type
+
+The wire contract from Stages 3.2 and 4.5 is unchanged: `udpMaxPayload = 65507`
+is the largest IPv4 UDP wire datagram, and the SOCKS5 UDP request header
+consumes part of it. The 8-byte IPC frame header is additional and does not
+consume the network budget. For a payload of `P` bytes and domain name of `N`
+bytes (`1..255`):
+
+| Address type | SOCKS5 header | Max application payload | Max wire datagram | Max IPC frame | Empty datagram |
+| --- | --- | --- | --- | --- | --- |
+| Direct IPv4 | `0` | `65507` | payload only | `65515` | 8-byte frame |
+| SOCKS5 IPv4 | `10` (`RSV+FRAG+ATYP+IPv4+port`) | `65497` (`65507-10`) | `65507` (`10+P`) | `65505` (`8+65497`) | 10-byte wire datagram, 8-byte frame |
+| SOCKS5 domain, `nameLen = N` | `7+N` (`RSV+FRAG+ATYP+len+name+port`) | `65500-N` (`65499`..`65245`) | `65507` (`7+N+P`) | `65508-N` (`65507`..`65253`) | `7+N`-byte wire datagram, 8-byte frame |
+
+- `socks5UDPDatagram()` keeps its exact `[]byte` contract: it returns
+  `headerLen + len(payload)` bytes (`10+P` for IPv4, `7+N+P` for a domain),
+  copies nil/empty payloads as header-only datagrams, and neither truncates nor
+  mutates the input. `sendProxied()` enforces `P + headerLen <= 65507` after
+  validating the domain length `1..255`, returning `syscall.EMSGSIZE` before
+  creating or using relay resources when one byte over the limit.
+- The IPC read/allocation ceilings remain `udpMaxDatagram = 65536` and
+  `readApp()` frame buffer `8 + 65536 = 65544`, covering the largest valid
+  frame (`65515`) and relay/direct packet (`65507`) without truncation.
+  `udpMaxPayload` and `sendProxied()` comments in `internal/broker/udp.go` now
+  spell out the 10-byte IPv4 and `7+N`-byte domain header accounting; no
+  implementation behavior changed because no defect was found.
+- Direct IPv4 empty and maximum (`65507`) payloads through the application
+  frame and response serialization were already covered by
+  `TestUDPRequestFrameDeserialization` and `TestUDPResponseFrameSerialization`
+  (including rejection of a `65508`-byte direct payload).
+
+New deterministic offline tests in `internal/broker/udp_test.go`:
+
+- `TestSOCKS5UDPDatagramEmptyAndMaxPayload` checks nil and non-nil empty
+  payloads for IPv4 and domains, exact maximum payloads for IPv4 (`65497`) and
+  domains with `N=1` (`65499`) and `N=255` (`65245`), exact whole-datagram
+  bytes, wire length `65507`, header lengths, unchanged inputs and no
+  truncation or distortion.
+- `TestSendProxiedEmptyAndMaxPayload` drives `sendProxied()` against the local
+  offline mock SOCKS5 relay and verifies the relay receives header-only empty
+  IPv4/domain datagrams and exact `65507`-byte wire datagrams with the full
+  unchanged payload for IPv4 and domain `N=1`/`N=255`, using one relay and no
+  direct socket.
+- `TestSendProxiedOversizeRejectedBeforeRelay` checks one byte above each limit
+  returns `EMSGSIZE` and creates no relay or direct resources.
+- `TestUDPAppFrameProxiedEmptyAndMaxPayload` sends empty and maximum proxied
+  IPv4 and synthetic-domain datagrams through the 8-byte IPC frame and
+  `readApp()`, verifying the relay receives the exact expected wire datagram
+  without truncation after the 65544-byte read buffer.
+
+Coverage is limited to outbound encoding and broker send/app-frame paths;
+parser validation/`FRAG` handling (9.4/9.5), relay response source checks
+(9.6), reverse source mapping (9.7), direct filtering (9.8) and the C shim are
+outside this check.
+
+Verification with `LD_PRELOAD` unset:
+`go test ./internal/broker -run '^(TestSOCKS5UDPDatagramEmptyAndMaxPayload|TestSendProxiedEmptyAndMaxPayload|TestSendProxiedOversizeRejectedBeforeRelay|TestUDPAppFrameProxiedEmptyAndMaxPayload)$' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 go test -race ./internal/broker -run '^(TestSOCKS5UDPDatagramEmptyAndMaxPayload|TestSendProxiedEmptyAndMaxPayload|TestSendProxiedOversizeRejectedBeforeRelay|TestUDPAppFrameProxiedEmptyAndMaxPayload)$' -count=20 -timeout=180s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./... -count=1 -timeout=300s`.
