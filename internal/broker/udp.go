@@ -95,6 +95,8 @@ type udpAssociation struct {
 // socket() activation; a non-zero port is an initial default (ip, port) validated
 // through destination() before the association is returned. Later peer changes
 // are carried per datagram with udpFlagDest rather than by another ConnectUDP.
+// On success the caller owns the returned application-end file; the association
+// owns the independent broker-end connection until close. See Stage 7.1.
 func (s *Server) newUDPAssociation(parent context.Context, ip [4]byte, port int, request context.Context) (*udpAssociation, *os.File, error) {
 	hasDefault := port != 0
 	if hasDefault {

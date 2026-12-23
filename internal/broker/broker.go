@@ -314,6 +314,8 @@ func (s *Server) handle(parent context.Context, conn *net.UnixConn) {
 	}
 	s.log(err)
 	if file != nil {
+		// SCM_RIGHTS copies a reference; it does not close this sender's file.
+		// For UDP, close the broker end as well if the first write fails.
 		defer file.Close()
 		n, _, err := conn.WriteMsgUnix(reply[:], syscall.UnixRights(int(file.Fd())), nil)
 		if err == nil && n < len(reply) {

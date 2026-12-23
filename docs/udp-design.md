@@ -1838,8 +1838,9 @@ with `syscall.UnixRights(int(file.Fd()))` and closes its own copy after the
 send. A direct `Connect` (`Direct` status with rewritten IPv4/port), resolver
 replies and all failures use a plain `conn.Write(reply[:])` with no ancillary
 data. If `WriteMsgUnix` fails for `ConnectUDP`, the broker closes the new
-association; the shim therefore cannot keep a half-created association alive by
-holding its fd.
+association's broker endpoint and its own copy of the application endpoint.
+An independently received copy, if any, remains the receiver's responsibility
+but cannot keep the broker association alive.
 
 ### Reply framing, partial reads and descriptor ownership
 
@@ -2393,7 +2394,7 @@ initial default; in the chosen early-activation flow they move to synchronous
 | Point | Errors detected | Visibility / notes |
 | --- | --- | --- |
 | Control RPC and reply handoff (`rpc()`, broker `handle()`) | Broker socket connect refusal/missing socket; request write/read failure, EOF before reply (`ECONNRESET`); truncated reply, `MSG_TRUNC`/`MSG_CTRUNC` (`EPROTO`); malformed cmsg or missing `OK` descriptor (`ECONNREFUSED` currently); extra descriptors closed. Broker request-read deadline (5 s) or request-context timeout; broker shutdown cancels/closes the control connection. | RPC failure fails the covered activation/validation call synchronously. Broker processing errors normally return status `Failed` with no fd (logged unless `quiet`); if the reply cannot be written the shim sees RPC EOF/timeout instead. |
-| Association setup in `newUDPAssociation()` / `handle()` | `syscall.Socketpair(AF_UNIX, SOCK_SEQPACKET)` failure; abstract socket name `bind()` failure; `os.NewFile`/`net.FileConn`/`*net.UnixConn` type failure; `WriteMsgUnix` reply failure closes the newly created association; server shutdown while handling. | Any returned error becomes `Failed` with no fd; cleanup closes both socketpair fds and any `os.File`. No association is registered or visible to the shim. |
+| Association setup in `newUDPAssociation()` / `handle()` | `syscall.Socketpair(AF_UNIX, SOCK_SEQPACKET)` failure; abstract socket name `bind()` failure; `os.NewFile`/`net.FileConn`/`*net.UnixConn` type failure; `WriteMsgUnix` reply failure closes the newly created association; server shutdown while handling. | Setup errors return `Failed` with no fd and clean up both endpoints. A reply write error instead closes the registered association and the sender's file; see Stage 7.1 for ownership of any independently received copy. |
 | Default-destination validation (non-zero `ConnectUDP` port) | `Server.destination()` failure: unknown synthetic DNS address when `ProxyDNS` is enabled and address is in `RemoteSubnet`; rewritten target port equals 0; proxied destination with anything other than exactly one `socks5` proxy. | Checked before/around association creation; result is `Failed` with no fd and no registered association. Direct destinations need routing validation only, no proxy handshake. |
 | Initial relay setup (`ensureRelay()` for a proxied non-zero default) | `net.ListenUDP("udp4", ...)` failure; unsupported proxy configuration re-check; `chain.UDPAssociate()` failure (below). | Failure cleans up the new association/relay socket, returns `Failed` with no fd. Once `relay` and `relayUDP` exist, `readRelay` starts and the relay is stored on the association. |
 
@@ -3365,3 +3366,35 @@ exhaustion and `SetDeadline` failures were not fault-injected. Broader
 association ownership, partial IPC replies and shutdown races remain Stage 7.
 Verification: `env -u LD_PRELOAD task test` and ten repetitions of the targeted
 `TestUDPRelay...` tests with `-race`.
+
+## Stage 7.1: socketpair endpoint ownership
+
+`newUDPAssociation()` creates a Unix `SOCK_SEQPACKET` pair. The `-a`
+(`fds[0]`) end is for the application; `-b` (`fds[1]`) is the broker's end.
+The association field named `app` is the **broker** `-b` connection, not the
+application descriptor.
+
+| Point | Application `-a` end | Broker `-b` end |
+| --- | --- | --- |
+| After `Socketpair`, before wrapping | `newUDPAssociation` owns `fds[0]` and closes it on setup failure. | The same function owns `fds[1]` and closes it on setup failure. |
+| After wrapping / successful return | `appFile` owns `fds[0]`; successful return transfers its close responsibility to the caller, `handle`. | `brokerFile` initially owns `fds[1]`. `net.FileConn` creates an independent connection copy; `brokerFile` is closed immediately. Once installed, `udpAssociation.app` owns that copy and `a.close()` closes it. |
+| `WriteMsgUnix` succeeds | `SCM_RIGHTS` passes a reference to the same socket, not ownership of the sender's fd. The kernel holds an in-flight reference until delivery or disposal; after `recvmsg`, the receiver owns its new fd. `handle` closes `appFile` on return. | The association retains its connection, registered with the server; `readApp` uses it and `a.close()` closes it. |
+| `WriteMsgUnix` returns an error | `handle` still owns `appFile` and closes it on return. Any independently delivered reference is not the sender's to close; a receiver must close its own fd on failed RPC. | `handle` calls `association.close()` before returning; this closes the broker connection and removes the association. Even if a receiver holds `-a`, it no longer keeps that association alive. |
+
+Before successful return, validation or initial relay setup failures close the
+owned file/connection(s); no ownership is handed to `handle`. These are separate
+from failure of the reply write after registration. A successful first write
+does not itself prove that the entire stream reply was received or accepted:
+the later plain write and partial-reply handling are Stage 7.2, not resolved
+here. Similarly, application duplicates and inherited descriptors are Stage
+7.7. The shim's generic RPC receive path closes a received descriptor on RPC
+failure; the current C shim does not yet invoke it for `ConnectUDP`, so the UDP
+receiver/installation is a planned integration rather than an implemented
+handoff.
+
+`TestUDPAssociationEndpointOwnership` counts the two named socketpair ends in
+`/proc/self/fd`: before handoff, after a real `SCM_RIGHTS` receive and on a
+forced reply write failure. It checks the association registry as well as
+descriptor cleanup; the successful receive is in the test process.
+Verification: `env -u LD_PRELOAD task test` and 50 repetitions of this targeted
+test with `-race`.
