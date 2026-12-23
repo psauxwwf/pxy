@@ -3111,8 +3111,9 @@ and broker shutdown; an intentional `close()` unblocks the watcher without a
 second teardown.** `watchControl()` reads the control connection with a small
 buffer (discarding unexpected data) until EOF/error. RFC 1928 sends no further
 data on this connection after the `UDP ASSOCIATE` reply, so a read failure means
-the association is gone. If `a.ctx` is already canceled (intentional
-`close()`), the watcher simply exits; otherwise it calls `a.close()`.
+the association is gone. The watcher always calls `closeWithControlError`;
+if `a.ctx` is already canceled, it does not attribute the teardown to control
+loss or emit a control-loss warning.
 
 ### Ownership and ordering
 
@@ -3123,10 +3124,11 @@ the association is gone. If `a.ctx` is already canceled (intentional
 | `watchControl` | `ensureRelay` while holding `relayMu` | `Server.assocWG` | control `Read` EOF/error (remote close or local `close()`) |
 | `readDirect` | `sendDirect` while holding `directMu` | `Server.assocWG` | direct UDP `ReadFromUDP` error (including local `close()`) |
 
-All four are registered with `assocWG.Go`/`Add` before launch, and only under
-the appropriate lifecycle lock (`relayMu`/`directMu`) or before the association
-is returned/handler exits, so positive `Add` cannot race with `Serve()`'s final
-`assocWG.Wait()` (which runs after handlers and `closeUDPAssociations()`).
+All four are registered with `assocWG.Go` before launch. Initial setup runs in
+a handler, which `Serve` joins before its final `assocWG.Wait()`. Lazy setup
+normally runs in the already-counted `readApp`, so the group is nonempty while
+it registers readers; resource locks also synchronize teardown with setup.
+See Stage 7.4 for the cancellation and shutdown ordering.
 `close()` itself never waits for goroutines, so it is safe to call from
 `readApp`, `writeResponse`, the control watcher, or another association goroutine.
 
@@ -3439,3 +3441,52 @@ Concurrent tests issue 64 real `ConnectUDP` requests across two servers, check
 the registered IDs and both actual endpoint names, then close all copies and
 rebind every name to verify release. Separate tests force token collision and
 concurrent ID exhaustion without requiring an external proxy.
+
+## Stage 7.4: UDP goroutine lifetime
+
+The `Server` owns the association goroutines collectively through `assocWG`;
+`Serve` is the production waiter. Tests creating associations directly must
+close them and wait themselves. No individual goroutine calls `Wait`: `close`
+may run inside any reader, including a failed response write.
+
+| Goroutine | Who starts and registers it | Stop path |
+| --- | --- | --- |
+| `readApp` | The `ConnectUDP` handler's `newUDPAssociation`, after insertion in `associations` and before the handler returns. | App endpoint EOF/read error, including local close. Its deferred `close` tears down the association. Per-frame validation and send errors do not end the loop. |
+| `readRelay` | `ensureRelay`, after successful initial or lazy handshake, under `relayMu`. | Relay UDP read error, including local socket close. A failed app response write also invokes `close`; the resulting socket close ends this loop. An independent UDP read error merely ends this reader, not the association. |
+| `readDirect` | `sendDirect`, when creating the direct socket under `directMu`. | Direct UDP read error, including local close, or an app response write failure followed by socket close. An independent UDP read error merely ends this reader. |
+| `watchControl` | `ensureRelay`, alongside `readRelay`, under `relayMu`. | TCP control read error/EOF; it invokes `closeWithControlError`. A local close unblocks the read without attributing control loss. Unexpected data is discarded. |
+
+`Serve` cancels its context, waits for request handlers (including initial
+relay setup and `readApp` registration), closes registered associations, then
+waits on `assocWG`. Initial relay readers can start before map insertion, but
+their handler remains active until registration or rollback. Lazy relay and
+direct setup normally runs in the counted `readApp`: a positive registration
+while `Wait` is active is safe because the group is already nonempty. The
+resource mutexes serialize installation against `close`; cancellation is
+checked under each mutex, and relay setup rechecks after its interruptible
+handshake. If cancellation happens just after a check, setup can still register
+a reader while teardown waits for that lock; teardown then closes its socket,
+and the existing counted owner ensures that the waiter cannot miss it. The two
+relay `Go` calls are separate, not an atomic registration.
+
+Context cancellation alone is not a socket-close callback for a live
+association. It marks the association dead and interrupts a pending relay
+handshake; `Serve`'s subsequent `closeUDPAssociations`, application EOF,
+control error, or explicit `close` closes the endpoints and unblocks reads and
+blocked response writes. `close` cancels before acquiring resource locks, closes
+the app endpoint before the relay/direct sockets, and does not wait for the
+goroutines. The final waiter runs only after the close operations; no guarantee
+is made for callers starting untracked setup concurrently with that waiter.
+
+`TestUDPGoroutinesLazyStartAndApplicationEOF` starts a waiter with `readApp`
+alive, creates both lazy routes, and checks that EOF closes every resource and
+allows the group to finish. `TestUDPGoroutinesStartAfterCancellation` holds
+each resource lock across cancellation and verifies a later start cannot
+install a resource. `TestUDPGoroutinesParentCancellationRequiresClose` checks
+that parent cancellation alone does not close an established endpoint.
+`TestUDPGoroutinesUDPReadErrorDoesNotCloseAssociation` joins separately started
+UDP readers after socket errors and checks that control EOF, unlike those
+errors, closes the association. The tests use only local sockets. Verification:
+`GOPROXY=off GOSUMDB=off go test -race ./internal/broker -run TestUDPGoroutines -count=100`,
+`go test ./...`, `go test -race ./...`, and `go vet ./...` (all with
+`LD_PRELOAD` unset and Go network downloads disabled).
