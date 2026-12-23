@@ -993,3 +993,69 @@ Implications for the contract:
   tail, so the endpoint reader must use a full-size buffer (or explicitly
   detect truncation) before applying application-level short-buffer rules
   (Stage 11.7).
+
+## Stage 3.2: write limits and SOCKS5 UDP header overhead
+
+A temporary C program at `/tmp/opencode/udp_payload_limits_exp.c` (not
+committed) was compiled and run on Linux 7.3.9-200.fc44.x86_64 to measure the
+loopback IPv4 UDP datagram limit and the default-buffer Unix `SOCK_SEQPACKET`
+frame limit. Observed results:
+
+1. **IPv4 UDP total datagram limit:** a loopback `sendto()` of 65 507 bytes
+   succeeded and was received with length 65 507; 65 508 bytes failed with
+   `-1`/`errno=90` (`EMSGSIZE`). A zero-length datagram succeeded and was
+   received with length 0.
+2. **SOCKS5 header consumes network UDP payload:** with a 10-byte SOCKS5 IPv4
+   header, total 10 + 65 497 = 65 507 succeeded, while 10 + 65 498 = 65 508
+   failed with `EMSGSIZE`. With a domain header, `nameLen=1` gives an 8-byte
+   header: 8 + 65 499 = 65 507 succeeded, 8 + 65 500 = 65 508 failed; with
+   `nameLen=255` the header is 262 bytes: 262 + 65 245 = 65 507 succeeded,
+   262 + 65 246 = 65 508 failed. Thus 65 507 bytes is the limit of the *wire
+   datagram* (SOCKS5 header + application payload), not a universal application
+   payload limit.
+3. **Unix `SOCK_SEQPACKET` is not the limiting side:** on a fresh default
+   socketpair (`SO_SNDBUF=SO_RCVBUF=212992`), frames of 8 (empty payload),
+   65 508, 65 515 (`8+65507`), 65 536, 65 544, 70 000, 131 072 and 200 008
+   bytes all sent and were received intact; a single 212 992-byte frame failed
+   with `EMSGSIZE`, and binary search with fresh pairs and `MSG_DONTWAIT`
+   found a practical maximum of 212 960 bytes. The largest frame required by
+   the proposed 8-byte header (65 515 bytes for a direct 65 507-byte payload)
+   has ample headroom under default buffers; the practical constraint is the
+   network UDP limit minus the SOCKS5 header.
+
+The SOCKS5 UDP request header is `RSV (2) + FRAG (1) + ATYP (1) + address +
+port (2)`: 10 bytes for IPv4 (`4+4+2`) and `7+nameLen` bytes for a domain
+(`4+1+nameLen+2`), where the one-byte length field bounds `nameLen` to 255
+(header max 262). The 8-byte IPC frame header `[flags, reserved, port BE,
+IPv4]` is additional on the socketpair and does not consume the network UDP
+budget.
+
+| Route / address type | SOCKS5 header | Max application payload | Max IPC frame (`8 + payload`) |
+| --- | --- | --- | --- |
+| Direct IPv4 (no SOCKS5 header) | 0 | 65 507 | 65 515 |
+| SOCKS5 IPv4 | 10 (`4+4+2`) | 65 497 (`65507-10`) | 65 505 |
+| SOCKS5 domain, `nameLen = N` (`1..255`) | `7+N` (`4+1+N+2`) | `65500-N` (65 499 down to 65 245) | `65508-N` (65 507 down to 65 253) |
+
+The same UDP limit bounds the reply direction: a relay datagram carries its own
+SOCKS5 response header (normally 10 bytes for IPv4), so an accepted relay reply
+can carry at most 65 497 payload bytes after an IPv4 header, while a direct
+route reply can carry up to 65 507; either fits in a 65 515-byte IPC frame.
+
+Recommended policy for the shim ↔ broker contract (Stage 4; no source changes
+in 3.2):
+
+- Keep `udpMaxDatagram = 65536` as the read/allocation ceiling (IPC frame buffer
+  `8+65536 = 65544` and relay packet buffer 65 536), not as a promised payload
+  maximum: it covers the worst-case 65 515-byte frame and 65 507-byte wire
+  datagram with headroom.
+- Enforce limits per actual route/address type: direct IPv4 <= 65 507, SOCKS5
+  IPv4 <= 65 497, SOCKS5 domain `N` <= `65500-N` for `1 <= N <= 255`. Reject
+  hostnames longer than 255 bytes when encoding instead of wrapping the
+  one-byte length field. The broker can apply the exact limit after mapping a
+  synthetic address through `destination()`; the shim can reject payloads above
+  65 507 (frame above 65 515) early.
+- Do not advertise a universal 65 507-byte payload for proxied destinations and
+  do not silently truncate: an oversized datagram should fail with `EMSGSIZE`
+  (or the asynchronous error mechanism chosen in Stage 5 when only the broker
+  can detect the domain-length case). These constants and enforcement points
+  may be adjusted in later implementation stages (e.g. 4.5).
