@@ -3797,3 +3797,43 @@ Verification with `LD_PRELOAD` unset and Go downloads disabled:
 `go test -race ./internal/broker -run '^(TestDestinationUnknownSyntheticIPv4|TestUDPUnknownSyntheticDefaultRejected|TestUDPUnknownSyntheticDatagramRouting)$' -count=10 -timeout=120s`,
 `go test ./... -timeout=180s`, and
 `go test -race ./internal/broker -timeout=180s`.
+
+## Stage 8.4: localname, hosts and shared addresses
+
+`Lookup` checks `localname` first, even when proxy DNS is disabled or the
+broker's hosts snapshot contains the name. The system resolver supplies IPv4
+addresses; the first is returned and every returned IPv4 is added to the
+broker-wide `local` set. Errors and empty results fail the lookup without
+marking addresses. These marks have no per-name or per-port association and
+are not removed during the broker's lifetime. Consequently a literal IPv4,
+another hostname, or a hosts alias sharing a marked address also routes direct,
+before DNAT and localnet. A later lookup can change the route of an already
+known real IPv4. Both TCP and UDP use `destination`.
+
+With proxy DNS enabled, a non-`localname` hosts entry returns its stored IPv4
+without adding it to `local`. It follows DNAT and localnet, or proxy otherwise;
+sharing an IPv4 previously marked by `localname` instead makes it direct.
+With proxy DNS disabled, non-`localname` lookup returns `Direct` to the
+application before consulting the hosts snapshot. Mapped synthetic addresses
+and the unknown-synthetic-subnet error take precedence over `local`, even when
+the system resolver returned the same IPv4.
+
+The offline tests inject a per-server resolver function and parse a controlled
+hosts fixture using the same parser as startup, replacing the real snapshot.
+They do not modify or rely on the host's `/etc/hosts`, resolver configuration,
+or network DNS. This tests broker behavior given resolver results, not the
+system resolver's platform-specific ordering or sources. The production
+default remains `net.DefaultResolver.LookupIP`.
+`TestLookupLocalNameMarksEveryIPv4`, `TestLookupLocalNameFailureDoesNotMarkAddresses`,
+`TestLookupHostsSnapshotRouting`, and `TestLookupLocalNameSyntheticCollision`
+cover lookup precedence, multiple results, failure, hosts and synthetic
+collisions. `TestUDPLookupHostsLocalNameSharedIPv4` observes an actual
+loopback SOCKS5 relay datagram before the localname lookup and direct UDP
+delivery to both returned addresses afterwards; an unrelated hosts address
+still reaches the relay. It also checks the direct TCP Connect reply for the
+shared address. No routing behavior was changed.
+
+Verification with `LD_PRELOAD` unset and Go downloads disabled: the five tests
+above with `go test -race ./internal/broker -run '^(TestLookupLocalNameMarksEveryIPv4|TestLookupLocalNameFailureDoesNotMarkAddresses|TestLookupHostsSnapshotRouting|TestLookupLocalNameSyntheticCollision|TestUDPLookupHostsLocalNameSharedIPv4)$' -count=30 -timeout=120s`,
+`go test ./... -timeout=180s`, and `task test` (including build and all race
+tests).

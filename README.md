@@ -248,6 +248,15 @@ all processes using that broker, including a child resolving a name before its
 parent connects. `/etc/hosts` entries and explicit `localname` exceptions are
 handled locally. Only `localname` addresses are automatically marked direct;
 other locally sourced addresses still follow `localnet` and proxy rules.
+For `localname`, the system resolver supplies IPv4 addresses: the first is
+returned and all are marked direct for the lifetime of the broker, regardless
+of port or which name (or literal address) is later used. Thus another name
+sharing an address can also bypass the proxy. A mapped or unknown synthetic
+address takes precedence over that direct mark. With `dns.proxy: true`, an
+IPv4 from the broker's startup `/etc/hosts` snapshot is returned without a
+direct mark; DNAT and `localnet` still apply unless it was marked by
+`localname`. With `dns.proxy: false`, non-`localname` lookups are delegated to
+the application instead of consulting that snapshot.
 
 `pxy --resolve` returns **real** IPv4 records using DNS-over-TCP through the chain,
 without `drill` or `dig`:

@@ -47,13 +47,15 @@ const (
 
 // Server owns shared DNS mappings and broker state for one launcher process.
 type Server struct {
-	config       config.Config
-	logger       *slog.Logger
-	mu           sync.Mutex
-	names        map[string][4]byte
-	ips          map[[4]byte]string
-	local        map[[4]byte]bool
-	hosts        map[string][4]byte
+	config config.Config
+	logger *slog.Logger
+	mu     sync.Mutex
+	names  map[string][4]byte
+	ips    map[[4]byte]string
+	local  map[[4]byte]bool
+	hosts  map[string][4]byte
+	// lookupIP optionally replaces the system resolver for this server.
+	lookupIP     func(context.Context, string, string) ([]net.IP, error)
 	token        string
 	nextID       uint64
 	associations map[uint64]*udpAssociation
@@ -87,22 +89,26 @@ func New(c config.Config, logger *slog.Logger) *Server {
 		associations: make(map[uint64]*udpAssociation)}
 	if f, err := os.Open("/etc/hosts"); err == nil {
 		defer f.Close()
-		scanner := bufio.NewScanner(f)
-		for scanner.Scan() {
-			line, _, _ := strings.Cut(scanner.Text(), "#")
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
-			ip := net.ParseIP(fields[0]).To4()
-			if ip != nil {
-				for _, name := range fields[1:] {
-					s.hosts[strings.ToLower(name)] = [4]byte(ip)
-				}
+		s.loadHosts(f)
+	}
+	return s
+}
+
+func (s *Server) loadHosts(r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line, _, _ := strings.Cut(scanner.Text(), "#")
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		ip := net.ParseIP(fields[0]).To4()
+		if ip != nil {
+			for _, name := range fields[1:] {
+				s.hosts[strings.ToLower(name)] = [4]byte(ip)
 			}
 		}
 	}
-	return s
 }
 
 // Lookup resolves name according to the configured DNS rules. It returns OK
@@ -114,7 +120,11 @@ func (s *Server) Lookup(ctx context.Context, name string) ([4]byte, uint32, erro
 		return [4]byte{}, Failed, errors.New("invalid hostname")
 	}
 	if s.config.LocalName(name) {
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", name)
+		lookupIP := s.lookupIP
+		if lookupIP == nil {
+			lookupIP = net.DefaultResolver.LookupIP
+		}
+		ips, err := lookupIP(ctx, "ip4", name)
 		if err != nil {
 			return [4]byte{}, Failed, fmt.Errorf("localname resolution failed: %w", err)
 		}
