@@ -69,7 +69,8 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * the shim must treat as an activation failure (never direct fallback). New
  * brokers log an unsupported version or unknown opcode unless quiet; do not
  * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
- * window. No UDP hooks use these yet. */
+ * window. Only the early ConnectUDP request uses these so far; UDP data hooks
+ * are not implemented yet. */
 enum {
   UDP_FRAME_HEADER_SIZE = 8,
   UDP_FLAG_DEST = 1,
@@ -748,6 +749,15 @@ out:
   return result;
 }
 
+/* Stage 10.4: build the early-activation ConnectUDP request (zero IPv4/port:
+ * no initial default destination) and send it through the existing rpc(). The
+ * reply status and received endpoint fd are left to Stage 10.5/10.6. */
+static int udp_connect_request(unsigned char *reply, int *received) {
+  unsigned char req[MESSAGE_SIZE];
+  request(req, OP_CONNECT_UDP, NULL, 0);
+  return rpc(req, reply, received);
+}
+
 static int status(const unsigned char *reply) {
   uint32_t value;
   memcpy(&value, reply, sizeof(value));
@@ -760,13 +770,19 @@ int socket(int domain, int type, int protocol) {
   /* Determine coverage from the caller's original arguments, before any
    * descriptor replacement can turn a socket into a Unix endpoint. Internal
    * RPC calls (Unix stream sockets) and ordinary TCP/Unix/IPv6 sockets stay on
-   * the native path. Stage 10.4-10.6 will activate covered sockets via
-   * ConnectUDP; here the native descriptor is returned unchanged. */
+   * the native path. Stage 10.4 sends the early ConnectUDP request; the reply
+   * status, fd swap and rollback are Stage 10.5/10.6, so the native descriptor
+   * is still returned unchanged and any received endpoint is closed here. */
   covered = pxy_internal_depth == 0 &&
             pxy_is_covered_udp(domain, type, protocol);
   fd = real_socket(domain, type, protocol);
   if (!covered || fd < 0)
     return fd;
+  unsigned char reply[MESSAGE_SIZE];
+  int received = -1, saved = errno;
+  if (udp_connect_request(reply, &received) == 0 && received >= 0)
+    close(received);
+  errno = saved;
   return fd;
 }
 
