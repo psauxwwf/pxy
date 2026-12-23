@@ -413,6 +413,107 @@ func TestUDPAssociateRejectsInvalidClient(t *testing.T) {
 	}
 }
 
+func udpAssociateReplyErr(t *testing.T, reply []byte) error {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverResult := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		defer conn.Close()
+		if err := readExpect(conn, []byte{5, 1, 0}); err != nil {
+			serverResult <- err
+			return
+		}
+		if err := writeAll(conn, []byte{5, 0}); err != nil {
+			serverResult <- err
+			return
+		}
+		req, err := read(conn, 10)
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		if req[0] != 5 || req[1] != 3 || req[2] != 0 || req[3] != 1 {
+			serverResult <- fmt.Errorf("unexpected UDP ASSOCIATE request %v", req)
+			return
+		}
+		if len(reply) > 0 {
+			if err := writeAll(conn, reply); err != nil {
+				serverResult <- err
+				return
+			}
+		}
+		serverResult <- nil
+	}()
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}}
+	c.ConnectTimeout = time.Second
+	c.ReadTimeout = time.Second
+	relay, err := UDPAssociate(context.Background(), c, nil)
+	if err == nil {
+		relay.Control.Close()
+		t.Fatalf("accepted malformed UDP ASSOCIATE reply %x", reply)
+	}
+	select {
+	case serverErr := <-serverResult:
+		if serverErr != nil {
+			t.Fatal(serverErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mock SOCKS5 server did not finish")
+	}
+	return err
+}
+
+func TestUDPAssociateRejectsMalformedReply(t *testing.T) {
+	ipv6Reply := append([]byte{5, 0, 0, 4}, net.ParseIP("2001:db8::1").To16()...)
+	ipv6Reply = append(ipv6Reply, 0x9c, 0x40)
+	domainReply := append([]byte{5, 0, 0, 3, byte(len("relay.example"))}, "relay.example"...)
+	domainReply = append(domainReply, 0x9c, 0x40)
+	for _, tc := range []struct {
+		name    string
+		reply   []byte
+		wantErr string
+		isErr   error
+	}{
+		{"wrong-version", []byte{4, 0, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}, "version 4, want 5", nil},
+		{"nonzero-rep", []byte{5, 7, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}, "REP 7", nil},
+		{"wrong-rsv", []byte{5, 0, 1, 1, 127, 0, 0, 1, 0x9c, 0x40}, "RSV 1, want 0", nil},
+		{"unsupported-atyp-0", []byte{5, 0, 0, 0, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 0", nil},
+		{"unsupported-atyp-2", []byte{5, 0, 0, 2, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 2", nil},
+		{"unsupported-atyp-5", []byte{5, 0, 0, 5, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 5", nil},
+		{"empty-reply", []byte{}, "reply header", io.EOF},
+		{"truncated-header", []byte{5, 0, 0}, "reply header", io.ErrUnexpectedEOF},
+		{"truncated-ipv4-address", []byte{5, 0, 0, 1, 127, 0}, "IPv4 address", io.ErrUnexpectedEOF},
+		{"truncated-ipv6-address", []byte{5, 0, 0, 4, 0x20, 0x01}, "IPv6 address", io.ErrUnexpectedEOF},
+		{"truncated-domain-length", []byte{5, 0, 0, 3}, "domain address length", io.EOF},
+		{"truncated-domain", []byte{5, 0, 0, 3, 4, 'a', 'b'}, "domain address", io.ErrUnexpectedEOF},
+		{"zero-length-domain", []byte{5, 0, 0, 3, 0, 0x9c, 0x40}, "zero length", nil},
+		{"truncated-port", []byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c}, "address port", io.ErrUnexpectedEOF},
+		{"relay-port-zero", []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}, "port zero", nil},
+		{"ipv6-relay", ipv6Reply, "not IPv4", nil},
+		{"hostname-relay", domainReply, "not IPv4", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := udpAssociateReplyErr(t, tc.reply)
+			if tc.isErr != nil && !errors.Is(err, tc.isErr) {
+				t.Fatalf("got %v, want %v", err, tc.isErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestHTTPDoesNotConsumePayload(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

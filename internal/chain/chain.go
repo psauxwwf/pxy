@@ -94,37 +94,44 @@ func socks5Address(host string, port int) []byte {
 	return binary.BigEndian.AppendUint16(req, uint16(port))
 }
 
+// readSOCKS5Address reads the ATYP, address and port fields of a SOCKS5 reply.
+// RFC 1928 gives ATYP values 1, 3 and 4; any other value is rejected with an
+// explicit error. A zero-length domain name (ATYP=3) is rejected because RFC
+// 1928 requires a non-empty domain name.
 func readSOCKS5Address(conn net.Conn, atyp byte) (string, int, error) {
 	var host string
 	switch atyp {
 	case 1:
 		b, err := read(conn, 4)
 		if err != nil {
-			return "", 0, err
+			return "", 0, fmt.Errorf("SOCKS5 IPv4 address: %w", err)
 		}
 		host = net.IP(b).String()
 	case 4:
 		b, err := read(conn, 16)
 		if err != nil {
-			return "", 0, err
+			return "", 0, fmt.Errorf("SOCKS5 IPv6 address: %w", err)
 		}
 		host = net.IP(b).String()
 	case 3:
 		b, err := read(conn, 1)
 		if err != nil {
-			return "", 0, err
+			return "", 0, fmt.Errorf("SOCKS5 domain address length: %w", err)
+		}
+		if b[0] == 0 {
+			return "", 0, errors.New("SOCKS5 domain address has zero length")
 		}
 		name, err := read(conn, int(b[0]))
 		if err != nil {
-			return "", 0, err
+			return "", 0, fmt.Errorf("SOCKS5 domain address: %w", err)
 		}
 		host = string(name)
 	default:
-		return "", 0, fmt.Errorf("invalid SOCKS5 address type")
+		return "", 0, fmt.Errorf("SOCKS5 unsupported address type %d", atyp)
 	}
 	b, err := read(conn, 2)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("SOCKS5 address port: %w", err)
 	}
 	return host, int(binary.BigEndian.Uint16(b)), nil
 }
@@ -280,10 +287,16 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	}
 	reply, err := read(conn, 4)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE reply header: %w", err)
 	}
-	if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
-		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE denied")
+	if reply[0] != 5 {
+		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE reply has version %d, want 5", reply[0])
+	}
+	if reply[2] != 0 {
+		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE reply has RSV %d, want 0", reply[2])
+	}
+	if reply[1] != 0 {
+		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE failed with REP %d", reply[1])
 	}
 	host, relayPort, err := readSOCKS5Address(conn, reply[3])
 	if err != nil {
