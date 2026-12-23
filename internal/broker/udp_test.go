@@ -1232,3 +1232,221 @@ func TestUDPAppFrameProxiedEmptyAndMaxPayload(t *testing.T) {
 	}
 	protocolTestExpectNoUDP(t, p.relay)
 }
+
+// udpParseWireIPv4 builds a SOCKS5 UDP IPv4 datagram independently of
+// parseSOCKS5UDP so parser tests use exact wire bytes.
+func udpParseWireIPv4(ip [4]byte, port uint16, payload []byte) []byte {
+	wire := []byte{0, 0, 0, 1}
+	wire = append(wire, ip[:]...)
+	wire = binary.BigEndian.AppendUint16(wire, port)
+	return append(wire, payload...)
+}
+
+// udpParseWireDomain builds a SOCKS5 UDP domain datagram independently of
+// parseSOCKS5UDP so parser tests use exact wire bytes.
+func udpParseWireDomain(name string, port uint16, payload []byte) []byte {
+	wire := []byte{0, 0, 0, 3, byte(len(name))}
+	wire = append(wire, name...)
+	wire = binary.BigEndian.AppendUint16(wire, port)
+	return append(wire, payload...)
+}
+
+// udpParseWireIPv6 builds a SOCKS5 UDP IPv6 datagram independently of
+// parseSOCKS5UDP so parser tests use exact wire bytes.
+func udpParseWireIPv6(ip [16]byte, port uint16, payload []byte) []byte {
+	wire := []byte{0, 0, 0, 4}
+	wire = append(wire, ip[:]...)
+	wire = binary.BigEndian.AppendUint16(wire, port)
+	return append(wire, payload...)
+}
+
+func TestParseSOCKS5UDPValid(t *testing.T) {
+	binaryPayload := make([]byte, 256)
+	for i := range binaryPayload {
+		binaryPayload[i] = byte(i)
+	}
+	longName := strings.Repeat("d", 255)
+	ipv6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	cases := []struct {
+		name        string
+		wire        []byte
+		wantHost    string
+		wantPort    int
+		wantPayload []byte
+	}{
+		{
+			name:        "ipv4-empty-payload",
+			wire:        udpParseWireIPv4([4]byte{192, 0, 2, 10}, 53, nil),
+			wantHost:    "192.0.2.10",
+			wantPort:    53,
+			wantPayload: nil,
+		},
+		{
+			name:        "ipv4-port-big-endian-nonempty-payload",
+			wire:        udpParseWireIPv4([4]byte{127, 0, 0, 1}, 0x0102, []byte("hello")),
+			wantHost:    "127.0.0.1",
+			wantPort:    0x0102,
+			wantPayload: []byte("hello"),
+		},
+		{
+			name:        "ipv4-opposite-port-byte-order-binary-payload",
+			wire:        udpParseWireIPv4([4]byte{10, 20, 30, 40}, 0x3412, []byte{0, 0xff, 0x80, 0}),
+			wantHost:    "10.20.30.40",
+			wantPort:    0x3412,
+			wantPayload: []byte{0, 0xff, 0x80, 0},
+		},
+		{
+			name:        "ipv4-max-port-binary-payload",
+			wire:        udpParseWireIPv4([4]byte{255, 255, 255, 255}, 65535, binaryPayload),
+			wantHost:    "255.255.255.255",
+			wantPort:    65535,
+			wantPayload: binaryPayload,
+		},
+		{
+			name:        "ipv4-zero-port-empty-payload",
+			wire:        udpParseWireIPv4([4]byte{0, 0, 0, 0}, 0, []byte{}),
+			wantHost:    "0.0.0.0",
+			wantPort:    0,
+			wantPayload: []byte{},
+		},
+		{
+			name:        "domain-empty-payload",
+			wire:        udpParseWireDomain("example.invalid", 53, nil),
+			wantHost:    "example.invalid",
+			wantPort:    53,
+			wantPayload: nil,
+		},
+		{
+			name:        "domain-mixed-case-trailing-dot-big-endian-port",
+			wire:        udpParseWireDomain("Mixed.Case.Example.", 0x1234, []byte{0, 1, 0xff}),
+			wantHost:    "Mixed.Case.Example.",
+			wantPort:    0x1234,
+			wantPayload: []byte{0, 1, 0xff},
+		},
+		{
+			name:        "domain-opposite-port-byte-order-nonempty-payload",
+			wire:        udpParseWireDomain("münchen.example", 0x0102, []byte("payload")),
+			wantHost:    "münchen.example",
+			wantPort:    0x0102,
+			wantPayload: []byte("payload"),
+		},
+		{
+			name:        "domain-max-length-255-binary-payload",
+			wire:        udpParseWireDomain(longName, 65535, binaryPayload),
+			wantHost:    longName,
+			wantPort:    65535,
+			wantPayload: binaryPayload,
+		},
+		{
+			name:        "ipv6-existing-atyp-support",
+			wire:        udpParseWireIPv6(ipv6, 5353, []byte("v6")),
+			wantHost:    "2001:db8::1",
+			wantPort:    5353,
+			wantPayload: []byte("v6"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wireBefore := bytes.Clone(tc.wire)
+			host, port, payload, ok := parseSOCKS5UDP(tc.wire)
+			if !ok {
+				t.Fatalf("parseSOCKS5UDP(%x) ok = false, want true", tc.wire)
+			}
+			if host != tc.wantHost || port != tc.wantPort {
+				t.Fatalf("parseSOCKS5UDP(%x) = %q:%d, want %q:%d", tc.wire, host, port, tc.wantHost, tc.wantPort)
+			}
+			if !bytes.Equal(payload, tc.wantPayload) {
+				t.Fatalf("parseSOCKS5UDP(%x) payload = %x, want %x", tc.wire, payload, tc.wantPayload)
+			}
+			if !bytes.Equal(tc.wire, wireBefore) {
+				t.Fatalf("parseSOCKS5UDP mutated input wire: got %x, want %x", tc.wire, wireBefore)
+			}
+		})
+	}
+}
+
+func TestParseSOCKS5UDPInvalid(t *testing.T) {
+	validIPv4 := udpParseWireIPv4([4]byte{192, 0, 2, 10}, 53, []byte("payload"))
+	validDomain := udpParseWireDomain("example.invalid", 53, []byte("payload"))
+	withByte := func(wire []byte, index int, value byte) []byte {
+		bad := bytes.Clone(wire)
+		bad[index] = value
+		return bad
+	}
+	cases := []struct {
+		name string
+		wire []byte
+	}{
+		{name: "nil", wire: nil},
+		{name: "empty", wire: []byte{}},
+		{name: "short-header-1", wire: []byte{0}},
+		{name: "short-header-2", wire: []byte{0, 0}},
+		{name: "short-header-3", wire: []byte{0, 0, 0}},
+		{name: "rsv-first-byte-nonzero", wire: withByte(validIPv4, 0, 1)},
+		{name: "rsv-second-byte-nonzero", wire: withByte(validIPv4, 1, 1)},
+		{name: "rsv-both-bytes-nonzero", wire: withByte(withByte(validIPv4, 0, 2), 1, 0x80)},
+		{name: "frag-nonzero-1", wire: withByte(validIPv4, 2, 1)},
+		{name: "frag-nonzero-255", wire: withByte(validDomain, 2, 0xff)},
+		{name: "unknown-atyp-0", wire: withByte(validIPv4, 3, 0)},
+		{name: "unknown-atyp-2", wire: withByte(validIPv4, 3, 2)},
+		{name: "unknown-atyp-255", wire: withByte(validDomain, 3, 0xff)},
+		{name: "domain-zero-length", wire: []byte{0, 0, 0, 3, 0, 0, 53}},
+		{name: "domain-zero-length-empty-port", wire: []byte{0, 0, 0, 3, 0}},
+		{name: "domain-missing-length-byte", wire: []byte{0, 0, 0, 3}},
+		{name: "domain-declared-length-exceeds-buffer", wire: []byte{0, 0, 0, 3, 5, 'a', 'b', 'c', 0, 53}},
+		{name: "domain-declared-255-truncated-name", wire: []byte{0, 0, 0, 3, 255, 'a', 'b', 'c', 0, 53}},
+		{
+			name: "domain-max-length-missing-one-port-byte",
+			wire: append(append([]byte{0, 0, 0, 3, 255}, strings.Repeat("a", 255)...), 0x00),
+		},
+		{name: "domain-missing-port-zero-bytes", wire: []byte{0, 0, 0, 3, 4, 't', 'e', 's', 't'}},
+		{name: "domain-missing-port-one-byte", wire: []byte{0, 0, 0, 3, 4, 't', 'e', 's', 't', 0x00}},
+		{name: "ipv4-truncated-address", wire: []byte{0, 0, 0, 1, 192, 0, 2}},
+		{name: "ipv4-missing-port-zero-bytes", wire: []byte{0, 0, 0, 1, 192, 0, 2, 10}},
+		{name: "ipv4-missing-port-one-byte", wire: []byte{0, 0, 0, 1, 192, 0, 2, 10, 0x00}},
+		{name: "ipv6-truncated-address", wire: []byte{0, 0, 0, 4, 0x20, 0x01}},
+		{name: "ipv6-missing-port-one-byte", wire: append(append([]byte{0, 0, 0, 4}, make([]byte, 16)...), 0x00)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			host, port, payload, ok := parseSOCKS5UDP(tc.wire)
+			if ok || host != "" || port != 0 || payload != nil {
+				t.Fatalf("parseSOCKS5UDP(%x) = %q, %d, %v, %v; want zero values, false", tc.wire, host, port, payload, ok)
+			}
+		})
+	}
+}
+
+// TestParseSOCKS5UDPShortBuffers checks every prefix shorter than the full
+// header-only datagram for IPv4, domain and IPv6, and fails on any panic.
+func TestParseSOCKS5UDPShortBuffers(t *testing.T) {
+	cases := []struct {
+		name string
+		wire []byte
+	}{
+		{name: "ipv4", wire: udpParseWireIPv4([4]byte{192, 0, 2, 10}, 0x1234, nil)},
+		{name: "domain", wire: udpParseWireDomain("example.invalid", 0x5678, nil)},
+		{
+			name: "ipv6",
+			wire: udpParseWireIPv6([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 53, nil),
+		},
+	}
+	for _, tc := range cases {
+		if len(tc.wire) < 5 {
+			t.Fatalf("%s test wire too short: %d", tc.name, len(tc.wire))
+		}
+		for n := 0; n < len(tc.wire); n++ {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, n), func(t *testing.T) {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("parseSOCKS5UDP panicked on %d-byte prefix: %v", n, r)
+					}
+				}()
+				host, port, payload, ok := parseSOCKS5UDP(tc.wire[:n])
+				if ok || host != "" || port != 0 || payload != nil {
+					t.Fatalf("parseSOCKS5UDP(%d-byte prefix) = %q, %d, %v, %v; want zero values, false", n, host, port, payload, ok)
+				}
+			})
+		}
+	}
+}

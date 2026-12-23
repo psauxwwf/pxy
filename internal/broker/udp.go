@@ -577,6 +577,10 @@ func parseSOCKS5UDP(b []byte) (host string, port int, payload []byte, ok bool) {
 			return "", 0, nil, false
 		}
 		length := int(b[i])
+		// RFC 1928 requires a non-empty domain name.
+		if length == 0 {
+			return "", 0, nil, false
+		}
 		i++
 		if len(b) < i+length+2 {
 			return "", 0, nil, false

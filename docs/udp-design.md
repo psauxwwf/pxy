@@ -4151,3 +4151,66 @@ Verification with `LD_PRELOAD` unset:
 `CGO_ENABLED=1 go test -race ./internal/broker -run '^(TestSOCKS5UDPDatagramEmptyAndMaxPayload|TestSendProxiedEmptyAndMaxPayload|TestSendProxiedOversizeRejectedBeforeRelay|TestUDPAppFrameProxiedEmptyAndMaxPayload)$' -count=20 -timeout=180s`,
 `go test ./... -count=1 -timeout=240s`, and
 `go test -race ./... -count=1 -timeout=300s`.
+
+## Stage 9.4: SOCKS5 UDP datagram parsing and bounds
+
+`parseSOCKS5UDP()` in `internal/broker/udp.go` validates a received SOCKS5
+UDP datagram before `readRelay()` maps its source and payload to the
+application frame. A datagram is accepted only when:
+
+- the buffer has at least 4 header bytes (`RSV` 2 bytes, `FRAG`, `ATYP`);
+- `RSV` is exactly `0x00 0x00` and `FRAG` is exactly `0x00`;
+- `ATYP` is a known address type: `1` (IPv4), `4` (IPv6) or `3` (domain);
+- `ATYP=1` has 4 address bytes followed by exactly 2 port bytes within the
+  buffer (10-byte minimum header);
+- `ATYP=4` has 16 address bytes followed by exactly 2 port bytes within the
+  buffer (22-byte minimum header);
+- `ATYP=3` has a length byte, a non-zero length `1..255`, that many name bytes
+  and exactly 2 port bytes within the buffer (`7+N`-byte minimum header);
+- the unsigned 16-bit port is read big-endian and all remaining bytes are the
+  payload (possibly empty).
+
+**Confirmed defect and minimal fix:** the parser previously accepted a
+zero-length domain (`ATYP=3`, length byte `0`), returning an empty hostname
+and `ok=true`, even though Stage 9.2 restricts encoded domains to `1..255` and
+`readSOCKS5Address()` in `internal/chain/chain.go` already rejects zero-length
+domain addresses per RFC 1928. `parseSOCKS5UDP()` now returns `ok=false` for
+domain length zero, before advancing past the length byte. All other bounds
+and field checks were already present and correct: header length `< 4`,
+IPv4 `< 10`, IPv6 `< 22`, domain length byte, domain name plus 2 port bytes,
+and both port bytes; no other implementation change was needed. Non-zero
+`FRAG` is rejected by the parser's existing `b[2] != 0` check, but fragment
+reassembly policy and the broader malformed/truncated packet matrix remain
+Stage 9.5; no 9.5 requirements are folded into this stage.
+
+New deterministic, table-driven offline tests in
+`internal/broker/udp_test.go` (no sockets, proxy or external network):
+
+- `TestParseSOCKS5UDPValid` builds exact wire bytes independently of the
+  parser and checks valid IPv4 and domain datagrams, including empty and
+  binary payloads, zero/max ports and both big-endian port orders
+  (`0x0102`/`0x3412`), preserved domain bytes (mixed case, trailing dot, UTF-8,
+  max length 255) and existing IPv6 `ATYP=4` support. It also verifies the
+  input buffer is not mutated.
+- `TestParseSOCKS5UDPInvalid` checks nil/empty buffers, truncated headers,
+  non-zero `RSV` in either byte, non-zero `FRAG` (`1` and `0xff`), unknown
+  `ATYP` (`0`, `2`, `255`), zero-length domain, missing domain length byte,
+  declared domain length beyond the buffer (`5` and `255`), domain maximum
+  length missing a port byte, missing port (0 or 1 byte) for IPv4, domain and
+  IPv6, and IPv4/IPv6 address truncation. Rejected datagrams must return
+  `"", 0, nil, false`.
+- `TestParseSOCKS5UDPShortBuffers` passes every prefix of a full header-only
+  IPv4, domain and IPv6 datagram (lengths `0..len-1`, i.e. every boundary
+  before the complete header) and checks that each is rejected with zero
+  values; an explicit `recover` also fails the test on any panic.
+
+Coverage is limited to parsing fields and bounds. The Stage 9.5 fragment
+policy/malformed packet sweep, relay sender validation (9.6), reverse source
+mapping (9.7), direct response filtering (9.8) and the C shim are outside this
+check.
+
+Verification with `LD_PRELOAD` unset:
+`go test ./internal/broker -run '^TestParseSOCKS5UDP' -count=20 -timeout=120s`,
+`CGO_ENABLED=1 go test -race ./internal/broker -run '^TestParseSOCKS5UDP' -count=20 -timeout=180s`,
+`go test ./... -count=1 -timeout=240s`, and
+`go test -race ./... -count=1 -timeout=300s`.
