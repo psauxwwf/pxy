@@ -773,6 +773,63 @@ static void udp_rw_ops(const char *host, const char *port) {
 	CHECK(close(unconn) == 0);
 }
 
+static void udp_files_rpc(void) {
+	char buf[128];
+	ssize_t n;
+
+	/* Regular file: read should work through real_read. */
+	int fd = open("/etc/passwd", O_RDONLY);
+	CHECK(fd >= 0);
+	n = read(fd, buf, sizeof(buf));
+	CHECK(n > 0);
+	CHECK(memcmp(buf, "root:", 5) == 0);
+	CHECK(close(fd) == 0);
+
+	/* Pipe: write/read should work through real_write/real_read. */
+	int pipefd[2];
+	CHECK(pipe(pipefd) == 0);
+	CHECK(write(pipefd[1], "pipe-data", 9) == 9);
+	memset(buf, 0, sizeof(buf));
+	n = read(pipefd[0], buf, sizeof(buf));
+	CHECK(n == 9 && memcmp(buf, "pipe-data", 9) == 0);
+	CHECK(close(pipefd[0]) == 0);
+	CHECK(close(pipefd[1]) == 0);
+
+	/* Unix domain socket (stream): write/read should work through
+	 * real_* functions. This simulates the internal RPC path. */
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+	CHECK(write(sv[0], "unix-rpc", 8) == 8);
+	memset(buf, 0, sizeof(buf));
+	n = read(sv[1], buf, sizeof(buf));
+	CHECK(n == 8 && memcmp(buf, "unix-rpc", 8) == 0);
+	CHECK(close(sv[0]) == 0);
+	CHECK(close(sv[1]) == 0);
+
+	/* Unix domain socket (datagram): sendto/recvfrom should work. */
+	CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+	CHECK(sendto(sv[0], "unix-dgram", 10, 0, NULL, 0) == 10);
+	memset(buf, 0, sizeof(buf));
+	n = recvfrom(sv[1], buf, sizeof(buf), 0, NULL, NULL);
+	CHECK(n == 10 && memcmp(buf, "unix-dgram", 10) == 0);
+	CHECK(close(sv[0]) == 0);
+	CHECK(close(sv[1]) == 0);
+
+	/* Verify covered UDP sockets still work after file/pipe/RPC operations. */
+	int udp = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(udp >= 0);
+	/* This will fail if no broker, but the point is the fd is covered
+	 * and not treated as a regular file/pipe. We just check the type. */
+	int domain = 0, socktype = 0;
+	socklen_t size = sizeof(domain);
+	CHECK(getsockopt(udp, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0);
+	CHECK(domain == AF_UNIX); /* After activation, it's a Unix socket */
+	size = sizeof(socktype);
+	CHECK(getsockopt(udp, SOL_SOCKET, SO_TYPE, &socktype, &size) == 0);
+	CHECK(socktype == SOCK_SEQPACKET);
+	CHECK(close(udp) == 0);
+}
+
 static void udp_msg_ops(const char *host, const char *port) {
 	struct sockaddr_in echo =
 	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
@@ -1864,6 +1921,8 @@ int main(int argc, char **argv) {
 		udp_msg_ops(host, port);
 	} else if (!strcmp(mode, "udp-rw")) {
 		udp_rw_ops(host, port);
+	} else if (!strcmp(mode, "udp-files-rpc")) {
+		udp_files_rpc();
 	} else if (!strcmp(mode, "udp-peek")) {
 		udp_peek_ops(host, port);
 	} else if (!strcmp(mode, "udp-trunc")) {
