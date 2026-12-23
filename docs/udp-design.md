@@ -2807,3 +2807,169 @@ Planned verification is Stage 16.4 (unsupported chain, dead proxy, auth and
 15.9 (proxy off with no bypass rule: destination receives nothing). No failing
 UDP integration test is added in Stage 5.4 because the UDP hooks do not exist
 yet.
+
+## Stage 5.5: queue overflow, `EAGAIN`, size limits, IPC breakage and resource exhaustion
+
+**Decision: every association is bounded by kernel socket buffers and fixed
+per-association frame buffers; there is no unbounded user-space queue in the
+shim or broker. Queue pressure is reported as backpressure or `EAGAIN`, oversized
+datagrams fail with `EMSGSIZE` or are dropped asynchronously without truncation,
+and a broken IPC endpoint tears the association down and maps to `EPIPE`,
+`ECONNRESET` or `ECONNREFUSED` as appropriate. No case falls back to direct
+networking or silently truncates a datagram.** This section extends the
+asynchronous model of Stages 4.5, 4.6 and 5.2–5.4; the shim UDP hooks are still
+Stage 10/11 work.
+
+### Bounded queues and backpressure
+
+- **Kernel socketpair queue only.** Application → broker and broker →
+  application frames share one `AF_UNIX`/`SOCK_SEQPACKET` socketpair per
+  association. Neither side adds a user-space send queue: a covered send writes
+  one frame directly to the application endpoint, and the broker has one
+  `readApp()` goroutine that reads and processes one frame at a time. Queue
+  capacity is bounded by the kernel endpoint buffers (`SO_SNDBUF`/`SO_RCVBUF`
+  and Unix socket defaults; observed in Stage 3.1/3.2), not by a fixed frame
+  count. Queue full is therefore normal backpressure, not memory growth.
+- **Application → broker when the queue is full.** A blocking application
+  endpoint waits for `readApp()` to drain records, subject to
+  `O_NONBLOCK` and `SO_SNDTIMEO` (Stage 2.8). A socket with `O_NONBLOCK`, or a
+  single call with `MSG_DONTWAIT`, returns `EAGAIN`/`EWOULDBLOCK` synchronously
+  when no frame can be queued; `SO_SNDTIMEO` expiry also returns
+  `EAGAIN`/`EWOULDBLOCK`. The shim does not retry, buffer in user space or
+  silently drop the frame, and does not send directly. `EAGAIN` is a clean
+  "nothing queued" result: the association stays open and the caller may retry
+  or wait for writability. A send that succeeds only confirms local frame
+  acceptance and can still be lost asynchronously afterwards (Stage 5.2).
+- **`SOCK_SEQPACKET` sends are atomic.** A write either queues one complete
+  frame or fails with an error such as `EAGAIN`, `EMSGSIZE`, `EPIPE`,
+  `ECONNRESET`, `ENOBUFS` or `ENOMEM`; a partial frame cannot be queued or
+  interleaved. The covered call reports the user payload length on success
+  (never the frame length) and does not treat a short record write as success.
+  `MSG_NOSIGNAL` suppresses `SIGPIPE` so a dead peer produces an errno instead
+  of a signal; `MSG_NOSIGNAL` in the covered call is accepted per Stage 2.8.
+  A record larger than the endpoint's own send capacity can fail `EMSGSIZE`
+  even when it is a valid Stage 4.5 frame; that error is returned synchronously
+  and never triggers truncation or a direct send.
+- **Broker → application when the application queue is full.** The broker has
+  no outbound reply queue. `writeResponse()` builds one frame and writes it to
+  the broker-side endpoint under `writeMu`; with the application receive queue
+  full, the write blocks (Go `net.UnixConn` waits in the netpoller) until the
+  application drains frames or the endpoint is closed. While it waits, the
+  corresponding `readRelay()`/`readDirect()` reader stops draining its UDP
+  socket, so further replies are dropped by the kernel UDP receive queue
+  (ordinary UDP loss). This is bounded backpressure, not an unbounded broker
+  queue. A failed `writeResponse()` write (for example `EPIPE`/`ECONNRESET`,
+  or a closed endpoint) calls `a.close()` and tears the association down.
+  Current scaffold note: `writeResponse()` has no write deadline, so an
+  application that never drains can hold the relay/direct reader goroutine
+  until the application closes the endpoint or the broker shuts down; closing
+  the endpoint unblocks and cleans it up via the Stage 7 lifecycle.
+- **Buffer sizes and locking.** `readApp()` allocates one
+  `udpHeaderSize + udpMaxDatagram = 8 + 65536 = 65544`-byte buffer and uses it
+  frame by frame; relay/direct readers use one 65536-byte buffer per socket;
+  `writeResponse()` allocates only the current reply frame (at most
+  8 + 65507 bytes) and serializes concurrent relay/direct replies with
+  `writeMu` so frames cannot interleave. A reply write failure closes the
+  association; `readApp()` exits on any read error/EOF (including broker-side
+  close) with deferred `a.close()`, and `readRelay()`/`readDirect()` return on
+  `ReadFromUDP` error or closed socket. No per-datagram goroutine or growing
+  buffer is created. Lock ordering and association cleanup are finalized in
+  Stage 7.5/7.4; this stage adds no new lock or queue.
+
+### `EAGAIN` semantics on send and receive
+
+- **Send:** `O_NONBLOCK` makes every send on the socket nonblocking;
+  `MSG_DONTWAIT` makes only that call nonblocking regardless of `O_NONBLOCK`.
+  A full application-side socketpair queue returns `EAGAIN`/`EWOULDBLOCK`
+  unchanged (Linux uses the same value for both names). No user-space queue,
+  busy wait or automatic retry is inserted. `EINTR` and other local errors are
+  returned unchanged (Stage 11.9). `EAGAIN` does not close the association or
+  change its peer/relay state.
+- **Receive:** the shim reads one complete frame from the application endpoint.
+  With no response frame queued, a blocking receive waits (subject to
+  `SO_RCVTIMEO`), while `O_NONBLOCK` or `MSG_DONTWAIT` returns
+  `EAGAIN`/`EWOULDBLOCK`. `SO_RCVTIMEO` expiry maps to
+  `EAGAIN`/`EWOULDBLOCK` per Stage 2.8. An empty user datagram is an 8-byte
+  frame and returns payload length `0`, so it is never confused with
+  `EAGAIN` or with peer EOF (`raw read == 0`, mapped to `ECONNRESET` after
+  queued frames drain, Stage 5.3). A queued response is never dropped just
+  because the caller used a nonblocking receive; `MSG_PEEK`/`MSG_TRUNC`/short
+  buffer behavior remains Stage 2.8/11.7.
+- **No silent-drop promise.** `EAGAIN` means the frame was not queued (send) or
+  no response frame was available (receive), and the shim neither hides the
+  condition nor drops an already queued frame. Conversely, successful local
+  acceptance never promises broker/relay/network delivery; asynchronous losses
+  from Stage 5.1/5.2 remain diagnostics only and never turn into a direct
+  fallback.
+
+### Oversized datagrams and short receive buffers
+
+- **Send limits are enforced before transmission, without truncation.** The
+  shim rejects a user payload above 65507 bytes (frame above 65515 bytes)
+  before writing to the socketpair and returns `EMSGSIZE` synchronously; it
+  never splits, truncates or sends directly. The broker enforces the exact
+  route limit before encoding/sending: direct IPv4 payload > 65507,
+  SOCKS5 IPv4 payload > 65497, SOCKS5 domain length `N` payload > `65500-N`
+  for `1 <= N <= 255`, and an empty or >255-byte domain name is rejected before
+  the one-byte length field could wrap. `sendProxied()` checks the limit before
+  creating/using the relay, and `sendDirect()` before creating/using the direct
+  socket. The limit is the IPv4 wire datagram minus the SOCKS5 header, not a
+  universal 65507-byte promise for proxied routes (Stage 3.2/4.5).
+- **Where `EMSGSIZE` is visible.** For the generic limit the shim returns
+  `EMSGSIZE` synchronously. A route-specific limit that only the broker can
+  determine after `destination()` (for example a synthetic address mapped to a
+  hostname) is discovered in `readApp()` after a successful local frame write:
+  the broker logs `EMSGSIZE` (unless `quiet`) and drops that datagram; v1 has no
+  error frame or per-send errno (Stage 4.6/5.2), and the send call still returns
+  the payload length. This is a datagram-level loss, not association closure,
+  and no direct fallback or retry occurs. A frame in the 65516–65544 range is
+  rejected by the route limit; a frame above 65544 is outside the Stage 4.5
+  contract (the 65544 read ceiling would truncate the read, not the user
+  datagram accepted for a valid route).
+- **Receive short buffers.** The shim reads a full frame into a max-size buffer
+  (or detects truncation) before applying application-buffer rules, so IPC
+  frame truncation is never exposed as data loss. A receive buffer shorter
+  than the user datagram copies the prefix, discards the rest (no reassembly)
+  and returns the copied byte count; `MSG_TRUNC` returns the full datagram
+  length and `recvmsg()` sets `MSG_TRUNC` in `msg_flags`, while `MSG_PEEK`
+  leaves the complete frame queued. This is normal Linux UDP truncation of the
+  datagram for the caller and does not change the association or broker state
+  (Stage 2.8/11.7).
+
+### IPC break, EOF and association teardown
+
+| Event | Application-visible result | Broker/association cleanup |
+| --- | --- | --- |
+| Broker process dies or `Serve()` shuts down after activation | The kernel closes the broker endpoint; already queued complete frames remain readable. After they drain, a covered receive maps raw EOF (`0`) to `ECONNRESET` (Stage 5.3). Sends return `EPIPE` or `ECONNRESET` unchanged with `MSG_NOSIGNAL`. `ECONNREFUSED` is not used for an established association. No automatic recreation yet (Stage 6.8), no direct fallback. | `Serve()` calls `closeUDPAssociations()`; each association closes its endpoint, relay control/UDP and direct UDP and is removed. All broker sockets and goroutines exit on close. |
+| Application closes the last endpoint fd (including `dup`/`fork`/`exec` copies) | `close()` returns 0; teardown is asynchronous and is not reported as a data error. If another duplicate or inherited copy lives, the endpoint and association stay alive (Stage 2.9/7.7). | `readApp()` reads EOF (or error), deferred `a.close()` runs once via `closeOnce`: cancels the association context, closes the app endpoint, relay control/UDP and direct UDP, and removes the association from `Server.associations`. |
+| `writeResponse()` write fails | Already queued frames may be drained; subsequent receive/send observe EOF/`EPIPE`/`ECONNRESET` as above. The reply that failed is lost asynchronously. | `writeResponse()` calls `a.close()` immediately; `close()` closes all association fds once and unblocks/terminates the relay/direct reader loops. |
+| Application endpoint is closed/reset while `readApp()` is idle or sending | No further replies are delivered; subsequent application operations fail as above. | `readApp()`'s `Read` returns EOF/error; each datagram send error (`destination`, route, relay, `WriteToUDP`) is logged and the loop continues; only endpoint EOF/error exits the loop and triggers `close()`. |
+| Control RPC (`ConnectUDP` / connect validation) is broken before an association exists | Stage 5.3 matrix: missing path `ENOENT`, refused/stale listener or `Failed`/missing descriptor `ECONNREFUSED`, control EOF mapped `ECONNRESET`, truncated/cmsg-broken reply `EPROTO`, write failure keeps `EPIPE`/`ECONNRESET`. `socket()` fails closed with no fd. | Control connection is closed per request; if the broker created an association but `WriteMsgUnix` reply delivery fails, `handle()` closes that association, so no registered/leaked relay remains. Any extra received descriptors are closed by the shim. |
+| Malformed frame or per-datagram broker error while IPC is healthy | Dropped datagram, no reply/error frame; later traffic continues on the same association. | `readApp()` continues without closing the association (Stage 4.5/5.1). `readRelay()`/`readDirect()` currently return silently on `ReadFromUDP` error; Stage 6.7/7.4 decides any association-level failure policy, with no fallback. |
+
+`readApp()` exits on any endpoint read error; `readRelay()` and `readDirect()`
+exit on their UDP socket's read error or closure. `writeResponse()` error is the
+only broker reply-path event that calls `close()` directly. `closeOnce` makes
+repeated closes safe; ordering with concurrent send/close and relay/direct
+readers is Stage 7.5/7.9 scope.
+
+### System resource exhaustion and rollback
+
+Resource limits fail closed with no partial association or direct fallback:
+shim-side kernel syscall failures keep their Linux errno; broker-side setup
+failures produce a `Failed` reply (v1 has no errno field, so the shim maps it
+to `ECONNREFUSED` per Stage 5.3) and are logged unless `quiet`.
+
+| Point | Typical errors | Rollback / handling |
+| --- | --- | --- |
+| Shim local `socket(AF_INET, SOCK_DGRAM)` / activation setup | `EMFILE`, `ENFILE`, `ENOMEM`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`; allocation/fd-swap/flag restoration failure (`ENOMEM`, `EMFILE`, ...). | Return the kernel/activation errno from covered `socket()`; close the native fd and any received descriptor, install no shim entry or association, return no socket. Local control `socket()`/`fcntl()` failures keep their errno (Stage 5.3). |
+| Broker `newUDPAssociation()` socketpair/name/file setup | `syscall.Socketpair` failure (`EMFILE`, `ENFILE`, `ENOMEM`, `ENOBUFS`, `EAFNOSUPPORT`, ...), abstract `Bind` failure (`EADDRINUSE` on an unexpected name collision, `ENAMETOOLONG`, ...), `os.NewFile`/`net.FileConn`/type-assertion failure. | Each branch closes both socketpair fds (or whichever `os.File`/conn owns them), including on partial setup. The association is not registered and `handle()` replies `Failed` with no fd; shim sees `ECONNREFUSED`. Names use the random server token plus monotonic `id` under `s.mu` (Stage 7.3), so collisions are not expected; `EADDRINUSE` still rolls back cleanly. |
+| Broker initial default / relay setup inside `ConnectUDP` | `net.ListenUDP` (`EMFILE`, `ENFILE`, `ENOMEM`, `EADDRINUSE`, ...) or `chain.UDPAssociate()` errors; proxy config/routing errors. | `a.close()` plus `appFile.Close()` closes the association endpoint/relay and removes any partial state before returning `Failed`. If the reply cannot be sent, `handle()` closes the association. |
+| Broker lazy direct/relay setup after activation | `sendDirect()` first `net.ListenUDP` failure or `sendProxied()` `ensureRelay()` `net.ListenUDP`/`UDPAssociate` failure; per-send `ENOBUFS`/`ENOMEM`/`EMSGSIZE` from `WriteToUDP`. | Logged unless `quiet`; the datagram is dropped. `directUDP`/`relay` stays `nil` on failed creation so a later datagram retries; an existing association remains open. No direct fallback. |
+| Association/goroutine/memory limits | One `readApp()` goroutine per association; one `readRelay()` per live relay; one `readDirect()` per direct socket; fixed frame buffers as above. No explicit maximum association count is enforced in the current scaffold. | Effective capacity is bounded by kernel fds/memory/system limits; exhaustion of `socketpair`/fds returns `Failed`/`ECONNREFUSED` as above. Stage 7.8 fixes the maximum-association and queue/cleanup policy; this stage documents the per-association bounds and requires the same rollback on exhaustion. Shim table/object allocation failure must fail the covered call without leaking an fd; details are Stage 3.5/10. |
+
+Verification for this documentation-only stage: `go test ./...` and the C11
+syntax check on `src/libpxy.c`
+(`cc -std=c11 -Wall -Wextra -Werror -pthread -fPIC -fsyntax-only src/libpxy.c`).
+No code behavior changes in Stage 5.5; queue/error frames, shim hooks and
+resource-limit tests are Stage 11/14/15/16 and Stage 7.8 work.
