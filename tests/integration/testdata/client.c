@@ -323,6 +323,90 @@ static void udp_reuse(void) {
 	CHECK(count_fds() == baseline);
 }
 
+static struct sockaddr_in udp_addr(const char *host, unsigned short port) {
+	struct sockaddr_in addr = {0};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	CHECK(inet_pton(AF_INET, host, &addr.sin_addr) == 1);
+	return addr;
+}
+
+static void udp_connect_state(void) {
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	check_flags(fd, 1, 1);
+	struct stat before;
+	CHECK(fstat(fd, &before) == 0);
+
+	struct sockaddr_in peer = udp_addr("127.0.0.1", 5353);
+	struct sockaddr_in other = udp_addr("203.0.113.7", 53);
+	struct { sa_family_t family; } unspec = {AF_UNSPEC};
+	struct sockaddr_in6 ipv6 = {0};
+	ipv6.sin6_family = AF_INET6;
+
+	/* AF_UNSPEC from created is an idempotent local success. */
+	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+
+	/* IPv4 connect, same-peer repeat, and peer replacement. */
+	CHECK(connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+	CHECK(connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+	CHECK(connect(fd, (struct sockaddr *)&other, sizeof(other)) == 0);
+
+	/* Trailing bytes beyond sockaddr_in are accepted and ignored. */
+	struct sockaddr_storage padded = {0};
+	memcpy(&padded, &peer, sizeof(peer));
+	CHECK(connect(fd, (struct sockaddr *)&padded, sizeof(padded)) == 0);
+
+	/* Argument errors leave the previous state and peer unchanged. */
+	errno = 0;
+	CHECK(connect(fd, NULL, sizeof(peer)) == -1 && errno == EFAULT);
+	errno = 0;
+	CHECK(connect(fd, (struct sockaddr *)&peer, 1) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(connect(fd, (struct sockaddr *)&peer, sizeof(peer) - 1) == -1 &&
+	      errno == EINVAL);
+	errno = 0;
+	CHECK(connect(fd, (struct sockaddr *)&ipv6, sizeof(ipv6)) == -1 &&
+	      errno == EAFNOSUPPORT);
+	struct sockaddr_in zero = peer;
+	zero.sin_port = 0;
+	errno = 0;
+	CHECK(connect(fd, (struct sockaddr *)&zero, sizeof(zero)) == -1 &&
+	      errno == EINVAL);
+	/* The valid peer remains usable after all rejected calls. */
+	CHECK(connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+	/* AF_UNSPEC validates only family/length and disconnects locally. */
+	errno = 0;
+	CHECK(connect(fd, NULL, sizeof(unspec)) == -1 && errno == EFAULT);
+	errno = 0;
+	CHECK(connect(fd, (struct sockaddr *)&unspec, 1) == -1 && errno == EINVAL);
+	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	struct sockaddr_storage storage_unspec = {0};
+	storage_unspec.ss_family = AF_UNSPEC;
+	CHECK(connect(fd, (struct sockaddr *)&storage_unspec,
+	              sizeof(storage_unspec)) == 0);
+	/* Reconnect after disconnect succeeds on the same endpoint. */
+	CHECK(connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+	/* Disconnect from a never-connected socket is idempotent. */
+	int fresh = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fresh >= 0);
+	CHECK(connect(fresh, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	CHECK(connect(fresh, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	CHECK(close(fresh) == 0);
+
+	/* connect() does not replace the endpoint or change its flags. */
+	struct stat after;
+	CHECK(fstat(fd, &after) == 0);
+	CHECK(after.st_dev == before.st_dev && after.st_ino == before.st_ino);
+	check_udp_endpoint(fd);
+	check_flags(fd, 1, 1);
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -389,6 +473,8 @@ int main(int argc, char **argv) {
 		udp_threads();
 	} else if (!strcmp(mode, "udp-reuse")) {
 		udp_reuse();
+	} else if (!strcmp(mode, "udp-connect")) {
+		udp_connect_state();
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

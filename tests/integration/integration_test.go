@@ -607,6 +607,15 @@ func TestUDPFDReuse(t *testing.T) {
 	}
 }
 
+func TestUDPConnectState(t *testing.T) {
+	// No UDP proxy is contacted: connect is local in the current scaffold,
+	// even for a proxied destination with an unreachable SOCKS5 proxy.
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	if out, err := invoke(t, conf, "udp-connect", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name, socket string

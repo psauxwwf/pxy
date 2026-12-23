@@ -1192,8 +1192,76 @@ int dup2(int oldfd, int newfd) {
   return result;
 }
 
+/* Local connect() state transition for an early-activated covered UDP socket
+ * (docs/udp-design.md Stage 2.2/2.3/2.7). The current scaffold has no separate
+ * connect-update control RPC (Stage 5.4), so IPv4 connect only validates the
+ * arguments and atomically commits the default peer in shim state; it never
+ * sends a broker RPC and does not promise synchronous proxy/config validation.
+ * Outgoing frames always carry their destination explicitly. AF_UNSPEC clears
+ * the peer/filter and never touches the association or queued datagrams. All
+ * failures leave the previous logical state and peer unchanged. */
+static int pxy_udp_connect(struct pxy_socket *obj,
+                           const struct sockaddr *addr, socklen_t len) {
+  struct sockaddr_in peer;
+  if (!addr) {
+    errno = EFAULT;
+    return -1;
+  }
+  /* Read the family only when the caller supplied its two bytes. */
+  if (len < (socklen_t)sizeof(sa_family_t)) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (addr->sa_family == AF_UNSPEC) {
+    pthread_mutex_lock(&obj->lock);
+    if (obj->state == PXY_SOCKET_CONNECTED) {
+      obj->state = PXY_SOCKET_DISCONNECTED;
+      obj->connected = 0;
+      memset(&obj->peer, 0, sizeof(obj->peer));
+    }
+    pthread_mutex_unlock(&obj->lock);
+    return 0;
+  }
+  if (addr->sa_family != AF_INET) {
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
+  if (len < (socklen_t)sizeof(struct sockaddr_in)) {
+    errno = EINVAL;
+    return -1;
+  }
+  memcpy(&peer, addr, sizeof(peer));
+  if (peer.sin_port == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  pthread_mutex_lock(&obj->lock);
+  obj->peer = peer;
+  obj->state = PXY_SOCKET_CONNECTED;
+  obj->connected = 1;
+  pthread_mutex_unlock(&obj->lock);
+  return 0;
+}
+
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
   pthread_once(&once, initialize);
+  struct pxy_fd_ref ref;
+  int pinned;
+  /* Identify a covered UDP descriptor from the shim table before the TCP
+   * branch: getsockopt() is not emulated yet, so an activated Unix
+   * SOCK_SEQPACKET endpoint would otherwise look like a non-stream socket. */
+  if (pxy_internal_depth == 0) {
+    pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      int udp_result = pxy_udp_connect(ref.obj, addr, len);
+      int udp_saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = udp_saved;
+      return udp_result;
+    }
+  }
   int type, flags, fdflags, received, result, saved;
   socklen_t size = sizeof(type);
   if (!addr || len < sizeof(struct sockaddr_in) || addr->sa_family != AF_INET ||
