@@ -964,6 +964,117 @@ func TestUDPAssociateCanceledDuringHandshake(t *testing.T) {
 	}
 }
 
+// TestUDPAssociateCanceledDuringDial cancels the context while the TCP dial to
+// the proxy is still in progress: the dial must stop at the cancellation
+// instead of running to ConnectTimeout, and the error must be recognizable as
+// context.Canceled. The unroutable RFC 1918 address blackholes the SYN so an
+// uncancelled dial would hang; environments that fail such dials immediately
+// (no blackhole route) skip instead of failing.
+func TestUDPAssociateCanceledDuringDial(t *testing.T) {
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{{Type: "socks5", Host: "10.255.255.1", Port: 1}}
+	c.ConnectTimeout = 30 * time.Second
+	c.ReadTimeout = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const cancelDelay = 150 * time.Millisecond
+	go func() {
+		time.Sleep(cancelDelay)
+		cancel()
+	}()
+	start := time.Now()
+	relay, err := UDPAssociate(ctx, c, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		relay.Control.Close()
+		t.Fatal("dial to a blackholed address succeeded")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("cancellation took %v, dial did not stop at the context", elapsed)
+	}
+	if !errors.Is(err, context.Canceled) {
+		if elapsed < cancelDelay {
+			t.Skipf("environment fails the dial before cancellation: %v", err)
+		}
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
+
+// TestUDPAssociateCanceledDuringReplyWait cancels the context while the client
+// waits for the UDP ASSOCIATE reply after successful authentication: the wait
+// must stop at the cancellation, the error must be context.Canceled rather
+// than the raw closed-connection I/O error produced by the AfterFunc close,
+// and the mock server must observe the control connection being closed
+// instead of hanging on its side.
+func TestUDPAssociateCanceledDuringReplyWait(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	requestSeen := make(chan struct{})
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		if err := readExpect(conn, []byte{5, 1, 0}); err != nil {
+			serverDone <- err
+			return
+		}
+		if err := writeAll(conn, []byte{5, 0}); err != nil {
+			serverDone <- err
+			return
+		}
+		if _, err := read(conn, 10); err != nil { // UDP ASSOCIATE request
+			serverDone <- err
+			return
+		}
+		close(requestSeen)
+		// The reply is never sent: the client must be interrupted by the
+		// context, and its close must reach the server as a read error.
+		if _, err := read(conn, 1); err == nil {
+			serverDone <- fmt.Errorf("control connection stayed open after cancellation")
+			return
+		}
+		serverDone <- nil
+	}()
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}}
+	c.ConnectTimeout = 5 * time.Second
+	c.ReadTimeout = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-requestSeen
+		cancel()
+	}()
+	start := time.Now()
+	relay, err := UDPAssociate(ctx, c, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		relay.Control.Close()
+		t.Fatal("reply wait ignored cancellation")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("cancellation took %v", elapsed)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	select {
+	case serverErr := <-serverDone:
+		if serverErr != nil {
+			t.Fatal(serverErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("mock SOCKS5 server did not observe the control close")
+	}
+}
+
 func TestUDPAssociateHandshakeUsesReadTimeout(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

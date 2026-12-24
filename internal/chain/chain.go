@@ -296,10 +296,25 @@ func udpRelayAddress(atyp byte, host, proxyHost string) (net.IP, error) {
 	}
 }
 
+// associateError replaces a handshake error with the context error when the
+// context finished first. Cancellation closes the control connection through
+// the context.AfterFunc hook, so the pending I/O only reports a generic
+// "use of closed network connection" error; the context error is the actual
+// cause and must stay recognizable to callers (errors.Is against
+// context.Canceled or context.DeadlineExceeded).
+func associateError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
 // UDPAssociate opens a SOCKS5 UDP ASSOCIATE session. Only one SOCKS5 proxy hop
 // can be used: standard UDP ASSOCIATE has no way to traverse HTTP, SOCKS4 or
 // additional TCP-tunnelled proxy hops. The relay address follows the no-DNS
-// policy in udpRelayAddress.
+// policy in udpRelayAddress. A context canceled before or during the dial and
+// handshake is reported as the context error itself; the handshake deadline is
+// governed by c.ReadTimeout and the dial by c.ConnectTimeout.
 func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*UDPRelay, error) {
 	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
 		return nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
@@ -323,17 +338,17 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 		}
 	}()
 	if err := conn.SetDeadline(time.Now().Add(c.ReadTimeout)); err != nil {
-		return nil, err
+		return nil, associateError(ctx, err)
 	}
 	if err := socks5Negotiate(conn, p); err != nil {
-		return nil, err
+		return nil, associateError(ctx, err)
 	}
 	if err := writeAll(conn, req); err != nil {
-		return nil, err
+		return nil, associateError(ctx, err)
 	}
 	reply, err := read(conn, 4)
 	if err != nil {
-		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE reply header: %w", err)
+		return nil, associateError(ctx, fmt.Errorf("SOCKS5 UDP ASSOCIATE reply header: %w", err))
 	}
 	if reply[0] != 5 {
 		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE reply has version %d, want 5", reply[0])
@@ -346,7 +361,7 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	}
 	host, relayPort, err := readSOCKS5Address(conn, reply[3])
 	if err != nil {
-		return nil, err
+		return nil, associateError(ctx, err)
 	}
 	if relayPort == 0 {
 		return nil, fmt.Errorf("SOCKS5 UDP relay has port zero")
@@ -356,7 +371,7 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 		return nil, err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, err
+		return nil, associateError(ctx, err)
 	}
 	stop()
 	if err := ctx.Err(); err != nil {
