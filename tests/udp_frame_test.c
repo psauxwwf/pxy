@@ -4005,6 +4005,16 @@ static int count_covered_slots(void) {
   return count;
 }
 
+static int count_closing_slots(void) {
+  int count = 0;
+  pthread_mutex_lock(&table.lock);
+  for (size_t fd = 0; fd < table.nfds; fd++)
+    if (table.fds[fd].state == PXY_SLOT_CLOSING)
+      count++;
+  pthread_mutex_unlock(&table.lock);
+  return count;
+}
+
 static size_t count_objects(void) {
   size_t objects;
   pthread_mutex_lock(&table.lock);
@@ -5521,6 +5531,146 @@ static void test_fork_multithreaded_no_deadlock(void) {
     CHECK(count_covered_slots() == slots_base);
     CHECK(count_objects() == objects_base);
   }
+}
+
+/* fork() racing an in-flight covered close: close() marks the slot CLOSING,
+ * closes the kernel fd without the table lock, and only then calls
+ * finish_close(). The atfork prepare handler must wait for that close to
+ * finish so the child never inherits a CLOSING slot or a kernel descriptor
+ * whose bookkeeping is still in flight. The close is paused inside the kernel
+ * close via a gated real_close while fork() runs; the delayed releaser lets
+ * fork() enter prepare with the close provably active (bounded by alarm). */
+static int (*test_gated_libc_close)(int);
+static atomic_int test_gated_close_entered;
+static atomic_int test_gated_close_release;
+static atomic_int test_gated_close_active;
+
+static int test_gated_close(int fd) {
+  if (atomic_load(&test_gated_close_active)) {
+    struct timespec pause = {0, 1000000L};
+    atomic_store(&test_gated_close_entered, 1);
+    while (!atomic_load(&test_gated_close_release)) {
+      if (nanosleep(&pause, &pause) != 0 && errno != EINTR)
+        break;
+    }
+  }
+  return test_gated_libc_close(fd);
+}
+
+struct gated_close_arg {
+  int fd;
+  int result;
+};
+
+static void *gated_close_worker(void *arg) {
+  struct gated_close_arg *work = arg;
+  work->result = close(work->fd);
+  return NULL;
+}
+
+static void *gated_close_releaser(void *arg) {
+  (void)arg;
+  struct timespec delay = {0, 150000000L};
+  while (nanosleep(&delay, &delay) != 0 && errno == EINTR)
+    ;
+  atomic_store(&test_gated_close_release, 1);
+  return NULL;
+}
+
+static void test_fork_race_in_flight_close(void) {
+  int sv[2], dupfd, reservation;
+  struct sockaddr_in local;
+  struct pxy_socket *obj;
+  struct gated_close_arg work = {-1, -1};
+  pthread_t closer, releaser;
+  int status;
+  struct stat st;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  /* Give the shared object a hidden reservation fd so the child's inherited
+   * close must release both the object and its reservation socket. */
+  make_addr(&local, "127.0.0.1", 0);
+  CHECK(bind(sv[1], (struct sockaddr *)&local, sizeof(local)) == 0);
+  reservation = obj->reservation_fd;
+  CHECK(reservation >= 0);
+  dupfd = dup(sv[1]);
+  CHECK(dupfd >= 0);
+  CHECK(count_covered_slots() == slots_base + 2);
+
+  test_gated_libc_close = real_close;
+  atomic_store(&test_gated_close_entered, 0);
+  atomic_store(&test_gated_close_release, 0);
+  atomic_store(&test_gated_close_active, 1);
+  real_close = test_gated_close;
+
+  work.fd = dupfd;
+  CHECK(pthread_create(&closer, NULL, gated_close_worker, &work) == 0);
+  struct timespec pause = {0, 1000000L};
+  while (!atomic_load(&test_gated_close_entered))
+    if (nanosleep(&pause, &pause) != 0 && errno != EINTR)
+      break;
+
+  /* The close hooks must show one active close and a CLOSING slot now. */
+  pthread_mutex_lock(&table.lock);
+  CHECK(table.active_closes > 0);
+  CHECK(table.fds[dupfd].state == PXY_SLOT_CLOSING);
+  pthread_mutex_unlock(&table.lock);
+
+  CHECK(pthread_create(&releaser, NULL, gated_close_releaser, NULL) == 0);
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30);
+    /* In the child the releaser thread does not exist: unblock the gated
+     * wrapper before any covered close goes through it. */
+    atomic_store(&test_gated_close_release, 1);
+    atomic_store(&test_gated_close_active, 0);
+    /* fork() waited for the in-flight close, so the slot is EMPTY and the
+     * kernel descriptor is already closed, never inherited as CLOSING. */
+    CHECK_CHILD(count_closing_slots() == 0);
+    CHECK_CHILD(count_covered_slots() == 1);
+    CHECK_CHILD(count_objects() == 1);
+    CHECK_CHILD(slot_snapshot(dupfd).state == PXY_SLOT_EMPTY);
+    errno = 0;
+    CHECK_CHILD(fstat(dupfd, &st) == -1 && errno == EBADF);
+    /* The inherited covered fd closes normally with no reservation or
+     * slot/object state leaked. */
+    CHECK_CHILD(fstat(reservation, &st) == 0);
+    CHECK_CHILD(close(sv[1]) == 0);
+    CHECK_CHILD(slot_snapshot(sv[1]).state == PXY_SLOT_EMPTY);
+    CHECK_CHILD(count_covered_slots() == 0);
+    CHECK_CHILD(count_objects() == 0);
+    errno = 0;
+    CHECK_CHILD(fstat(reservation, &st) == -1 && errno == EBADF);
+    CHECK_CHILD(real_close(sv[0]) == 0);
+    _exit(42);
+  }
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  CHECK(pthread_join(closer, NULL) == 0);
+  CHECK(pthread_join(releaser, NULL) == 0);
+  CHECK(work.result == 0);
+  real_close = test_gated_libc_close;
+  atomic_store(&test_gated_close_active, 0);
+
+  /* Parent copy: the in-flight close completed on dupfd only; the inherited
+   * original still holds the object and reservation until closed normally. */
+  CHECK(slot_snapshot(dupfd).state == PXY_SLOT_EMPTY);
+  CHECK(count_covered_slots() == slots_base + 1);
+  CHECK(count_objects() == objects_base + 1);
+  CHECK(close(sv[1]) == 0);
+  CHECK(slot_snapshot(sv[1]).state == PXY_SLOT_EMPTY);
+  errno = 0;
+  CHECK(fstat(reservation, &st) == -1 && errno == EBADF);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+  CHECK(real_close(sv[0]) == 0);
 }
 
 /* ---- Stage 12.7: exec() with and without FD_CLOEXEC ----
@@ -7099,6 +7249,7 @@ int main(int argc, char **argv) {
   test_concurrent_close_send_reuse();
   test_fork_child_state_and_independence();
   test_fork_multithreaded_no_deadlock();
+  test_fork_race_in_flight_close();
   test_exec_keeps_uncovered_fd();
   test_exec_closes_cloexec_fd();
   test_synthetic_dns_connected_filter();

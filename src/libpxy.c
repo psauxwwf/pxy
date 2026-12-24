@@ -187,6 +187,8 @@ struct pxy_fd_ref {
 
 struct pxy_table {
   pthread_mutex_t lock;
+  pthread_cond_t close_cond;   /* broadcast when active_closes reaches 0 */
+  unsigned int active_closes;  /* covered close calls between begin and finish */
   struct pxy_fd_entry *fds;
   size_t nfds;
   struct pxy_socket **objects; /* registry sorted by object id for atfork */
@@ -202,7 +204,9 @@ struct pxy_table {
 #define PXY_INTERNAL_UNUSED
 #endif
 
-static struct pxy_table table = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static struct pxy_table table = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .close_cond = PTHREAD_COND_INITIALIZER};
 static _Thread_local unsigned int pxy_internal_depth;
 
 static void pxy_state_init(void);
@@ -225,10 +229,12 @@ static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref)
     PXY_INTERNAL_UNUSED;
 static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
 /* Begin/finish-close serialization (Stage 3.5/10.7/12.5): begin marks a
- * covered slot CLOSING under table.lock (1 = claimed, 0 = nothing live to
- * close, -1 = a close is already in flight and the caller must fail EBADF),
- * the kernel close runs without the table lock, and finish drops the slot
- * and releases the object reference exactly once. */
+ * covered slot CLOSING under table.lock and counts the in-flight close
+ * (1 = claimed, 0 = nothing live to close, -1 = a close is already in flight
+ * and the caller must fail EBADF), the kernel close runs without the table
+ * lock, and finish drops the slot, releases the object reference exactly once
+ * and decrements the active close count (waking fork's atfork prepare, which
+ * waits for no CLOSING slot to be inherited). */
 static int pxy_table_begin_close(int fd, uint32_t expected_generation,
                                  uint32_t *generation) PXY_INTERNAL_UNUSED;
 static int pxy_table_finish_close(int fd, uint32_t generation)
@@ -747,10 +753,21 @@ static int pxy_table_begin_close(int fd, uint32_t expected_generation,
     return 0;
   }
   slot->state = PXY_SLOT_CLOSING;
+  table.active_closes++;
   if (generation)
     *generation = slot->generation;
   pthread_mutex_unlock(&table.lock);
   return 1;
+}
+
+/* Complete one close claim and wake a fork waiting for the slot to settle.
+ * Called under table.lock on every path after a successful begin_close. */
+static void pxy_table_end_close_locked(void) {
+  if (table.active_closes == 0)
+    return;
+  table.active_closes--;
+  if (table.active_closes == 0)
+    pthread_cond_broadcast(&table.close_cond);
 }
 
 static int pxy_table_finish_close(int fd, uint32_t generation) {
@@ -762,6 +779,7 @@ static int pxy_table_finish_close(int fd, uint32_t generation) {
     return 0;
   pthread_mutex_lock(&table.lock);
   if ((size_t)fd >= table.nfds) {
+    pxy_table_end_close_locked();
     pthread_mutex_unlock(&table.lock);
     errno = saved;
     return 0;
@@ -769,6 +787,7 @@ static int pxy_table_finish_close(int fd, uint32_t generation) {
   slot = &table.fds[fd];
   if (slot->state != PXY_SLOT_CLOSING || slot->fd != fd ||
       slot->generation != generation) {
+    pxy_table_end_close_locked();
     pthread_mutex_unlock(&table.lock);
     errno = saved;
     return 0;
@@ -783,6 +802,7 @@ static int pxy_table_finish_close(int fd, uint32_t generation) {
   /* Keep the old nonzero generation; the next install gets a fresh one. */
   if (obj)
     free_obj = pxy_object_unref_locked(obj);
+  pxy_table_end_close_locked();
   pthread_mutex_unlock(&table.lock);
   if (free_obj)
     pxy_socket_free(obj);
@@ -792,6 +812,12 @@ static int pxy_table_finish_close(int fd, uint32_t generation) {
 
 static void pxy_fork_prepare(void) {
   pthread_mutex_lock(&table.lock);
+  /* A fork must never snapshot a CLOSING slot: the kernel close and slot
+   * cleanup happen without the table lock, so wait for every in-flight
+   * covered close to finish before taking the object locks. The cond wait
+   * drops table.lock while waiting, so closing threads can complete. */
+  while (table.active_closes > 0)
+    pthread_cond_wait(&table.close_cond, &table.lock);
   for (size_t i = 0; i < table.nobjects; i++)
     pthread_mutex_lock(&table.objects[i]->lock);
 }
@@ -815,6 +841,8 @@ static void pxy_fork_child(void) {
     }
   }
   (void)pthread_mutex_init(&table.lock, NULL);
+  (void)pthread_cond_init(&table.close_cond, NULL);
+  table.active_closes = 0;
   pxy_internal_depth = 0;
 }
 
