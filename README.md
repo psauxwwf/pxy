@@ -1,7 +1,8 @@
 # pxy — Go broker / thin C shim
 
-Run dynamically linked TCP clients through SOCKS4a, SOCKS5, HTTP CONNECT or raw
-proxy chains without modifying the application.
+Run dynamically linked TCP and UDP clients through SOCKS4a, SOCKS5, HTTP
+CONNECT or raw proxy chains without modifying the application. UDP datagrams
+are proxied through a single SOCKS5 `UDP ASSOCIATE` hop.
 
 The launcher, configuration parser, proxy protocols, chain selection and DNS
 mapping are implemented in Go. Only libc interception and socket handoff remain
@@ -305,8 +306,8 @@ bin/pxy -q -f pxy.yaml nc -u 1.1.1.1 53
 
 The implemented MVP covers outgoing IPv4 `SOCK_DGRAM` through that one
 `UDP ASSOCIATE` hop — connected and unconnected datagrams, including sockets
-that `bind()` first and send later. IPv6 UDP, UDP over multi-hop or non-SOCKS5
-chains and bind-only receive sockets are outside it;
+that `bind()` a local port first and send later. IPv6 UDP, UDP over
+multi-hop or non-SOCKS5 chains, and bind-only receive sockets are outside it;
 [`docs/udp-design.md`](docs/udp-design.md) records the exact scope, exceptions
 and error behavior.
 
@@ -390,10 +391,11 @@ Traced descendants can keep the tracer/log active after the initial target exits
   intercepted resolver APIs and the IPv4 UDP operations described in this
   document. Raw sockets, direct syscalls, unhooked resolver APIs and IPv6
   connections are not proxied; IPv6 `connect` calls pass through unchanged.
-- **UDP MVP scope:** outgoing IPv4 `SOCK_DGRAM` through a single SOCKS5 proxy.
-  A socket that only calls `bind()` and waits for incoming datagrams without
-  any outgoing `connect()`/send is not supported; a socket that binds and then
-  later sends (and receives replies) is supported. IPv6 UDP and non-SOCKS5
+- **UDP MVP scope:** outgoing IPv4 `SOCK_DGRAM` datagrams through a single
+  SOCKS5 proxy; the per-call coverage, supported modes and error behavior are
+  enumerated in **UDP coverage and errors** below. `bind()` reserves a local
+  port and feeds `getsockname()`, but bind-only receive sockets — ones that
+  never send — get no relay and receive nothing. IPv6 UDP and non-SOCKS5
   chains remain outside the MVP. See [`docs/udp-design.md`](docs/udp-design.md).
 - Statically linked applications and binaries bypassing libc networking do not
   become proxied. The Go launcher being static does not change this restriction.
@@ -414,6 +416,66 @@ Traced descendants can keep the tracer/log active after the initial target exits
   Debian 10–14 baselines), but a shim built for a newer glibc will not load on
   an older one. Non-glibc systems such as musl are not supported by `setup`.
   This rewrite intentionally targets Linux only.
+
+### UDP coverage and errors
+
+A covered UDP socket is one created through the shim as `AF_INET`/`SOCK_DGRAM`
+with protocol `0` or `IPPROTO_UDP`. Activation replaces the descriptor with a
+Unix `SOCK_SEQPACKET` endpoint, so every covered call is classified in the shim:
+
+| Call | Behavior on a covered descriptor |
+| --- | --- |
+| `socket` | Early activation through the broker; fails closed with no native UDP fd when the broker is unavailable (`ECONNREFUSED`, `ENOENT`, `ECONNRESET`, `EPROTO`). |
+| `connect` | Local state change only: IPv4 commits or replaces the default peer (`EINVAL` for port 0), `AF_UNSPEC` disconnects, non-IPv4 fails `EAFNOSUPPORT`. No broker RPC, so proxy/relay problems surface on datagrams, not here. |
+| `send`, `sendto`, `sendmsg` | One framed datagram to the endpoint; `EDESTADDRREQ` without a committed peer, `EMSGSIZE` above 65 507 payload bytes (per-route SOCKS5 limits are smaller and enforced asynchronously), `EAGAIN` on a full nonblocking queue. |
+| `recv`, `recvfrom`, `recvmsg` | Frame decoding and source mapping; connected sockets admit only datagrams whose mapped source matches the committed peer address and port. |
+| `read`, `write`, `readv`, `writev` | Emulated as the calls above on covered fds; other descriptors untouched. |
+| `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD*)` | Copies share one socket object, state and endpoint; `FD_CLOEXEC` follows Linux. |
+| `close` | Drops one reference; the association ends with the last copy. |
+| `getsockname`, `getpeername` | Answered from shim state, never from the endpoint: `getsockname` reports the recorded `bind()` address — `0.0.0.0:0` before any bind or automatic bind, the bound or kernel-chosen port afterwards — and `getpeername` fails `ENOTCONN` while unconnected. |
+| `getsockopt`, `setsockopt` | Emulated `SO_TYPE`/`SO_DOMAIN`/`SO_PROTOCOL`/`SO_ERROR`, `SO_RCVTIMEO`/`SO_SNDTIMEO` (applied to the endpoint) and `SO_SNDBUF`/`SO_RCVBUF` (delegated to the endpoint); `SO_REUSEADDR`/`SO_REUSEPORT`/`SO_BROADCAST` are recorded in shadow state and applied by `bind()` to its hidden reservation socket. Unlisted options, including all `IP_*` and multicast ones, fail with `ENOPROTOOPT`. |
+| `poll`, `select`, `epoll` | Not intercepted: readiness is the kernel readiness of the endpoint; broker/relay failures surface only as endpoint EOF/HUP. |
+| `bind` | Local only, no broker RPC: argument checks (`EFAULT`, `EINVAL`, `EAFNOSUPPORT`), `EINVAL` on any recorded bind including after connect and disconnect (a documented deviation), kernel `EADDRINUSE`/`EADDRNOTAVAIL` from a hidden reservation socket that holds the port until the last descriptor closes and carries the shadowed reuse options. `INADDR_ANY` stays `0.0.0.0`; a zero port reports the kernel-chosen port. Bind-only receive sockets get no relay. |
+| `ioctl` | Not intercepted: `FIONREAD` counts frame bytes including 8-byte IPC headers, not the next datagram's payload length. |
+| `sendmmsg`, `recvmmsg`, `splice`, `sendfile` | Explicit `ENOSYS` on a covered descriptor (either one for `splice`/`sendfile`); other descriptors keep the native calls. |
+| `shutdown` | Always `EOPNOTSUPP`; peer, filter and association stay unchanged. |
+
+Supported modes: connected and unconnected datagrams, explicit per-datagram
+`sendto`/`sendmsg` destinations on connected sockets, `SOCK_NONBLOCK`/
+`O_NONBLOCK` and `MSG_DONTWAIT` (both return `EAGAIN` when nothing is queued),
+`MSG_PEEK` and `MSG_TRUNC` with Linux conventions, `MSG_NOSIGNAL` on sends,
+zero-length datagrams, descriptor sharing across `dup` and `fork` (threads
+share the shim safely; each process keeps its own logical state), and
+`bind()` with a later `connect()` or send — the first connect or destination
+send on an unbound socket automatically records `0.0.0.0` with an ephemeral
+port, and a bound socket reports its reservation through `getsockname()`.
+Unsupported
+send/receive flags and `msg_control` ancillary data fail with `EOPNOTSUPP`; no
+cmsgs are ever produced. After `exec` the shim state is lost: a covered
+descriptor kept open without `FD_CLOEXEC` is an unrecognized Unix endpoint
+whose reads return raw framed records, so UDP sockets must be recreated in the
+executed image.
+
+Error behavior is fail-closed with no direct fallback. A successful send means
+only that the frame was queued toward the broker, not delivered: routing, relay
+and delivery failures after that point are datagram losses logged by the broker
+(unless `--quiet`), and receive windows simply see no data (`EAGAIN` when
+nonblocking). A dead broker, a lost SOCKS5 control connection or broker
+shutdown tears the association down without recovery: receives return
+`ECONNRESET`, later sends fail with `EPIPE`/`ECONNRESET`, and no datagram is
+ever rerouted directly. An unsupported UDP configuration (`http`, `socks4`,
+`raw`, or more than one proxy) is an explicit error instead of a fallback; an
+unconnected socket discovers it only when its first proxied datagram is
+dropped.
+
+Outside the MVP: IPv6 UDP (such sockets are created natively and pass through
+unproxied), multi-hop and non-SOCKS5 chains, receiving on a bound local port
+(bind-only receive sockets get a local reservation but no relay),
+`sendmmsg`/`recvmmsg`,
+`splice`/`sendfile`/`shutdown`, ancillary data (`IP_PKTINFO`,
+`IP_RECVORIGDSTADDR`, timestamps), statically linked binaries, `io_uring` and
+direct syscalls, and sockets inherited already open or passed between
+processes.
 
 ## Tests
 
