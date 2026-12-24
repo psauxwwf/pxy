@@ -49,7 +49,7 @@ proxies:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Mode != "strict" || !c.ProxyDNS || !c.Quiet ||
+	if c.Mode != "strict" || c.ChainLen != 2 || !c.ProxyDNS || !c.Quiet ||
 		c.RemoteSubnet != netip.MustParsePrefix("198.18.0.0/15") ||
 		c.ConnectTimeout != 1234*time.Millisecond || c.ReadTimeout != 4567*time.Millisecond ||
 		len(c.Proxies) != 4 || c.Proxies[0].Password != "p# : word" {
@@ -137,7 +137,7 @@ func TestDefaults(t *testing.T) {
 	}
 	d := Defaults()
 	if c.Mode != d.Mode || c.ChainLen != d.ChainLen || c.RemoteSubnet != d.RemoteSubnet ||
-		c.ReadTimeout != d.ReadTimeout || c.ConnectTimeout != d.ConnectTimeout || c.ProxyDNS || c.Quiet {
+		c.ReadTimeout != d.ReadTimeout || c.ConnectTimeout != d.ConnectTimeout || c.ProxyDNS || !c.DNSOverTCP || !d.DNSOverTCP || c.Quiet {
 		t.Fatalf("defaults were not preserved: %+v", c)
 	}
 	if c.RemoteSubnet != netip.MustParsePrefix("198.18.0.0/15") {
@@ -178,20 +178,28 @@ func TestRemoteSubnet(t *testing.T) {
 
 func TestDNSOverTCP(t *testing.T) {
 	defaults, err := Parse(strings.NewReader(minimalYAML))
-	if err != nil || defaults.DNSOverTCP {
-		t.Fatalf("default DNS-over-TCP = %t, %v; want false", defaults.DNSOverTCP, err)
+	if err != nil || !defaults.DNSOverTCP {
+		t.Fatalf("default DNS-over-TCP = %t, %v; want true", defaults.DNSOverTCP, err)
 	}
-	c, err := Parse(strings.NewReader("dns: {proxy: true, tcp: true}\n" + minimalYAML))
-	if err != nil || !c.DNSOverTCP || !c.ProxyDNS {
-		t.Fatalf("dns.tcp config = %+v, %v; want proxy and tcp enabled", c, err)
+	c, err := Parse(strings.NewReader("dns: {proxy: true, tcp: false}\n" + minimalYAML))
+	if err != nil || c.DNSOverTCP || !c.ProxyDNS {
+		t.Fatalf("dns.tcp disabled config = %+v, %v; want proxy enabled and tcp disabled", c, err)
 	}
-	data, err := json.Marshal(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var brokerConfig Config
-	if err := json.Unmarshal(data, &brokerConfig); err != nil || !brokerConfig.DNSOverTCP {
-		t.Fatalf("DNS-over-TCP lost during broker serialization: %+v, %v", brokerConfig, err)
+	for _, tc := range []struct {
+		name string
+		c    Config
+		want bool
+	}{{"default", defaults, true}, {"disabled", c, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var brokerConfig Config
+			if err := json.Unmarshal(data, &brokerConfig); err != nil || brokerConfig.DNSOverTCP != tc.want {
+				t.Fatalf("dns.tcp serialization: got %t want %t: %+v, %v", brokerConfig.DNSOverTCP, tc.want, brokerConfig, err)
+			}
+		})
 	}
 }
 
@@ -269,6 +277,8 @@ func TestInvalidFields(t *testing.T) {
 		"dnat: [{from: 1.1.1.1, to: '2.2.2.2:65536'}]",
 		"dnat: [{from: 1.1.1.1, to: 2.2.2.2, typo: 1}]",
 		"chain: {mode: random, length: 2}",
+		"chain: {mode: strict, length: 2}",
+		"chain: {mode: dynamic, length: 2}",
 	} {
 		t.Run(text, func(t *testing.T) {
 			if _, err := Parse(strings.NewReader(text + "\n" + minimalYAML)); err == nil {

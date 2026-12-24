@@ -242,6 +242,7 @@ func TestUDPRelayEarlySetupFailureLeavesNoSockets(t *testing.T) {
 			c := config.Defaults()
 			c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: port}}
 			c.ConnectTimeout, c.ReadTimeout = time.Second, time.Second
+			c.DNSOverTCP = false
 			if scenario == "unsupported-proxy" {
 				c.Proxies[0].Type = "http"
 			}
@@ -366,6 +367,7 @@ func udpLifecycleShutdownDuringHandshake(t *testing.T, shutdown string) {
 	c := config.Defaults()
 	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: proxy.Addr().(*net.TCPAddr).Port}}
 	c.ConnectTimeout, c.ReadTimeout = time.Second, 10*time.Second
+	c.DNSOverTCP = false
 	s := New(c, nil)
 	addr := &net.UnixAddr{Name: filepath.Join(t.TempDir(), "broker.sock"), Net: "unix"}
 	listener, err := net.ListenUnix("unix", addr)

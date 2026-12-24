@@ -321,6 +321,7 @@ func TestDialDynamicRetriesLastHopHandshake(t *testing.T) {
 			targetHost, targetPort := targetSrv.hostPort()
 
 			c := dialTestConfig(working, broken)
+			c.ChainLen = 2
 			conn, err := Dial(context.Background(), c, targetHost, targetPort)
 			if err != nil {
 				t.Fatalf("Dial through dynamic chain: %v", err)
@@ -336,4 +337,107 @@ func TestDialDynamicRetriesLastHopHandshake(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDialStrictRespectsChainLen(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		length  int
+		wantHit [3]int32
+	}{
+		{"length-1", 1, [3]int32{1, 0, 0}},
+		{"length-2", 2, [3]int32{1, 1, 0}},
+		{"length-3", 3, [3]int32{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetSrv := startTCPServer(t, handleEcho)
+			servers := []*tcpTestServer{
+				startTCPServer(t, handleForwardSocks5),
+				startTCPServer(t, handleForwardSocks5),
+				startTCPServer(t, handleForwardSocks5),
+			}
+			proxies := make([]config.Proxy, len(servers))
+			for i, srv := range servers {
+				host, port := srv.hostPort()
+				proxies[i] = config.Proxy{Type: "socks5", Host: host, Port: port}
+			}
+			targetHost, targetPort := targetSrv.hostPort()
+			c := dialTestConfig(proxies...)
+			c.Mode = "strict"
+			c.ChainLen = tc.length
+
+			conn, err := Dial(context.Background(), c, targetHost, targetPort)
+			if err != nil {
+				t.Fatalf("Dial through strict chain: %v", err)
+			}
+			defer conn.Close()
+			assertConnEcho(t, conn)
+			for i, srv := range servers {
+				if got := srv.count.Load(); got != tc.wantHit[i] {
+					t.Fatalf("proxy %d connections = %d, want %d", i, got, tc.wantHit[i])
+				}
+			}
+		})
+	}
+}
+
+func TestDialDynamicRespectsChainLenAndReplenishes(t *testing.T) {
+	t.Run("initial chain", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		servers := []*tcpTestServer{
+			startTCPServer(t, handleForwardSocks5),
+			startTCPServer(t, handleForwardSocks5),
+			startTCPServer(t, handleForwardSocks5),
+		}
+		proxies := make([]config.Proxy, len(servers))
+		for i, srv := range servers {
+			host, port := srv.hostPort()
+			proxies[i] = config.Proxy{Type: "socks5", Host: host, Port: port}
+		}
+		targetHost, targetPort := targetSrv.hostPort()
+		c := dialTestConfig(proxies...)
+		c.Mode = "dynamic"
+		c.ChainLen = 2
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatalf("Dial through dynamic chain: %v", err)
+		}
+		defer conn.Close()
+		assertConnEcho(t, conn)
+		for i, want := range []int32{1, 1, 0} {
+			if got := servers[i].count.Load(); got != want {
+				t.Fatalf("proxy %d connections = %d, want %d", i, got, want)
+			}
+		}
+	})
+
+	t.Run("replenishes failed hop", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		first := startTCPServer(t, handleForwardSocks5)
+		broken := startTCPServer(t, handleBrokenSocks5Handshake)
+		last := startTCPServer(t, handleForwardSocks5)
+		servers := []*tcpTestServer{first, broken, last}
+		proxies := make([]config.Proxy, len(servers))
+		for i, srv := range servers {
+			host, port := srv.hostPort()
+			proxies[i] = config.Proxy{Type: "socks5", Host: host, Port: port}
+		}
+		targetHost, targetPort := targetSrv.hostPort()
+		c := dialTestConfig(proxies...)
+		c.Mode = "dynamic"
+		c.ChainLen = 2
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatalf("Dial through dynamic chain after failed hop: %v", err)
+		}
+		defer conn.Close()
+		assertConnEcho(t, conn)
+		for i, want := range []int32{2, 1, 1} {
+			if got := servers[i].count.Load(); got != want {
+				t.Fatalf("proxy %d connections = %d, want %d", i, got, want)
+			}
+		}
+	})
 }

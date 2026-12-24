@@ -14,10 +14,10 @@ import (
 const udpDNSPort = 53
 
 // dnsOverTCP reports whether proxied UDP datagrams to port should travel as
-// DNS-over-TCP over an ordinary CONNECT chain connection. A single SOCKS5 hop
-// keeps using UDP ASSOCIATE unless dns.tcp explicitly requests the TCP
-// exception; chains that cannot use UDP ASSOCIATE (HTTP, SOCKS4, raw or
-// multiple hops) use DNS-over-TCP for port 53 automatically.
+// DNS-over-TCP over an ordinary CONNECT chain connection. It is enabled by
+// default; dns.tcp: false makes a single SOCKS5 hop use UDP ASSOCIATE instead,
+// while chains that cannot use UDP ASSOCIATE (HTTP, SOCKS4, raw or multiple
+// hops) still use DNS-over-TCP for port 53.
 func (s *Server) dnsOverTCP(port int) bool {
 	if port != udpDNSPort {
 		return false

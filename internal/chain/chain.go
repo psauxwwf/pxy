@@ -415,13 +415,22 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 }
 
 // Dial retries only failed proxy hops, never a rejected final destination.
-// Each attempt gets a new socket, so a failed tunnel cannot contaminate retries.
+// ChainLen limits every attempt to that many hops: strict uses the first
+// ChainLen proxies in order, dynamic uses up to ChainLen available proxies and
+// replenishes from the remaining list after dropping a failed hop, and random
+// picks ChainLen distinct proxies. Each attempt gets a new socket, so a failed
+// tunnel cannot contaminate retries.
 func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn, error) {
 	candidates := append([]config.Proxy(nil), c.Proxies...)
 	var lastErr error
 	for len(candidates) > 0 {
-		path := candidates
-		if c.Mode == "random" {
+		var path []config.Proxy
+		switch c.Mode {
+		case "strict":
+			path = candidates[:min(c.ChainLen, len(candidates))]
+		case "dynamic":
+			path = candidates[:min(c.ChainLen, len(candidates))]
+		case "random":
 			if len(candidates) < c.ChainLen {
 				break
 			}
@@ -430,6 +439,8 @@ func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn
 			for i := range path {
 				path[i] = candidates[order[i]]
 			}
+		default:
+			return nil, fmt.Errorf("unknown chain mode %q", c.Mode)
 		}
 		conn, failed, err := attempt(ctx, c, path, host, port)
 		if err == nil {

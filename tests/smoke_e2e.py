@@ -160,9 +160,11 @@ def yaml_string(value):
     return json.dumps(value, ensure_ascii=True)
 
 
-def live_config(host, port, user, password, dns_tcp=False):
+def live_config(host, port, user, password, dns_tcp=None):
     dns = "dns: {proxy: true, remote_subnet: 198.18.0.0/15"
-    if dns_tcp:
+    if dns_tcp is False:
+        dns += ", tcp: false"
+    elif dns_tcp is True:
         dns += ", tcp: true"
     dns += "}"
     lines = [
@@ -224,15 +226,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pxy-smoke-e2e-") as temp:
         config = Path(temp) / "pxy.yaml"
         config.write_text(
-            live_config(proxy_host, proxy_port, proxy_user, proxy_password),
+            live_config(
+                proxy_host, proxy_port, proxy_user, proxy_password, dns_tcp=False
+            ),
             encoding="utf-8",
         )
 
         dns_tcp_config = Path(temp) / "dns-tcp.yaml"
         dns_tcp_config.write_text(
-            live_config(
-                proxy_host, proxy_port, proxy_user, proxy_password, dns_tcp=True
-            ),
+            live_config(proxy_host, proxy_port, proxy_user, proxy_password),
             encoding="utf-8",
         )
 
@@ -395,8 +397,9 @@ def main():
             flush=True,
         )
 
-        # Real UDP through SOCKS5 UDP ASSOCIATE, covering connected and
-        # unconnected sockets, literal destinations and remote hostnames.
+        # Real UDP through SOCKS5 UDP ASSOCIATE (dns.tcp: false), covering
+        # connected and unconnected sockets, literal destinations and remote
+        # hostnames.
         # ns1.cloudflare.com is IPv4-only and serves DNS for cloudflare.com.
         udp_cases = [
             (
@@ -496,9 +499,9 @@ def main():
                 flush=True,
             )
 
-        # Forced DNS-over-TCP through the single SOCKS5 proxy: port 53
-        # datagrams use ordinary TCP CONNECT tunnels with 2-byte length
-        # framing rather than UDP ASSOCIATE.
+        # Default DNS-over-TCP through the single SOCKS5 proxy: with dns.tcp
+        # omitted (standard true), port 53 datagrams use ordinary TCP CONNECT
+        # tunnels with 2-byte length framing rather than UDP ASSOCIATE.
         dns_tcp_cases = [
             (
                 "DNS-over-TCP connected hostname via synthetic DNS",

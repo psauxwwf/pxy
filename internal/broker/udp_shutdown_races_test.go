@@ -192,6 +192,7 @@ func TestUDPShutdownDuringLazyRelayHandshake(t *testing.T) {
 			c := config.Defaults()
 			c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: proxy.Addr().(*net.TCPAddr).Port}}
 			c.ConnectTimeout, c.ReadTimeout = time.Second, 10*time.Second
+			c.DNSOverTCP = false
 			s := New(c, nil)
 			listener := serveShutdownListener(t)
 			ctx, cancel := context.WithCancel(context.Background())

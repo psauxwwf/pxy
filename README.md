@@ -161,7 +161,7 @@ chain:
   length: 1
 dns:
   proxy: true
-  # tcp: true
+  tcp: true
   remote_subnet: 198.18.0.0/15
 timeouts:
   connect: 8s
@@ -191,9 +191,9 @@ dnat:
 | Setting | Default / allowed values |
 | --- | --- |
 | `chain.mode` | `dynamic`; also `strict` or `random` |
-| `chain.length` | `1`; positive, used by random chains |
+| `chain.length` | `1`; positive, at most the number of proxies; number of proxy hops in each chain attempt for all modes |
 | `dns.proxy` | `false` |
-| `dns.tcp` | `false`; send proxied UDP port 53 datagrams as DNS-over-TCP even through a single SOCKS5 proxy (automatic for chains without `UDP ASSOCIATE`) |
+| `dns.tcp` | `true`; send proxied UDP port 53 datagrams as DNS-over-TCP through any chain; `false` keeps `UDP ASSOCIATE` for a single SOCKS5 proxy (chains without `UDP ASSOCIATE` still use DNS-over-TCP) |
 | `dns.remote_subnet` | `198.18.0.0/15`; IPv4 CIDR network, or legacy integer 0–255 meaning `N.0.0.0/8` |
 | `timeouts.connect` | `10s`; duration greater than zero, at most `1h` |
 | `timeouts.read` | `4s`; duration greater than zero, at most `1h` |
@@ -229,9 +229,12 @@ The URL requires a numeric IPv4 host and explicit port, and must not include a
 path, query or fragment. Percent-encode special characters in username and
 password (for example, `@` as `%40` and `:` as `%3A`).
 
-Dynamic chains skip failed proxy hops and restart with a new connection. Strict
-chains require every configured proxy. Random chains choose distinct proxies up
-to `chain.length`. A rejected final destination is never retried directly.
+`chain.length` limits the number of proxy hops in every chain attempt. Strict
+chains use the first `chain.length` proxies in configured order and require
+every selected hop. Dynamic chains use up to `chain.length` available proxies
+through the preceding hops, skip a failed hop, and replenish from the remaining
+list on retry. Random chains choose `chain.length` distinct proxies at random.
+A rejected final destination is never retried directly.
 
 Configuration precedence:
 
@@ -307,10 +310,11 @@ with an explicit error instead of a direct fallback.
 
 Proxied UDP to port 53 is a DNS-only exception: each application datagram is
 sent as DNS-over-TCP (2-byte big-endian length framing) over an ordinary TCP
-`CONNECT` through the chain, not as general UDP-over-TCP. Chains that cannot
-use `UDP ASSOCIATE` (`http`, `socks4`, `raw`, or multiple hops) automatically
-use this path for port 53; a single SOCKS5 proxy keeps normal `UDP ASSOCIATE`
-unless `dns.tcp: true` forces DNS-over-TCP.
+`CONNECT` through the chain, not as general UDP-over-TCP. This is the default
+(`dns.tcp: true`) for every chain configuration, including a single SOCKS5
+proxy; `dns.tcp: false` keeps normal `UDP ASSOCIATE` for a single SOCKS5 proxy,
+while chains that cannot use `UDP ASSOCIATE` (`http`, `socks4`, `raw`, or
+multiple hops) still use DNS-over-TCP for port 53.
 
 The minimal single-SOCKS5 configuration for TCP and UDP:
 
@@ -323,11 +327,12 @@ proxies:
     # password: "secret with spaces or # characters"
 ```
 
-To force DNS-over-TCP for port 53 through that same single SOCKS5 proxy:
+DNS-over-TCP for port 53 is the default. To keep port 53 on SOCKS5
+`UDP ASSOCIATE` for that same single SOCKS5 proxy:
 
 ```yaml
 dns:
-  tcp: true
+  tcp: false
 proxies:
   - type: socks5
     host: 127.0.0.1
@@ -392,9 +397,10 @@ freely within one association.
 - **DNS-over-TCP exception.** A proxied datagram whose effective destination
   port is 53 is sent as one DNS-over-TCP exchange (2-byte big-endian length
   prefix) over an ordinary TCP `CONNECT` through the chain. This applies
-  automatically when the chain cannot use `UDP ASSOCIATE` (`http`, `socks4`,
-  `raw`, or multiple hops), and can be forced for a single SOCKS5 proxy with
-  `dns.tcp: true`; direct port-53 destinations still use direct UDP. Each
+  by default, including a single SOCKS5 proxy; `dns.tcp: false` opts a single
+  SOCKS5 proxy back into `UDP ASSOCIATE`, while chains that cannot use
+  `UDP ASSOCIATE` (`http`, `socks4`, `raw`, or multiple hops) always use
+  DNS-over-TCP. Direct port-53 destinations still use direct UDP. Each
   query owns its TCP connection and is bounded by the configured timeouts;
   failures are logged and drop that reply without closing the association,
   while association teardown cancels any in-flight exchange. A literal IPv4
@@ -675,8 +681,9 @@ with remote DNS enabled and checks all of the following through pxy:
   and unconnected sockets. DNS responses must have matching IDs, no error code,
   and A records; hostname replies must report the real source IPv4 while
   `getpeername()` keeps the synthetic committed peer.
-- With `dns.tcp: true`, a connected hostname query and an unconnected literal
-  query to port 53 complete through ordinary CONNECT DNS-over-TCP; hostname
+- With the default `dns.tcp: true`, a connected hostname query and an
+  unconnected literal query to port 53 complete through ordinary CONNECT
+  DNS-over-TCP; hostname
   replies keep the synthetic source address and literal replies keep the
   literal destination as source.
 

@@ -320,7 +320,9 @@ func TestControlMalformedMessages(t *testing.T) {
 	want[3] = Failed
 	for _, tc := range requests {
 		t.Run(tc.name, func(t *testing.T) {
-			s := New(config.Defaults(), nil)
+			c := config.Defaults()
+			c.DNSOverTCP = false
+			s := New(c, nil)
 			t.Cleanup(protocolTestStopServer(s))
 			reply, fds := protocolTestHandle(t, s, tc.req)
 			if !bytes.Equal(reply, want) {

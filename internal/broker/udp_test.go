@@ -179,6 +179,9 @@ func udpTestStartRelayProxy(t *testing.T) *udpTestProxy {
 	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}}
 	c.ConnectTimeout = time.Second
 	c.ReadTimeout = time.Second
+	// The mock speaks only UDP ASSOCIATE, so tests using it exercise the
+	// relay path even on port 53.
+	c.DNSOverTCP = false
 	p.config = c
 	relayPort := relay.LocalAddr().(*net.UDPAddr).Port
 	go func() {

@@ -35,6 +35,7 @@ func TestUDPAssociationSetupFailures(t *testing.T) {
 			cfg := config.Defaults()
 			if tt.fail == "relay" {
 				cfg.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1}}
+				cfg.DNSOverTCP = false
 			}
 			s := New(cfg, nil)
 			t.Cleanup(protocolTestStopServer(s))

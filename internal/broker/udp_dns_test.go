@@ -288,10 +288,9 @@ func udpDNSTestWaitQuery(t *testing.T, p *udpDNSTestProxy) []byte {
 	}
 }
 
-func TestUDPDNSOverTCPForcedSingleSOCKS5(t *testing.T) {
+func TestUDPDNSOverTCPDefaultSingleSOCKS5(t *testing.T) {
 	p := udpDNSTestStart(t, "socks5", false)
 	c := p.config
-	c.DNSOverTCP = true
 	a, app, s := udpTestNewAssociationTo(t, c, nil, [4]byte{8, 8, 8, 8}, 53)
 	a.relayMu.Lock()
 	relay := a.relay
@@ -357,7 +356,6 @@ func TestUDPDNSOverTCPOnlyPort53(t *testing.T) {
 func TestUDPDNSOverTCPHostnameSyntheticSource(t *testing.T) {
 	p := udpDNSTestStart(t, "socks5", false)
 	c := p.config
-	c.DNSOverTCP = true
 	c.ProxyDNS = true
 	c.LocalNets, c.LocalNames = nil, nil
 	s := New(c, nil)
@@ -394,7 +392,6 @@ func TestUDPDNSOverTCPHostnameSyntheticSource(t *testing.T) {
 func TestUDPDNSOverTCPReverseDNAT(t *testing.T) {
 	p := udpDNSTestStart(t, "socks5", false)
 	c := p.config
-	c.DNSOverTCP = true
 	c.DNATs = []config.DNAT{{From: "203.0.113.7", FromPort: 53, To: "1.1.1.1", ToPort: 53}}
 	_, app, _ := udpTestNewAssociationTo(t, c, nil, [4]byte{}, 0)
 	appConn := udpTestAppConn(t, app)
@@ -542,26 +539,28 @@ func TestUDPDNSOverTCPPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		proxies []config.Proxy
-		forced  bool
+		dnsTCP  bool
 		port    int
 		want    bool
 	}{
-		{"single socks5 default", []config.Proxy{socks5}, false, 53, false},
-		{"single socks5 forced", []config.Proxy{socks5}, true, 53, true},
-		{"single socks5 forced non-53", []config.Proxy{socks5}, true, 5353, false},
-		{"single http", []config.Proxy{http}, false, 53, true},
-		{"single socks4", []config.Proxy{socks4}, false, 53, true},
-		{"single raw", []config.Proxy{raw}, false, 53, true},
-		{"multi-hop s5+http", []config.Proxy{socks5, http}, false, 53, true},
-		{"multi-hop forced", []config.Proxy{socks5, http}, true, 53, true},
+		{"single socks5 default", []config.Proxy{socks5}, true, 53, true},
+		{"single socks5 disabled", []config.Proxy{socks5}, false, 53, false},
+		{"single socks5 default non-53", []config.Proxy{socks5}, true, 5353, false},
+		{"single socks5 disabled non-53", []config.Proxy{socks5}, false, 5353, false},
+		{"single http default", []config.Proxy{http}, true, 53, true},
+		{"single http disabled", []config.Proxy{http}, false, 53, true},
+		{"single socks4 disabled", []config.Proxy{socks4}, false, 53, true},
+		{"single raw disabled", []config.Proxy{raw}, false, 53, true},
+		{"multi-hop s5+http disabled", []config.Proxy{socks5, http}, false, 53, true},
+		{"multi-hop s5+http default", []config.Proxy{socks5, http}, true, 53, true},
 		{"multi-hop non-53", []config.Proxy{socks5, http}, false, 5353, false},
-		{"no proxies", nil, false, 53, false},
-		{"no proxies forced", nil, true, 53, true},
+		{"no proxies disabled", nil, false, 53, false},
+		{"no proxies default", nil, true, 53, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := config.Defaults()
 			c.Proxies = tc.proxies
-			c.DNSOverTCP = tc.forced
+			c.DNSOverTCP = tc.dnsTCP
 			if got := New(c, nil).dnsOverTCP(tc.port); got != tc.want {
 				t.Fatalf("dnsOverTCP(%d) = %t, want %t", tc.port, got, tc.want)
 			}
@@ -627,7 +626,6 @@ func TestUDPDNSOverTCPTimeoutKeepsAssociationAlive(t *testing.T) {
 func TestUDPDNSOverTCPTeardownCancelsInFlight(t *testing.T) {
 	p := udpDNSTestStartHold(t, "socks5")
 	c := p.config
-	c.DNSOverTCP = true
 	c.ConnectTimeout, c.ReadTimeout = 5*time.Second, 5*time.Second
 	_, app, s := udpTestNewAssociationTo(t, c, nil, [4]byte{}, 0)
 	appConn := udpTestAppConn(t, app)

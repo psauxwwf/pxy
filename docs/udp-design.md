@@ -42,9 +42,10 @@ It is preserved as-is:
   for the lifetime of the association.
 - DNS-only exception: proxied application UDP datagrams whose effective
   destination port is 53 may travel as DNS-over-TCP over ordinary TCP
-  `CONNECT` chains (2-byte big-endian length framing), automatically when the
-  chain cannot use `UDP ASSOCIATE`, or when `dns.tcp: true` forces it for a
-  single SOCKS5 proxy. This is not general UDP-over-TCP.
+  `CONNECT` chains (2-byte big-endian length framing) by default; `dns.tcp:
+  false` keeps `UDP ASSOCIATE` for a single SOCKS5 proxy, while chains that
+  cannot use `UDP ASSOCIATE` still use DNS-over-TCP. This is not general
+  UDP-over-TCP.
 - Client scenarios: connected UDP (`connect` followed by `send`/`recv` or
   `read`/`write`) and unconnected UDP (`sendto`/`recvfrom`,
   `sendmsg`/`recvmsg`) to one or more destinations, including request/response
@@ -72,9 +73,9 @@ proxies:
 ```
 
 The DNS-over-TCP exception adds one optional field, `dns.tcp` (default
-`false`). Setting `dns.tcp: true` forces proxied port-53 UDP datagrams to use
-DNS-over-TCP even when the single SOCKS5 proxy supports `UDP ASSOCIATE`.
-Chains without a single SOCKS5 proxy use DNS-over-TCP for port 53
+`true`). Proxied port-53 UDP datagrams use DNS-over-TCP through the chain by
+default; setting `dns.tcp: false` keeps `UDP ASSOCIATE` for a single SOCKS5
+proxy. Chains without a single SOCKS5 proxy still use DNS-over-TCP for port 53
 automatically. `dns.remote_subnet` remains configurable (default
 `198.18.0.0/15`; legacy integers `0`–`255` still mean `N.0.0.0/8`).
 
@@ -96,14 +97,14 @@ destinations and produces an explicit error with no direct fallback:
 - a chain mode that cannot be served by the single SOCKS5 hop.
 
 The exception is proxied UDP to port 53: it uses DNS-over-TCP over ordinary
-`CONNECT` on all of these chains automatically, and on a single SOCKS5 proxy
-when `dns.tcp: true`. Direct port-53 destinations remain direct UDP.
+`CONNECT` on all of these chains by default, including a single SOCKS5 proxy
+unless `dns.tcp: false` opts it back into `UDP ASSOCIATE`. Direct port-53
+destinations remain direct UDP.
 
 All three chain modes (`strict`, `dynamic`, `random`) are accepted when the
-configuration has exactly one `socks5` proxy. With one proxy they resolve to
-the same single hop; `random` requires `chain.length: 1` (the config parser
-already rejects a larger length). The TCP chain-selection algorithm is
-unchanged.
+configuration has exactly one `socks5` proxy. With one proxy and
+`chain.length: 1` they resolve to the same single hop; the config parser
+rejects any `chain.length` larger than the proxy count.
 
 Error visibility depends on the covered UDP scenario:
 
@@ -118,8 +119,8 @@ Error visibility depends on the covered UDP scenario:
   proxied, ensures a live relay at IPv4 `connect()`, so a configuration or
   `UDP ASSOCIATE` error is reported there. When the initial default destination
   will use DNS-over-TCP (effective port 53 on a CONNECT-only chain or with
-  `dns.tcp: true`), eager relay validation and setup are skipped; the query
-  itself dials the chain and reports failures as datagram loss.
+  the default `dns.tcp`), eager relay validation and setup are skipped; the
+  query itself dials the chain and reports failures as datagram loss.
 - An unconnected socket without a default destination may only discover an
   unsupported configuration or relay failure when the first proxied datagram
   is sent. The error is then asynchronous (datagram loss and diagnostics)
@@ -2405,7 +2406,7 @@ direct fallback.
 
 | Point | Errors detected | Visibility / notes |
 | --- | --- | --- |
-| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), non-IPv4 `host`, port outside 1–65535, invalid credentials; invalid `chain.mode`, non-positive `chain.length`, `random` length > proxy count; invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
+| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), non-IPv4 `host`, port outside 1–65535, invalid credentials; invalid `chain.mode`, non-positive `chain.length`, `chain.length` > proxy count; invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
 | UDP configuration compatibility (single SOCKS5 proxy) | `http`, `socks4`, `raw`, or multiple proxies are accepted by generic config validation; the UDP-only requirement is **not** rejected here. | Detected only when a proxied destination is validated/sent: non-zero-default `ConnectUDP`, synchronous `connect(IPv4)` validation, or broker-side first proxied datagram (current `ensureRelay` alone). |
 | Launcher broker startup / `PXY_SOCKET` | Broker child fails to start or never reports ready (`broker failed to start` / timeout); listener decode/setup errors. In the shim, `PXY_SOCKET` missing or path too long for `sun_path` makes `rpc()` return `ECONNREFUSED`; Unix control `socket()`/`fcntl()`/`connect()` errors keep their system errno (for example missing socket `ENOENT`, refused `ECONNREFUSED`). | Launcher failure is synchronous before exec. Shim RPC failure is synchronous in the covered `socket()`/validation call that performs the RPC; no native UDP fd is returned or used. |
 | Shim local `socket(AF_INET, SOCK_DGRAM, ...)` before activation | Native socket creation fails (`EMFILE`, `ENFILE`, `ENOMEM`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`, ...); later fd-swap/flag restoration failure rolls back by closing native/received fds. | Returned synchronously by covered `socket()` with no socket installed (Stage 3.4). |
@@ -4525,12 +4526,14 @@ Verification with `LD_PRELOAD` unset:
 is 53 travel as DNS-over-TCP over an ordinary TCP `CONNECT` through the chain.
 This is a DNS-only exception, not general UDP-over-TCP.**
 
-- **Policy (`dns.tcp`, default `false`).** A single `socks5` proxy keeps using
-  SOCKS5 `UDP ASSOCIATE` for port 53 unless `dns.tcp: true` forces DNS-over-TCP.
-  Chains that cannot use `UDP ASSOCIATE` (`http`, `socks4`, `raw`, or multiple
-  hops) use DNS-over-TCP for port 53 automatically. Non-53 proxied UDP on
-  those chains retains the existing explicit unsupported-configuration error.
-  Direct destinations (including port 53) stay on the direct UDP path.
+- **Policy (`dns.tcp`, default `true`).** Proxied port-53 datagrams use
+  DNS-over-TCP through the chain by default, including a single `socks5`
+  proxy. Setting `dns.tcp: false` makes a single `socks5` proxy keep using
+  SOCKS5 `UDP ASSOCIATE` for port 53; chains that cannot use `UDP ASSOCIATE`
+  (`http`, `socks4`, `raw`, or multiple hops) still use DNS-over-TCP for port
+  53. Non-53 proxied UDP on those chains retains the existing explicit
+  unsupported-configuration error. Direct destinations (including port 53)
+  stay on the direct UDP path.
 - **Detection and routing.** The decision uses the effective destination
   after `destination()`/DNAT and synthetic-hostname reverse mapping, i.e. the
   proxied target port passes through `targetPort == 53`. `readApp()` copies the
@@ -4562,14 +4565,15 @@ This is a DNS-only exception, not general UDP-over-TCP.**
   entirely broker-side, so no `ConnectUDP`, frame, or shim ABI change is
   required.
 
-Offline coverage lives in `internal/broker/udp_dns_test.go` (forced single
-SOCKS5, automatic HTTP chain, non-53 behavior, synthetic hostname source,
+Offline coverage lives in `internal/broker/udp_dns_test.go` (single SOCKS5
+TCP path, opt-out, automatic HTTP chain, non-53 behavior, synthetic hostname source,
 reverse DNAT, framing partial reads/writes and zero/truncated/oversize cases,
 policy matrix, failed-query association survival, timeout survival, teardown
 cancellation, failure logging, oversize response dropping) and
 `tests/integration` (`TestUDPDNSOverTCPChains`,
 `TestUDPDNSOverTCPLiteralReverseDNAT`). Live `tests/smoke_e2e.py` covers
-forced `dns.tcp: true` through the real SOCKS5 proxy.
+the default DNS-over-TCP path and `dns.tcp: false` through the real SOCKS5
+proxy.
 
 Verification with `LD_PRELOAD` unset:
 `LD_PRELOAD= go test ./internal/broker -run 'DNS|UDP' -count=1 -timeout=180s`,

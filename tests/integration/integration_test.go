@@ -1013,7 +1013,7 @@ func TestMixedChain(t *testing.T) {
 	p1 := mockProxy(t, "socks5", backend, "", "", false)
 	p2 := mockProxy(t, "http", backend, "user", "pass", false)
 	p3 := mockProxy(t, "socks4", backend, "", "", false)
-	conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" +
+	conf := "chain: {mode: strict, length: 3}\ndns: {proxy: true}\nproxies:\n" +
 		proxyLine("socks5", p1, "") + proxyLine("http", p2, "user pass") + proxyLine("socks4", p3, "")
 	out, err := invoke(t, conf, "connect", "mixed.invalid", "80")
 	if err != nil {
@@ -1028,6 +1028,24 @@ func TestMixedChain(t *testing.T) {
 	i := slices.IndexFunc(requests, func(req socks5Request) bool { return req.dest == p2.address })
 	if i < 0 || requests[i].cmd != 1 || requests[i].method != 0 || requests[i].offered {
 		t.Fatalf("CONNECT observation for the next hop: %+v", requests)
+	}
+}
+
+func TestStrictChainLength(t *testing.T) {
+	backend := echo(t)
+	p1 := mockProxy(t, "socks5", backend, "", "", false)
+	p2 := mockProxy(t, "http", backend, "", "", false)
+	p3 := mockProxy(t, "socks5", backend, "", "", false)
+	conf := "chain: {mode: strict, length: 2}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("socks5", p1, "") + proxyLine("http", p2, "") + proxyLine("socks5", p3, "")
+	if out, err := invoke(t, conf, "connect", "limited.invalid", "80"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !p1.seen(p2.address) || !p2.seen("limited.invalid:80") {
+		t.Fatal("first two proxies were not chained in order")
+	}
+	if n := p3.targetCount(); n != 0 {
+		t.Fatalf("third proxy received %d connections, want none with length 2", n)
 	}
 }
 
@@ -1122,7 +1140,7 @@ func TestDynamicSkipsUnreachableMiddleHop(t *testing.T) {
 		}
 	})
 	first := &proxy{address: address}
-	conf := "chain: {mode: dynamic}\ndns: {proxy: true}\nproxies:\n" +
+	conf := "chain: {mode: dynamic, length: 2}\ndns: {proxy: true}\nproxies:\n" +
 		proxyLine("http", first, "") + proxyLine("socks5", dead, "")
 	out, err := invoke(t, conf, "connect", "dynamic.invalid", "80")
 	if err != nil {
@@ -2335,7 +2353,7 @@ func TestUDPDNSOverTCPChains(t *testing.T) {
 		backend := echo(t)
 		first := mockProxy(t, "http", "", "", "", false)
 		second := mockProxy(t, "socks5", backend, "", "", false)
-		conf := "dns: {proxy: true}\nproxies:\n" +
+		conf := "chain: {mode: strict, length: 2}\ndns: {proxy: true}\nproxies:\n" +
 			proxyLine("http", first, "") + proxyLine("socks5", second, "")
 		if out, err := invoke(t, conf, "udp-dns-tcp-hostname", "dns.invalid", "53"); err != nil {
 			t.Fatalf("DNS-over-TCP multi-hop client: %v\n%s", err, out)
@@ -2356,12 +2374,14 @@ func TestUDPDNSOverTCPChains(t *testing.T) {
 		second.waitRelays(t, 0)
 	})
 
-	t.Run("single-socks5-forced", func(t *testing.T) {
+	t.Run("single-socks5-default", func(t *testing.T) {
 		backend := echo(t)
 		p := mockProxy(t, "socks5", backend, "", "", false)
-		conf := "dns: {proxy: true, tcp: true}\nproxies:\n" + proxyLine("socks5", p, "")
+		// dns.tcp is omitted: DNS-over-TCP is the default even for a single
+		// SOCKS5 proxy.
+		conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
 		if out, err := invoke(t, conf, "udp-dns-tcp-hostname", "dns.invalid", "53"); err != nil {
-			t.Fatalf("forced DNS-over-TCP SOCKS5 client: %v\n%s", err, out)
+			t.Fatalf("default DNS-over-TCP SOCKS5 client: %v\n%s", err, out)
 		}
 		requests := p.waitSocks5Requests(t, 1)
 		if len(requests) != 1 || requests[0].cmd != 1 || requests[0].dest != "dns.invalid:53" ||
@@ -2369,7 +2389,7 @@ func TestUDPDNSOverTCPChains(t *testing.T) {
 			t.Fatalf("SOCKS5 requests = %+v, want one plain CONNECT to dns.invalid:53", requests)
 		}
 		if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
-			t.Fatalf("forced DNS-over-TCP relayed %d UDP datagrams, want none", len(datagrams))
+			t.Fatalf("default DNS-over-TCP relayed %d UDP datagrams, want none", len(datagrams))
 		}
 		p.waitRelays(t, 0)
 	})
