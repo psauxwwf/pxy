@@ -1056,7 +1056,10 @@ static void udp_names(void) {
 	      got.sin_addr.s_addr == other.sin_addr.s_addr);
 
 	/* After disconnect getpeername is ENOTCONN again and getsockname
-	 * still reports the local IPv4 name, not AF_UNSPEC. */
+	 * still reports the local IPv4 name, not AF_UNSPEC. The first IPv4
+	 * connect above recorded the automatic bind (2.5): its 0.0.0.0
+	 * ephemeral endpoint is preserved across the disconnect instead of
+	 * resetting to port 0 (2.5 deviation from Linux). */
 	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
 	errno = 0;
 	len = sizeof(got);
@@ -1065,7 +1068,7 @@ static void udp_names(void) {
 	len = sizeof(got);
 	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
 	CHECK(len == sizeof(got) && got.sin_family == AF_INET &&
-	      got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+	      got.sin_port != 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
 
 	/* Non-covered descriptors keep the libc path. */
 	int unixpair[2];
@@ -1086,6 +1089,282 @@ static void udp_names(void) {
 	errno = 0;
 	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
 	      errno == EBADF);
+}
+
+/* Stage 2.4 covered bind(): an explicit loopback bind with a kernel-chosen
+ * port is recorded locally, repeat binds fail EINVAL across connect and
+ * disconnect, and a bound socket still round-trips through the full UDP
+ * ASSOCIATE relay (the local bind is not the network source). */
+static void udp_bind_ops(const char *host, const char *port) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in local = udp_addr("127.0.0.1", 0);
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct sockaddr_in got;
+	struct { sa_family_t family; } unspec = {AF_UNSPEC};
+	socklen_t len = sizeof(got);
+	uint16_t bound;
+	char buf[16];
+
+	/* The explicit bind records the kernel-chosen port with the requested
+	 * address; getsockname reports it with zero padding. */
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+	memset(&got, 0xAA, sizeof(got));
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(len == sizeof(got));
+	CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+	CHECK(got.sin_addr.s_addr == local.sin_addr.s_addr);
+	for (size_t i = 0; i < sizeof(got.sin_zero); i++)
+		CHECK(got.sin_zero[i] == 0);
+	bound = ntohs(got.sin_port);
+
+	/* A repeat bind fails EINVAL and leaves the recorded bind untouched. */
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == -1 &&
+	      errno == EINVAL);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port == htons(bound));
+
+	/* The bind is preserved across connect; the relay round-trip works. */
+	CHECK(connect(fd, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port == echo.sin_port &&
+	      got.sin_addr.s_addr == echo.sin_addr.s_addr);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port == htons(bound) &&
+	      got.sin_addr.s_addr == local.sin_addr.s_addr);
+	CHECK(send(fd, "bind-send", 9, 0) == 9);
+	memset(&got, 0xAA, sizeof(got));
+	len = sizeof(got);
+	CHECK(recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&got,
+	               &len) == 9);
+	CHECK(memcmp(buf, "bind-send", 9) == 0);
+	CHECK(len == sizeof(got) && got.sin_family == AF_INET &&
+	      got.sin_port == echo.sin_port &&
+	      got.sin_addr.s_addr == inet_addr("127.0.0.1"));
+
+	/* Bind after the connect is a repeat bind (EINVAL). */
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == -1 &&
+	      errno == EINVAL);
+
+	/* The recorded bind survives the disconnect and still refuses binds. */
+	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	errno = 0;
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == ENOTCONN);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port == htons(bound) &&
+	      got.sin_addr.s_addr == local.sin_addr.s_addr);
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == -1 &&
+	      errno == EINVAL);
+	CHECK(close(fd) == 0);
+}
+
+/* A wildcard bind keeps 0.0.0.0 in the recorded name and the socket still
+ * round-trips through the relay. */
+static void udp_bind_wildcard(const char *host, const char *port) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in local = udp_addr("0.0.0.0", 0);
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct sockaddr_in got;
+	socklen_t len = sizeof(got);
+	char buf[16];
+
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+	memset(&got, 0xAA, sizeof(got));
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+	CHECK(got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+	CHECK(connect(fd, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	CHECK(send(fd, "wildcard-send", 13, 0) == 13);
+	len = sizeof(got);
+	CHECK(recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&got,
+	               &len) == 13);
+	CHECK(memcmp(buf, "wildcard-send", 13) == 0);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port != 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+	CHECK(close(fd) == 0);
+}
+
+/* A port already held by a real kernel UDP socket (the test's own echo
+ * server) fails EADDRINUSE on the reservation bind and records nothing. */
+static void udp_bind_eaddrinuse(const char *host, const char *port) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in held =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct sockaddr_in got;
+	socklen_t len = sizeof(got);
+
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&held, sizeof(held)) == -1 &&
+	      errno == EADDRINUSE);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+	CHECK(close(fd) == 0);
+}
+
+/* An address assigned to no local interface fails EADDRNOTAVAIL; the failed
+ * bind does not mark the socket bound, so a later bind succeeds. */
+static void udp_bind_eaddrnotavail(void) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in unassigned = udp_addr("203.0.113.9", 0);
+	struct sockaddr_in local = udp_addr("127.0.0.1", 0);
+	struct sockaddr_in got;
+	socklen_t len = sizeof(got);
+
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&unassigned,
+	           sizeof(unassigned)) == -1 && errno == EADDRNOTAVAIL);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port != 0 &&
+	      got.sin_addr.s_addr == local.sin_addr.s_addr);
+	CHECK(close(fd) == 0);
+}
+
+/* Argument checks (EFAULT, EINVAL, EAFNOSUPPORT) precede any state change,
+ * and a bind after an automatic bind — explicitly or across a disconnect —
+ * is the 2.4 repeat-bind EINVAL. */
+static void udp_bind_errors(const char *host, const char *port) {
+	struct sockaddr_in6 six = {0};
+	struct sockaddr_storage unspec = {0};
+	struct sockaddr_in got, echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct { sa_family_t family; } disconnect = {AF_UNSPEC};
+	socklen_t len = sizeof(got);
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	six.sin6_family = AF_INET6;
+	unspec.ss_family = AF_UNSPEC;
+
+	errno = 0;
+	CHECK(bind(fd, NULL, sizeof(struct sockaddr_in)) == -1 &&
+	      errno == EFAULT);
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&echo,
+	           sizeof(echo) - 1) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&six, sizeof(six)) == -1 &&
+	      errno == EAFNOSUPPORT);
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == -1 &&
+	      errno == EAFNOSUPPORT);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+	CHECK(close(fd) == 0);
+
+	/* The first connect records the automatic bind; every later bind is a
+	 * repeat bind (EINVAL), including across the disconnect. */
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(connect(fd, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&echo, sizeof(echo)) == -1 &&
+	      errno == EINVAL);
+	CHECK(connect(fd, (struct sockaddr *)&disconnect,
+	              sizeof(disconnect)) == 0);
+	errno = 0;
+	CHECK(bind(fd, (struct sockaddr *)&echo, sizeof(echo)) == -1 &&
+	      errno == EINVAL);
+	CHECK(close(fd) == 0);
+}
+
+/* Stage 2.5 automatic bind: the first successful connect records
+ * 0.0.0.0:ephemeral without any explicit bind, the socket still round-trips
+ * through the relay, and the recorded bind survives the disconnect. */
+static void udp_bind_auto(const char *host, const char *port) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct sockaddr_in got;
+	struct { sa_family_t family; } unspec = {AF_UNSPEC};
+	socklen_t len = sizeof(got);
+	char buf[16];
+
+	len = sizeof(got);
+	memset(&got, 0xAA, sizeof(got));
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port == 0);
+	CHECK(got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+	CHECK(connect(fd, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+	CHECK(got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+	CHECK(send(fd, "auto-bind-send", 14, 0) == 14);
+	len = sizeof(got);
+	CHECK(recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&got,
+	               &len) == 14);
+	CHECK(memcmp(buf, "auto-bind-send", 14) == 0);
+
+	CHECK(connect(fd, (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+	CHECK(close(fd) == 0);
+}
+
+/* A bind-only socket (2.6): the local reservation succeeds but no relay or
+ * UDP ASSOCIATE exists, so nothing can ever arrive; a receive bounded by
+ * SO_RCVTIMEO times out EAGAIN instead of blocking forever. */
+static void udp_bind_only(void) {
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	struct sockaddr_in local = udp_addr("127.0.0.1", 0);
+	struct sockaddr_in got;
+	socklen_t len = sizeof(got);
+	struct timeval tv = {0, 300000};
+	char buf[8];
+
+	CHECK(bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0);
+	len = sizeof(got);
+	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
+	      got.sin_addr.s_addr == local.sin_addr.s_addr);
+
+	CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), 0) == -1 &&
+	      (errno == EAGAIN || errno == EWOULDBLOCK));
+	CHECK(close(fd) == 0);
 }
 
 /* Stage 2.8/12.2 socket options on a broker-activated covered socket:
@@ -3774,6 +4053,20 @@ int main(int argc, char **argv) {
 		udp_connect_state();
 	} else if (!strcmp(mode, "udp-names")) {
 		udp_names();
+	} else if (!strcmp(mode, "udp-bind")) {
+		udp_bind_ops(host, port);
+	} else if (!strcmp(mode, "udp-bind-wildcard")) {
+		udp_bind_wildcard(host, port);
+	} else if (!strcmp(mode, "udp-bind-eaddrinuse")) {
+		udp_bind_eaddrinuse(host, port);
+	} else if (!strcmp(mode, "udp-bind-eaddrnotavail")) {
+		udp_bind_eaddrnotavail();
+	} else if (!strcmp(mode, "udp-bind-errors")) {
+		udp_bind_errors(host, port);
+	} else if (!strcmp(mode, "udp-bind-auto")) {
+		udp_bind_auto(host, port);
+	} else if (!strcmp(mode, "udp-bind-only")) {
+		udp_bind_only();
 	} else if (!strcmp(mode, "udp-sockopts")) {
 		udp_sockopts();
 	} else if (!strcmp(mode, "udp-send")) {

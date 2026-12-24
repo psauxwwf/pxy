@@ -146,7 +146,8 @@ struct pxy_socket {
   int activation_in_progress;      /* serializes activation/connect commit */
   unsigned long long association_id; /* broker association identity, if known */
   int reservation_fd;              /* -1 until bind/automatic bind; CLOEXEC */
-  int reservation_bound;
+  int reservation_bound;           /* shadow bind recorded (2.4/2.5); kept in
+                                    * lockstep with shadow_local.sin_port */
   struct sockaddr_in shadow_local; /* logical bind for getsockname() */
   struct sockaddr_in peer;         /* default destination while connected */
   int connected;                   /* invariant: state == PXY_SOCKET_CONNECTED */
@@ -217,6 +218,15 @@ static int pxy_table_begin_close(int fd, uint32_t expected_generation,
                                  uint32_t *generation) PXY_INTERNAL_UNUSED;
 static int pxy_table_finish_close(int fd, uint32_t generation)
     PXY_INTERNAL_UNUSED;
+/* Hidden reservation socket and automatic bind (2.4/2.5); defined with the
+ * bind/connect transitions, needed earlier by the send path. */
+static int pxy_udp_autobind_begin(struct pxy_socket *obj, int *reservation,
+                                  struct sockaddr_in *recorded)
+    PXY_INTERNAL_UNUSED;
+static void pxy_udp_autobind_commit(struct pxy_socket *obj, int reservation,
+                                    const struct sockaddr_in *recorded)
+    PXY_INTERNAL_UNUSED;
+static void pxy_udp_autobind_discard(int reservation) PXY_INTERNAL_UNUSED;
 
 /* A covered socket is an IPv4 datagram socket with protocol 0 or UDP.
  * SOCK_NONBLOCK/SOCK_CLOEXEC are flags in the socket() type argument, not part
@@ -1042,11 +1052,14 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
                                     socklen_t addrlen) {
   const int supported = PXY_UDP_SEND_FLAGS;
   struct sockaddr_in peer;
+  struct sockaddr_in autobind_name;
   const struct sockaddr *dest = addr;
   socklen_t dest_len = addrlen;
   unsigned char frame[UDP_MAX_FRAME];
   size_t frame_len = 0;
   int connected;
+  int autobind_fd = -1;
+  int saved;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1071,8 +1084,22 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
   if (pxy_udp_build_frame(frame, sizeof(frame), dest, dest_len, payload,
                           payload_len, &frame_len) < 0)
     return -1;
-  if (pxy_udp_send_frame(fd, frame, frame_len, flags & MSG_DONTWAIT) < 0)
+  /* 2.5: the first send with a destination automatically binds 0.0.0.0:0 on
+   * the hidden reservation socket when no bind is recorded. Every argument
+   * error above precedes it; a reservation failure is reported as the send
+   * error (2.4), and the record is committed below only when the frame was
+   * actually queued, so a failed send closes the reservation and leaves
+   * 0.0.0.0:0 without a reservation (2.5 rollback). */
+  if (pxy_udp_autobind_begin(obj, &autobind_fd, &autobind_name) < 0)
     return -1;
+  if (pxy_udp_send_frame(fd, frame, frame_len, flags & MSG_DONTWAIT) < 0) {
+    saved = errno;
+    pxy_udp_autobind_discard(autobind_fd);
+    errno = saved;
+    return -1;
+  }
+  if (autobind_fd >= 0)
+    pxy_udp_autobind_commit(obj, autobind_fd, &autobind_name);
   return (ssize_t)payload_len;
 }
 
@@ -2205,6 +2232,194 @@ int fcntl(int fd, int cmd, ...) {
   return result;
 }
 
+/* ---- Local bind and the hidden reservation socket (2.4/2.5) ---- */
+
+/* Whether a local bind is recorded on the object (2.4/2.5). The recorded bind
+ * lives in the shadow state, and every recorded bind carries the kernel-chosen
+ * non-zero port (2.4: the shim never invents a port), so a zero shadow port is
+ * exactly the "no explicit or automatic bind yet" state that reports
+ * 0.0.0.0:0 from getsockname(). Caller holds obj->lock. */
+static int pxy_udp_bind_recorded_locked(const struct pxy_socket *obj) {
+  return obj->shadow_local.sin_port != 0;
+}
+
+/* Apply the shadowed bind options (2.8/12.3) to a freshly created hidden
+ * reservation socket before binding it (2.4): the recorded 0/1 values become
+ * the kernel options of the AF_INET socket that holds the local port, so
+ * SO_REUSEADDR/SO_REUSEPORT reuse semantics follow the shadow state and
+ * SO_BROADCAST is carried for the 2.8 matrix. Only recorded 1 values are
+ * set; the reservation fd is closed by the caller on failure. */
+static int pxy_udp_apply_bind_options(int fd,
+                                      const struct pxy_socket_options *options) {
+  int on = 1;
+  if (options->reuseaddr &&
+      real_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
+    return -1;
+  if (options->reuseport &&
+      real_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) < 0)
+    return -1;
+  if (options->broadcast &&
+      real_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on)) < 0)
+    return -1;
+  return 0;
+}
+
+/* Create the hidden AF_INET/SOCK_DGRAM reservation socket (2.4/2.5), apply the
+ * shadow bind options and bind it to *requested. A zero requested port lets
+ * the kernel choose the ephemeral port; the shim then reads the assigned port
+ * back with getsockname on the bound reservation socket and never invents or
+ * guesses one. The recorded name is the requested address unchanged (wildcard
+ * binds keep 0.0.0.0, specific addresses stay exact) with the possibly
+ * kernel-chosen port. The descriptor is FD_CLOEXEC from creation, shim-owned
+ * and never application-visible; on any failure it is closed and the kernel
+ * errno is returned. */
+static int pxy_udp_create_reservation(const struct sockaddr_in *requested,
+                                      const struct pxy_socket_options *options,
+                                      struct sockaddr_in *recorded) {
+  struct sockaddr_in actual;
+  socklen_t len = sizeof(actual);
+  int fd = real_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return -1;
+  if (pxy_udp_apply_bind_options(fd, options) < 0)
+    goto fail;
+  /* Bytes beyond struct sockaddr_in were already accepted/ignored by the
+   * argument validation, so the kernel bind always passes the 16-byte form. */
+  if (real_bind(fd, (const struct sockaddr *)requested, sizeof(*requested)) < 0)
+    goto fail;
+  *recorded = *requested;
+  /* getsockname() reports zero padding (2.5); the kernel bind ignores the
+   * caller's sin_zero bytes, so the recorded bind never carries them. */
+  memset(recorded->sin_zero, 0, sizeof(recorded->sin_zero));
+  if (recorded->sin_port == 0) {
+    if (real_getsockname(fd, (struct sockaddr *)&actual, &len) < 0)
+      goto fail;
+    recorded->sin_port = actual.sin_port;
+  }
+  return fd;
+fail:
+  {
+    int saved = errno;
+    real_close(fd);
+    errno = saved;
+  }
+  return -1;
+}
+
+/* Local bind() state transition for a covered UDP socket (docs/udp-design.md
+ * 2.4): argument checks in order, then a single local reservation recording.
+ * bind() never sends a broker RPC, never creates a relay or a UDP ASSOCIATE
+ * and succeeds regardless of broker reachability; the association created by
+ * socket() is untouched. A recorded bind (explicit or automatic, including
+ * after connect/disconnect) makes any later bind fail EINVAL without touching
+ * the original shadow bind and reservation. Argument and kernel failures
+ * leave the previous state unchanged, close any new reservation socket and
+ * never record a partial bind. */
+static int pxy_udp_bind(struct pxy_socket *obj, const struct sockaddr *addr,
+                        socklen_t len) {
+  struct sockaddr_in requested, recorded;
+  struct pxy_socket_options options;
+  int fd, saved;
+  if (!addr) {
+    errno = EFAULT;
+    return -1;
+  }
+  if (len < (socklen_t)sizeof(requested) ||
+      len > (socklen_t)sizeof(struct sockaddr_storage)) {
+    errno = EINVAL;
+    return -1;
+  }
+  /* AF_UNSPEC is not a valid bind family, unlike connect(AF_UNSPEC). */
+  if (addr->sa_family != AF_INET) {
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
+  memcpy(&requested, addr, sizeof(requested));
+  pthread_mutex_lock(&obj->lock);
+  if (pxy_udp_bind_recorded_locked(obj)) {
+    pthread_mutex_unlock(&obj->lock);
+    errno = EINVAL;
+    return -1;
+  }
+  options = obj->options;
+  fd = pxy_udp_create_reservation(&requested, &options, &recorded);
+  if (fd < 0) {
+    saved = errno;
+    pthread_mutex_unlock(&obj->lock);
+    errno = saved;
+    return -1;
+  }
+  obj->shadow_local = recorded;
+  obj->reservation_fd = fd;
+  obj->reservation_bound = 1;
+  if (obj->state == PXY_SOCKET_CREATED)
+    obj->state = PXY_SOCKET_BOUND;
+  pthread_mutex_unlock(&obj->lock);
+  return 0;
+}
+
+/* Begin an automatic bind (2.5) for the first successful IPv4 connect() or
+ * the first send with a destination: when no bind is recorded, create the
+ * hidden reservation socket bound to 0.0.0.0:0 with the shadow options and
+ * read the kernel-chosen ephemeral port. The bind is recorded only later by
+ * pxy_udp_autobind_commit(), when the triggering operation has succeeded, so
+ * a failed connect/send closes the reservation through
+ * pxy_udp_autobind_discard() and leaves 0.0.0.0:0 with no reservation behind.
+ * Automatic bind is local only: no broker RPC, no association change, and it
+ * is never triggered by recv*, getsockname() or connect(AF_UNSPEC). Returns 0
+ * with *reservation >= 0 when a new reservation awaits the commit and 0 with
+ * *reservation < 0 when a bind is already recorded (nothing to do); any
+ * reservation failure returns -1 with the kernel errno and is reported as
+ * the connect/bind error of the triggering operation (2.4). */
+static int pxy_udp_autobind_begin(struct pxy_socket *obj, int *reservation,
+                                  struct sockaddr_in *recorded) {
+  struct sockaddr_in wildcard;
+  struct pxy_socket_options options;
+  *reservation = -1;
+  pthread_mutex_lock(&obj->lock);
+  if (pxy_udp_bind_recorded_locked(obj)) {
+    pthread_mutex_unlock(&obj->lock);
+    return 0;
+  }
+  options = obj->options;
+  pthread_mutex_unlock(&obj->lock);
+  memset(&wildcard, 0, sizeof(wildcard));
+  wildcard.sin_family = AF_INET;
+  wildcard.sin_addr.s_addr = htonl(INADDR_ANY);
+  wildcard.sin_port = 0;
+  *reservation = pxy_udp_create_reservation(&wildcard, &options, recorded);
+  return *reservation >= 0 ? 0 : -1;
+}
+
+/* Commit a pending automatic bind (2.5) after the triggering connect/send
+ * succeeded: record 0.0.0.0:ephemeral and keep the reservation fd on the
+ * object. Takes ownership of the reservation fd: when a bind was recorded in
+ * the meantime (an explicit bind or a concurrent sender's automatic bind won
+ * the race), the pending reservation is a duplicate and is closed instead. */
+static void pxy_udp_autobind_commit(struct pxy_socket *obj, int reservation,
+                                    const struct sockaddr_in *recorded) {
+  int duplicate;
+  pthread_mutex_lock(&obj->lock);
+  duplicate = pxy_udp_bind_recorded_locked(obj);
+  if (!duplicate) {
+    obj->shadow_local = *recorded;
+    obj->reservation_fd = reservation;
+    obj->reservation_bound = 1;
+  }
+  pthread_mutex_unlock(&obj->lock);
+  if (duplicate)
+    real_close(reservation);
+}
+
+/* Roll a pending automatic bind back after the triggering operation failed
+ * (2.5): the new reservation is closed and no shadow bind is recorded. */
+static void pxy_udp_autobind_discard(int reservation) {
+  int saved = errno;
+  if (reservation >= 0)
+    real_close(reservation);
+  errno = saved;
+}
+
 /* Local connect() state transition for an early-activated covered UDP socket
  * (docs/udp-design.md Stage 2.2/2.3/2.7). The current scaffold has no separate
  * connect-update control RPC (Stage 5.4), so IPv4 connect only validates the
@@ -2212,10 +2427,15 @@ int fcntl(int fd, int cmd, ...) {
  * sends a broker RPC and does not promise synchronous proxy/config validation.
  * Outgoing frames always carry their destination explicitly. AF_UNSPEC clears
  * the peer/filter and never touches the association or queued datagrams. All
- * failures leave the previous logical state and peer unchanged. */
+ * failures leave the previous logical state and peer unchanged. The first
+ * successful IPv4 connect also records the automatic 0.0.0.0:ephemeral bind
+ * (2.5); its failure fails the connect with the bind error and commits no
+ * peer (2.4/2.5 rollback). */
 static int pxy_udp_connect(struct pxy_socket *obj,
                            const struct sockaddr *addr, socklen_t len) {
   struct sockaddr_in peer;
+  struct sockaddr_in autobind_name;
+  int autobind_fd = -1;
   if (!addr) {
     errno = EFAULT;
     return -1;
@@ -2248,11 +2468,21 @@ static int pxy_udp_connect(struct pxy_socket *obj,
     errno = EINVAL;
     return -1;
   }
+  /* 2.5: the first successful IPv4 connect automatically binds 0.0.0.0:0 on
+   * the hidden reservation socket when no bind is recorded. The reservation
+   * is created before the peer is committed; a failure fails the whole
+   * connect with the bind error and leaves the previous state and peer
+   * unchanged (2.4/2.5 rollback), while the record itself is committed only
+   * once the peer commit below has succeeded. */
+  if (pxy_udp_autobind_begin(obj, &autobind_fd, &autobind_name) < 0)
+    return -1;
   pthread_mutex_lock(&obj->lock);
   obj->peer = peer;
   obj->state = PXY_SOCKET_CONNECTED;
   obj->connected = 1;
   pthread_mutex_unlock(&obj->lock);
+  if (autobind_fd >= 0)
+    pxy_udp_autobind_commit(obj, autobind_fd, &autobind_name);
   return 0;
 }
 
@@ -2316,6 +2546,31 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
   if (fcntl(fd, F_SETFL, flags) < 0 || fcntl(fd, F_SETFD, fdflags) < 0)
     return -1;
   return 0;
+}
+
+/* Covered UDP bind (Stage 2.4/16.6): a purely local operation on a pinned
+ * covered descriptor. Non-covered fds, TCP and other families keep the libc
+ * path unchanged, so an unknown fd still fails with the native EBADF and a
+ * native socket still binds through the kernel. The covered path validates
+ * the arguments, creates the hidden reservation socket and records the shadow
+ * bind (pxy_udp_bind); it never touches the broker association. */
+int bind(int fd, const struct sockaddr *addr, socklen_t len) {
+  struct pxy_fd_ref ref;
+  int pinned, result, saved;
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      result = pxy_udp_bind(ref.obj, addr, len);
+      saved = errno;
+      pxy_fd_ref_unpin(&ref);
+      errno = saved;
+      return result;
+    }
+  }
+  return real_bind(fd, addr, len);
 }
 
 ssize_t sendto(int fd, const void *buf, size_t len, int flags,

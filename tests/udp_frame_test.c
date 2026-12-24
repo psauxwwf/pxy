@@ -4105,7 +4105,10 @@ static void test_dup_shares_object(void) {
   CHECK(memcmp(&got, &peer, sizeof(got)) == 0);
   len = sizeof(got);
   CHECK(getsockname(dupfd, (struct sockaddr *)&got, &len) == 0);
-  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+  /* The connect() above was the socket's first IPv4 connect, so it recorded
+   * the automatic bind (2.5): 0.0.0.0 with the reservation's ephemeral port,
+   * shared by every duplicate and stable across close of the original. */
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
         got.sin_addr.s_addr == htonl(INADDR_ANY));
 
   /* The last duplicate frees the object. */
@@ -4397,7 +4400,10 @@ static void test_close_shared_object_lifecycle(void) {
   CHECK(count_objects() == objects_base + 1);
   len = sizeof(got);
   CHECK(getsockname(keep, (struct sockaddr *)&got, &len) == 0);
-  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+  /* The connect() on dupfd was the object's first IPv4 connect and recorded
+   * the automatic bind (2.5): 0.0.0.0:ephemeral from the hidden reservation,
+   * still reported through the surviving duplicate. */
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
         got.sin_addr.s_addr == htonl(INADDR_ANY));
   CHECK(close(keep) == 0);
   CHECK(count_covered_slots() == slots_base);
@@ -5079,7 +5085,15 @@ static void test_concurrent_close_send_reuse(void) {
     obj = install_covered_endpoint(sv[1]);
     number = sv[1];
     make_addr(&peer, "192.0.2.89", 4089);
-    connect_test_socket(obj, &peer);
+    /* A real connect() through the shim (not the state shortcut below the
+     * other tests use) records the automatic bind (2.5) and creates the
+     * hidden reservation socket here, before the churn starts. The first
+     * send of a never-bound socket allocates that reservation on the io
+     * thread; concurrent with the raw fd churn below it would steal the
+     * momentarily free number and its close would race the churn's dup2
+     * (the POSIX dup2/EBUSY close race, which interposition cannot freeze —
+     * same class as the SO_TYPE race tolerated in reuse_hammer_io). */
+    CHECK(connect(number, (struct sockaddr *)&peer, sizeof(peer)) == 0);
     CHECK(setsockopt(number, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
     keeper = dup(number);
     CHECK(keeper >= 0);
@@ -5572,6 +5586,497 @@ static void test_exec_closes_cloexec_fd(void) {
   CHECK(count_objects() == objects_base);
 }
 
+/* ---- Stage 2.4/2.5: bind(), the hidden reservation socket and the
+ * automatic bind on first connect/send ----
+ *
+ * bind() on a covered UDP socket is a purely local transition: argument
+ * validation, a hidden AF_INET/SOCK_DGRAM reservation socket carrying the
+ * shadow bind options, a kernel bind (producing the real EADDRINUSE/
+ * EADDRNOTAVAIL and the kernel-chosen ephemeral port) and the recorded
+ * shadow bind for getsockname(). No broker RPC, no relay, no association
+ * change. The tests pin the argument contract, the recorded-bind lifetime,
+ * the kernel errors and rollback, the option transfer, the automatic bind
+ * on connect/send with rollback on failure, and the teardown that releases
+ * the reserved port. */
+
+/* Bind a native (uncovered) UDP socket to 127.0.0.1:0 and hand back the
+ * kernel-chosen port. The caller owns the returned descriptor and closes it
+ * with real_close (or plain close: the fd is not covered). */
+static int bind_native_probe(uint16_t *port) {
+  struct sockaddr_in sin;
+  socklen_t len = sizeof(sin);
+  int fd = real_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(fd >= 0);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(real_bind(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(real_getsockname(fd, (struct sockaddr *)&sin, &len) == 0);
+  CHECK(len == sizeof(sin) && sin.sin_family == AF_INET);
+  CHECK(sin.sin_port != 0);
+  *port = ntohs(sin.sin_port);
+  return fd;
+}
+
+/* Argument checks run in order (EFAULT, EINVAL, EAFNOSUPPORT) before any
+ * state change, a bind across the full sockaddr_storage length is accepted,
+ * every failure leaves the socket unbound and bindable, and non-covered
+ * descriptors keep the libc path. */
+static void test_bind_arguments_and_uncovered(void) {
+  struct sockaddr_in sin, got;
+  struct sockaddr_in6 six = {0};
+  struct sockaddr_storage padded, unspec = {0};
+  int sv_one[2], sv_two[2], value, native;
+  socklen_t len;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_one) == 0);
+  obj = install_covered_endpoint(sv_one[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  six.sin6_family = AF_INET6;
+  unspec.ss_family = AF_UNSPEC;
+
+  errno = 0;
+  CHECK(bind(sv_one[1], NULL, sizeof(sin)) == -1 && errno == EFAULT);
+  errno = 0;
+  CHECK(bind(sv_one[1], (struct sockaddr *)&sin, sizeof(sin) - 1) == -1 &&
+        errno == EINVAL);
+  errno = 0;
+  CHECK(bind(sv_one[1], (struct sockaddr *)&sin,
+             sizeof(struct sockaddr_storage) + 1) == -1 &&
+        errno == EINVAL);
+  errno = 0;
+  CHECK(bind(sv_one[1], (struct sockaddr *)&unspec, sizeof(unspec)) == -1 &&
+        errno == EAFNOSUPPORT);
+  errno = 0;
+  CHECK(bind(sv_one[1], (struct sockaddr *)&six, sizeof(six)) == -1 &&
+        errno == EAFNOSUPPORT);
+
+  /* No partial record: the socket still reports 0.0.0.0:0 and a later bind
+   * succeeds (a failed bind does not mark the socket bound). */
+  len = sizeof(got);
+  CHECK(getsockname(sv_one[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+  CHECK(obj->reservation_fd == -1 && obj->reservation_bound == 0);
+  CHECK(obj->state == PXY_SOCKET_CREATED);
+  CHECK(bind(sv_one[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(obj->state == PXY_SOCKET_BOUND);
+
+  /* The full sockaddr_storage length is accepted; trailing bytes are
+   * ignored and the recorded name carries zero padding. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_two) == 0);
+  obj = install_covered_endpoint(sv_two[1]);
+  memset(&padded, 0x5A, sizeof(padded));
+  memcpy(&padded, &sin, sizeof(sin));
+  CHECK(bind(sv_two[1], (struct sockaddr *)&padded, sizeof(padded)) == 0);
+  memset(&got, 0x5A, sizeof(got));
+  len = sizeof(got);
+  CHECK(getsockname(sv_two[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(got) && got.sin_family == AF_INET &&
+        got.sin_port != 0 && got.sin_addr.s_addr == sin.sin_addr.s_addr);
+  {
+    size_t i;
+    for (i = 0; i < sizeof(got.sin_zero); i++)
+      CHECK(got.sin_zero[i] == 0);
+  }
+
+  /* An uncovered native socket keeps the libc bind path unchanged. */
+  native = real_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(native >= 0);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(native, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(native, (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+  value = 0;
+  len = sizeof(value);
+  CHECK(getsockopt(native, SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(value == 0);
+  CHECK(real_close(native) == 0);
+
+  CHECK(close(sv_one[1]) == 0);
+  CHECK(close(sv_two[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* A recorded bind (explicit or automatic) answers getsockname() and makes
+ * every later bind fail EINVAL without touching the original reservation —
+ * across connect() and connect(AF_UNSPEC) (2.3/2.4). */
+static void test_bind_recorded_lifetime(void) {
+  struct sockaddr_in sin, wild, peer, got;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  int sv[2], port;
+  socklen_t len;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  make_addr(&wild, "0.0.0.0", 0);
+  make_addr(&peer, "192.0.2.41", 4041);
+
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
+        got.sin_addr.s_addr == sin.sin_addr.s_addr);
+  port = ntohs(got.sin_port);
+  CHECK(obj->state == PXY_SOCKET_BOUND);
+  CHECK(obj->reservation_fd >= 0 && obj->reservation_bound == 1);
+  errno = 0;
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == -1 &&
+        errno == ENOTCONN);
+
+  /* Repeat binds fail EINVAL with the same address and with a different
+   * one, and leave the original bind and reservation untouched. */
+  errno = 0;
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EINVAL);
+  errno = 0;
+  CHECK(bind(sv[1], (struct sockaddr *)&wild, sizeof(wild)) == -1 &&
+        errno == EINVAL);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == htons(port) &&
+        got.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+
+  /* The bind is preserved across connect() and reported afterwards; a bind
+   * after the connect fails EINVAL as well. */
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &peer, sizeof(got)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == htons(port) &&
+        got.sin_addr.s_addr == sin.sin_addr.s_addr);
+  errno = 0;
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EINVAL);
+
+  /* And across the disconnect: the recorded bind is not cleared (2.5), the
+   * local name stays AF_INET with the same port. */
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  errno = 0;
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == -1 &&
+        errno == ENOTCONN);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port == htons(port));
+  errno = 0;
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EINVAL);
+  CHECK(obj->reservation_fd >= 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Kernel errors are produced by the kernel bind on the reservation socket
+ * and rolled back cleanly: EADDRNOTAVAIL for an unassigned address and
+ * EADDRINUSE for a port held by another socket, each leaving the socket
+ * unbound and bindable. */
+static void test_bind_kernel_errors_rollback(void) {
+  struct sockaddr_in sin, got;
+  int sv[2], holder;
+  uint16_t holder_port;
+  struct pxy_socket *obj;
+  socklen_t len;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+
+  /* An address assigned to no local interface fails EADDRNOTAVAIL. */
+  make_addr(&sin, "203.0.113.9", 0);
+  errno = 0;
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EADDRNOTAVAIL);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+  CHECK(obj->reservation_fd == -1 && obj->reservation_bound == 0);
+  CHECK(obj->state == PXY_SOCKET_CREATED);
+  /* A failed bind does not mark the socket bound: a later bind succeeds. */
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(close(sv[1]) == 0);
+
+  /* A port held by a native socket fails EADDRINUSE, including against the
+   * hidden reservation of another socket. */
+  holder = bind_native_probe(&holder_port);
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&sin, "127.0.0.1", (uint16_t)holder_port);
+  errno = 0;
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EADDRINUSE);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+  CHECK(obj->reservation_fd == -1 && obj->reservation_bound == 0);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(holder) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* The shadow bind options are consumed by the reservation socket: a
+ * SO_REUSEPORT pair binds the same exact address/port, a socket without the
+ * options is refused, and the reservation carries the kernel options. */
+static void test_bind_options_on_reservation(void) {
+  struct sockaddr_in sin, got;
+  int sv_a[2], sv_b[2], sv_c[2], probe, on = 1;
+  uint16_t port;
+  socklen_t len;
+  struct pxy_socket *a, *b, *c;
+
+  probe = bind_native_probe(&port);
+  CHECK(real_close(probe) == 0);
+  make_addr(&sin, "127.0.0.1", port);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_a) == 0);
+  a = install_covered_endpoint(sv_a[1]);
+  CHECK(setsockopt(sv_a[1], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+  CHECK(setsockopt(sv_a[1], SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
+  CHECK(bind(sv_a[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv_a[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == sin.sin_port &&
+        got.sin_addr.s_addr == sin.sin_addr.s_addr);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_b) == 0);
+  b = install_covered_endpoint(sv_b[1]);
+  CHECK(setsockopt(sv_b[1], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+  CHECK(setsockopt(sv_b[1], SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
+  CHECK(bind(sv_b[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(b->reservation_fd >= 0 && b->reservation_bound == 1);
+
+  /* The reservation socket of A carries the shadow options. */
+  len = sizeof(on);
+  CHECK(getsockopt(a->reservation_fd, SOL_SOCKET, SO_REUSEADDR, &on,
+                   &len) == 0 && on == 1);
+  on = 0;
+  len = sizeof(on);
+  CHECK(getsockopt(a->reservation_fd, SOL_SOCKET, SO_REUSEPORT, &on,
+                   &len) == 0 && on == 1);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_c) == 0);
+  c = install_covered_endpoint(sv_c[1]);
+  errno = 0;
+  CHECK(bind(sv_c[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EADDRINUSE);
+  CHECK(c->reservation_fd == -1);
+
+  CHECK(close(sv_a[1]) == 0);
+  CHECK(close(sv_b[1]) == 0);
+  CHECK(close(sv_c[1]) == 0);
+  CHECK(close(sv_a[0]) == 0);
+  CHECK(close(sv_b[0]) == 0);
+  CHECK(close(sv_c[0]) == 0);
+}
+
+/* The reservation socket is hidden: it is a real kernel AF_INET/SOCK_DGRAM
+ * descriptor, FD_CLOEXEC from creation, owned by the object and never a
+ * table entry, so it is not application-visible through dup or calls. */
+static void test_bind_reservation_socket_hidden(void) {
+  struct sockaddr_in sin;
+  struct stat st;
+  int sv[2], type = 0, domain = 0;
+  socklen_t len;
+  struct pxy_socket *obj;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(obj->reservation_fd >= 0);
+
+  CHECK(fcntl(obj->reservation_fd, F_GETFD) & FD_CLOEXEC);
+  CHECK(fstat(obj->reservation_fd, &st) == 0 && S_ISSOCK(st.st_mode));
+  len = sizeof(type);
+  CHECK(getsockopt(obj->reservation_fd, SOL_SOCKET, SO_TYPE, &type,
+                   &len) == 0 && type == SOCK_DGRAM);
+  len = sizeof(domain);
+  CHECK(getsockopt(obj->reservation_fd, SOL_SOCKET, SO_DOMAIN, &domain,
+                   &len) == 0 && domain == AF_INET);
+  CHECK(slot_snapshot(obj->reservation_fd).state == PXY_SLOT_EMPTY);
+
+  CHECK(close(sv[1]) == 0);
+}
+
+/* The first successful IPv4 connect() records the automatic 0.0.0.0:0 bind
+ * (2.5); it survives connect(AF_UNSPEC) and makes later binds EINVAL. */
+static void test_autobind_on_connect(void) {
+  struct sockaddr_in peer, got;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  int sv[2];
+  socklen_t len;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&peer, "192.0.2.51", 4051);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+  CHECK(obj->state == PXY_SOCKET_CONNECTED);
+  CHECK(obj->reservation_fd >= 0 && obj->reservation_bound == 1);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+
+  /* The automatic bind is preserved across the disconnect and keeps the
+   * reservation; a later bind is a repeat bind (EINVAL). */
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  CHECK(obj->state == PXY_SOCKET_DISCONNECTED);
+  CHECK(obj->reservation_fd >= 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0);
+  errno = 0;
+  make_addr(&peer, "127.0.0.1", 0);
+  CHECK(bind(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == -1 &&
+        errno == EINVAL);
+  CHECK(close(sv[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* The first send with a destination records the automatic bind once the
+ * frame is queued; argument-class failures precede it and a failed frame
+ * send rolls the new reservation back, leaving 0.0.0.0:0 and no reservation.
+ * recv* and getsockname never trigger it. */
+static void test_autobind_on_send_and_rollback(void) {
+  static unsigned char big[UDP_MAX_FRAME - UDP_FRAME_HEADER_SIZE + 1];
+  struct sockaddr_in dest, got;
+  unsigned char buf[8];
+  int sv[2], sv_dead[2], sv_plain[2], sv_arg[2];
+  socklen_t len;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  make_addr(&dest, "192.0.2.52", 4052);
+
+  /* A successful unconnected sendto commits 0.0.0.0:ephemeral. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  CHECK(sendto(sv[1], "ab", 2, 0, (struct sockaddr *)&dest,
+               sizeof(dest)) == 2);
+  CHECK(obj->reservation_fd >= 0 && obj->reservation_bound == 1);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+  drain_endpoint(sv[0]);
+  CHECK(close(sv[1]) == 0);
+  CHECK(close(sv[0]) == 0);
+
+  /* A dead endpoint peer turns the frame send into EPIPE (MSG_NOSIGNAL):
+   * the pending reservation is discarded and the socket stays unbound. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_dead) == 0);
+  obj = install_covered_endpoint(sv_dead[1]);
+  CHECK(close(sv_dead[0]) == 0);
+  errno = 0;
+  CHECK(sendto(sv_dead[1], "cd", 2, 0, (struct sockaddr *)&dest,
+               sizeof(dest)) == -1 && errno == EPIPE);
+  CHECK(obj->reservation_fd == -1 && obj->reservation_bound == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv_dead[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+  CHECK(close(sv_dead[1]) == 0);
+
+  /* EDESTADDRREQ (no destination, unconnected) precedes the auto-bind. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_plain) == 0);
+  obj = install_covered_endpoint(sv_plain[1]);
+  errno = 0;
+  CHECK(send(sv_plain[1], "ef", 2, 0) == -1 && errno == EDESTADDRREQ);
+  CHECK(obj->reservation_fd == -1);
+  len = sizeof(got);
+  CHECK(getsockname(sv_plain[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == 0);
+
+  /* EMSGSIZE (oversized payload) precedes the auto-bind too. */
+  memset(big, 0x2C, sizeof(big));
+  errno = 0;
+  CHECK(sendto(sv_plain[1], big, sizeof(big), 0, (struct sockaddr *)&dest,
+               sizeof(dest)) == -1 && errno == EMSGSIZE);
+  CHECK(obj->reservation_fd == -1);
+  len = sizeof(got);
+  CHECK(getsockname(sv_plain[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == 0);
+  CHECK(close(sv_plain[1]) == 0);
+  CHECK(close(sv_plain[0]) == 0);
+
+  /* recv and getsockname never record a bind. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_arg) == 0);
+  obj = install_covered_endpoint(sv_arg[1]);
+  errno = 0;
+  CHECK(recv(sv_arg[1], buf, sizeof(buf), MSG_DONTWAIT) == -1 && IS_EAGAIN);
+  len = sizeof(got);
+  CHECK(getsockname(sv_arg[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_port == 0);
+  CHECK(obj->reservation_fd == -1 && obj->reservation_bound == 0);
+  CHECK(close(sv_arg[1]) == 0);
+  CHECK(close(sv_arg[0]) == 0);
+
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Closing the last reference closes the reservation socket and releases the
+ * reserved port: while A holds it, B is refused with EADDRINUSE; after A is
+ * closed, C binds the same exact address/port. */
+static void test_bind_teardown_releases_port(void) {
+  struct sockaddr_in sin;
+  int sv_a[2], sv_b[2], sv_c[2], probe;
+  uint16_t port;
+  struct pxy_socket *a, *b, *c;
+
+  probe = bind_native_probe(&port);
+  CHECK(real_close(probe) == 0);
+  make_addr(&sin, "127.0.0.1", port);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_a) == 0);
+  a = install_covered_endpoint(sv_a[1]);
+  CHECK(bind(sv_a[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(a->reservation_fd >= 0);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_b) == 0);
+  b = install_covered_endpoint(sv_b[1]);
+  errno = 0;
+  CHECK(bind(sv_b[1], (struct sockaddr *)&sin, sizeof(sin)) == -1 &&
+        errno == EADDRINUSE);
+  CHECK(b->reservation_fd == -1);
+
+  CHECK(close(sv_a[1]) == 0);
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_c) == 0);
+  c = install_covered_endpoint(sv_c[1]);
+  CHECK(bind(sv_c[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  CHECK(c->reservation_fd >= 0);
+  CHECK(close(sv_b[1]) == 0);
+  CHECK(close(sv_c[1]) == 0);
+  CHECK(close(sv_b[0]) == 0);
+  CHECK(close(sv_c[0]) == 0);
+}
+
 int main(int argc, char **argv) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -5620,6 +6125,14 @@ int main(int argc, char **argv) {
   test_sockopts_shadowed_bind_options();
   test_sockopts_unsupported_explicit_errors();
   test_sockopts_dispatch_and_bad_fds();
+  test_bind_arguments_and_uncovered();
+  test_bind_recorded_lifetime();
+  test_bind_kernel_errors_rollback();
+  test_bind_options_on_reservation();
+  test_bind_reservation_socket_hidden();
+  test_autobind_on_connect();
+  test_autobind_on_send_and_rollback();
+  test_bind_teardown_releases_port();
   test_dup_shares_object();
   test_dup2_dup3_semantics();
   test_dup_concurrency();

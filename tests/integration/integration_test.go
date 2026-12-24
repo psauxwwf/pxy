@@ -1738,6 +1738,108 @@ func assertEchoPayloads(t *testing.T, echo *udpEchoServer, want []string, ordere
 	}
 }
 
+func TestUDPBindExplicit(t *testing.T) {
+	// Stage 2.4: an explicit loopback bind with a kernel-chosen port is a
+	// local reservation recorded in the shim; repeat binds and binds after
+	// connect and disconnect fail EINVAL; the bound socket still round-trips
+	// through the full UDP ASSOCIATE relay and the mock observes exactly the
+	// one association for the client's single socket.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP bind client: %v\n%s", err, out)
+	}
+	assertEchoPayloads(t, echo, []string{"bind-send"}, true)
+	assertUDPAssociateRequests(t, p, 1)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPBindWildcard(t *testing.T) {
+	// A 0.0.0.0:0 bind records the kernel-chosen port with the wildcard
+	// address and the socket still round-trips through the relay.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-wildcard", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP wildcard bind client: %v\n%s", err, out)
+	}
+	assertEchoPayloads(t, echo, []string{"wildcard-send"}, true)
+	assertUDPAssociateRequests(t, p, 1)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPBindHeldPort(t *testing.T) {
+	// The echo server holds a real kernel UDP port: the covered bind of the
+	// same address/port fails EADDRINUSE by the kernel bind on the hidden
+	// reservation socket, records nothing and needs no proxy traffic.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-eaddrinuse", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP bind EADDRINUSE client: %v\n%s", err, out)
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none: %+v", len(requests), requests)
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPBindEADDRNOTAVAIL(t *testing.T) {
+	// An address assigned to no local interface fails EADDRNOTAVAIL, leaves
+	// the socket unbound and bindable, and never reaches the proxy.
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-eaddrnotavail", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("UDP bind EADDRNOTAVAIL client: %v\n%s", err, out)
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none: %+v", len(requests), requests)
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPBindErrors(t *testing.T) {
+	// Argument failures (EFAULT, EINVAL, EAFNOSUPPORT) precede any state
+	// change; a bind after the automatic bind of the first connect — and
+	// still after its disconnect — is the repeat-bind EINVAL (2.4/2.5).
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-errors", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP bind errors client: %v\n%s", err, out)
+	}
+	// The second socket only connects (auto-bind is local); it sends
+	// nothing, so the mock observed no SOCKS5 request at all.
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none: %+v", len(requests), requests)
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPBindAutomatic(t *testing.T) {
+	// Stage 2.5: the first successful connect records the automatic
+	// 0.0.0.0:ephemeral bind with no explicit bind; the socket round-trips
+	// through the relay; the recorded bind survives the disconnect.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-auto", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP automatic bind client: %v\n%s", err, out)
+	}
+	assertEchoPayloads(t, echo, []string{"auto-bind-send"}, true)
+	assertUDPAssociateRequests(t, p, 1)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPBindOnly(t *testing.T) {
+	// Stage 2.6 negative: a bind-only socket reserves its local port but
+	// creates no relay and sends no UDP ASSOCIATE; its bounded receive
+	// times out client-side instead of delivering or blocking forever.
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-only", "127.0.0.1", "1"); err != nil {
+		t.Fatalf("UDP bind-only client: %v\n%s", err, out)
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none: %+v", len(requests), requests)
+	}
+	p.waitRelays(t, 0)
+}
+
 func TestUDPProxyRelayDup(t *testing.T) {
 	// Stage 16.6: dup across the relay. The mode dups one covered socket
 	// and exchanges datagrams through the original, a dup() copy, a
