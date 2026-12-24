@@ -18,9 +18,10 @@ import threading
 # CPython's HTTP client exercises the actual libc hostname interception path.
 HTTP_CLIENT = """
 import errno, http.client, sys
+host, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 try:
-    conn = http.client.HTTPConnection("localhost", int(sys.argv[1]), timeout=3)
-    conn.request("GET", sys.argv[2])
+    conn = http.client.HTTPConnection(host, port, timeout=3)
+    conn.request("GET", path)
     response = conn.getresponse()
     body = response.read()
     conn.close()
@@ -48,8 +49,17 @@ try:
     addr = (infos[0][4][0], port)
     if mode == "connected":
         sock.connect(addr)
+        peer = sock.getpeername()
+        if peer[0] != addr[0] or peer[1] != addr[1]:
+            print("connected UDP peer mismatch: got %r, want %r" % (peer, addr), file=sys.stderr)
+            sys.exit(74)
         sock.send(token)
-        data = sock.recv(2048)
+        data, source = sock.recvfrom(2048)
+        # Reverse DNAT must restore the pre-DNAT peer as the reply source so
+        # the connected socket's peer filter admits the datagram.
+        if source[0] != addr[0] or source[1] != addr[1]:
+            print("connected UDP source mismatch: got %r, want %r" % (source, addr), file=sys.stderr)
+            sys.exit(75)
     else:
         sock.sendto(token, addr)
         data, _ = sock.recvfrom(2048)
@@ -76,6 +86,45 @@ def alternate_port(port, *excluded):
         if candidate not in avoid:
             return candidate
     raise RuntimeError("could not choose an alternate port")
+
+
+def http_client_args(host, port, path):
+    return [sys.executable, "-c", HTTP_CLIENT, host, str(port), path]
+
+
+def discover_wildcard_hostname():
+    """Pick a dotted loopback hostname from /etc/hosts for a wildcard match.
+
+    The broker resolves localname rules through the system resolver, so a
+    name listed as 127.0.0.1 in /etc/hosts resolves locally without network
+    access or system changes. Deriving the pattern from that name keeps the
+    positive wildcard test portable across distro /etc/hosts spellings.
+    """
+    try:
+        lines = (
+            Path("/etc/hosts")
+            .read_text(encoding="utf-8", errors="replace")
+            .splitlines()
+        )
+    except OSError as exc:
+        raise RuntimeError(f"cannot read /etc/hosts for localname wildcard test: {exc}")
+    for line in lines:
+        fields = line.split("#", 1)[0].split()
+        if len(fields) < 2 or fields[0] != "127.0.0.1":
+            continue
+        for raw_name in fields[1:]:
+            name = raw_name.lower().rstrip(".")
+            if (
+                not name
+                or name.startswith(".")
+                or name.endswith(".")
+                or "." not in name
+            ):
+                continue
+            return name, "*" + name[name.index(".") :]
+    raise RuntimeError(
+        "no dotted 127.0.0.1 hostname in /etc/hosts for positive localname wildcard test"
+    )
 
 
 def main():
@@ -186,7 +235,9 @@ def main():
             ]
 
         curl_args = curl_args_for("127.0.0.1")
-        hostname_args = [sys.executable, "-c", HTTP_CLIENT, str(port), path]
+        hostname_args = http_client_args("localhost", port, path)
+        wildcard_host, wildcard_pattern = discover_wildcard_hostname()
+        wildcard_http_args = http_client_args(wildcard_host, port, path)
 
         def request(label, args, rules=None, blocked_code=None):
             before = len(hits)
@@ -274,6 +325,26 @@ def main():
             "localnet: [{network: 192.0.2.0/24}]\n",
             blocked_code=7,
         )
+        # localnet is matched as an OR over all entries; no first-match
+        # shadowing exists, so a later matching rule still bypasses.
+        request(
+            "localnet: nonmatching rules followed by matching rule bypass proxy",
+            curl_args,
+            "localnet: [\n"
+            "  {network: 192.0.2.0/24},\n"
+            f"  {{network: 127.0.0.0/8, port: {wrong_http_port}}},\n"
+            f"  {{network: 127.0.0.0/8, port: {port}}},\n"
+            "]\n",
+        )
+        request(
+            "localnet: multiple nonmatching rules stay proxied",
+            curl_args,
+            "localnet: [\n"
+            "  {network: 192.0.2.0/24},\n"
+            f"  {{network: 127.0.0.0/8, port: {wrong_http_port}}},\n"
+            "]\n",
+            blocked_code=7,
+        )
         request("local HTTP server reachable through libc DNS", hostname_args)
         request(
             "no localname: dead proxy blocks request",
@@ -303,6 +374,22 @@ def main():
             "localname: [other.invalid]\n",
             blocked_code=70,
         )
+        request(
+            f"localname: nonmatching entry then wildcard {wildcard_pattern} bypasses proxy",
+            wildcard_http_args,
+            f"localname: [other.invalid, '{wildcard_pattern}']\n",
+        )
+        request(
+            "localname: nonmatching wildcard then matching exact host bypasses proxy",
+            hostname_args,
+            "localname: ['*.invalid', localhost]\n",
+        )
+        request(
+            "localname: multiple nonmatching rules stay proxied",
+            wildcard_http_args,
+            "localname: [other.invalid, '*.invalid', localhost]\n",
+            blocked_code=70,
+        )
         dnat_ip = "203.0.113.10"
         dnat_rule = f"dnat: [{{from: '{dnat_ip}:{port}', to: '127.0.0.1:{port}'}}]\n"
         request(
@@ -320,6 +407,41 @@ def main():
             "DNAT wrong from port keeps destination proxied",
             curl_args_for(dnat_ip),
             f"dnat: [{{from: '{dnat_ip}:{wrong_http_port}', to: '127.0.0.1:{port}'}}]\n"
+            "localnet: [{network: 127.0.0.0/8}]\n",
+            blocked_code=7,
+        )
+        request(
+            "DNAT: port-specific rule wins over earlier address-only rule",
+            curl_args_for(dnat_ip),
+            "dnat: [\n"
+            f"  {{from: '{dnat_ip}', to: '127.0.0.1:{wrong_http_port}'}},\n"
+            f"  {{from: '{dnat_ip}:{port}', to: '127.0.0.1:{port}'}},\n"
+            "]\n"
+            "localnet: [{network: 127.0.0.0/8}]\n",
+        )
+        request(
+            "DNAT: first matching port-specific rule wins",
+            curl_args_for(dnat_ip),
+            "dnat: [\n"
+            f"  {{from: '{dnat_ip}:{port}', to: '127.0.0.1:{port}'}},\n"
+            f"  {{from: '{dnat_ip}:{port}', to: '127.0.0.1:{wrong_http_port}'}},\n"
+            "]\n"
+            "localnet: [{network: 127.0.0.0/8}]\n",
+        )
+        request(
+            "DNAT: omitted destination port preserves original port",
+            curl_args_for(dnat_ip),
+            "dnat: [\n"
+            f"  {{from: '{dnat_ip}', to: '127.0.0.1'}},\n"
+            "]\n"
+            "localnet: [{network: 127.0.0.0/8}]\n",
+        )
+        request(
+            "DNAT: nonmatching address rule keeps destination proxied",
+            curl_args_for(dnat_ip),
+            "dnat: [\n"
+            f"  {{from: '203.0.113.99:{port}', to: '127.0.0.1:{port}'}},\n"
+            "]\n"
             "localnet: [{network: 127.0.0.0/8}]\n",
             blocked_code=7,
         )
@@ -376,11 +498,59 @@ def main():
             blocked_code=71,
         )
         udp_request(
+            "UDP localnet: nonmatching rules followed by matching rule bypass proxy",
+            "unconnected",
+            "127.0.0.1",
+            udp_token,
+            rules=(
+                "localnet: [\n"
+                "  {network: 192.0.2.0/24},\n"
+                f"  {{network: 127.0.0.0/8, port: {wrong_udp_port}}},\n"
+                f"  {{network: 127.0.0.0/8, port: {udp_port}}},\n"
+                "]\n"
+            ),
+        )
+        udp_request(
+            "UDP localnet: multiple nonmatching rules stay proxied",
+            "unconnected",
+            "127.0.0.1",
+            udp_token,
+            rules=(
+                "localnet: [\n"
+                "  {network: 192.0.2.0/24},\n"
+                f"  {{network: 127.0.0.0/8, port: {wrong_udp_port}}},\n"
+                "]\n"
+            ),
+            blocked_code=71,
+        )
+        udp_request(
             "UDP localname: exact hostname bypasses proxy",
             "unconnected",
             "localhost",
             udp_token,
             rules="localname: [localhost]\n",
+        )
+        udp_request(
+            f"UDP localname: wildcard {wildcard_pattern} matches {wildcard_host}",
+            "unconnected",
+            wildcard_host,
+            udp_token,
+            rules=f"localname: ['{wildcard_pattern}']\n",
+        )
+        udp_request(
+            "UDP localname: nonmatching entry then matching wildcard bypasses proxy",
+            "unconnected",
+            wildcard_host,
+            udp_token,
+            rules=f"localname: [other.invalid, '{wildcard_pattern}']\n",
+        )
+        udp_request(
+            "UDP localname: multiple nonmatching rules stay proxied",
+            "unconnected",
+            wildcard_host,
+            udp_token,
+            rules="localname: [other.invalid, '*.invalid', localhost]\n",
+            blocked_code=71,
         )
         udp_request(
             "UDP localname: wildcard does not match bare parent",
@@ -396,6 +566,128 @@ def main():
             "localhost",
             udp_token,
             rules="",
+            blocked_code=71,
+        )
+        udp_dnat_rule = (
+            f"dnat: [{{from: '{dnat_ip}:{udp_port}', to: '127.0.0.1:{udp_port}'}}]\n"
+        )
+        udp_request(
+            "UDP DNAT + localnet: rewritten local echo bypasses proxy",
+            "unconnected",
+            dnat_ip,
+            udp_token,
+            rules=udp_dnat_rule + "localnet: [{network: 127.0.0.0/8}]\n",
+        )
+        udp_request(
+            "UDP DNAT without localnet: dead proxy drops datagram",
+            "unconnected",
+            dnat_ip,
+            udp_token,
+            rules=udp_dnat_rule,
+            blocked_code=71,
+        )
+        udp_request(
+            "UDP DNAT: port-specific rule wins over earlier address-only rule",
+            "unconnected",
+            dnat_ip,
+            udp_token,
+            rules=(
+                "dnat: [\n"
+                f"  {{from: '{dnat_ip}', to: '127.0.0.1:{wrong_udp_port}'}},\n"
+                f"  {{from: '{dnat_ip}:{udp_port}', to: '127.0.0.1:{udp_port}'}},\n"
+                "]\n"
+                "localnet: [{network: 127.0.0.0/8}]\n"
+            ),
+        )
+        udp_request(
+            "UDP DNAT: omitted destination port preserves original port",
+            "unconnected",
+            dnat_ip,
+            udp_token,
+            rules=(
+                "dnat: [\n"
+                f"  {{from: '{dnat_ip}', to: '127.0.0.1'}},\n"
+                "]\n"
+                "localnet: [{network: 127.0.0.0/8}]\n"
+            ),
+        )
+        udp_request(
+            "UDP DNAT: nonmatching address rule keeps destination proxied",
+            "unconnected",
+            dnat_ip,
+            udp_token,
+            rules=(
+                "dnat: [\n"
+                f"  {{from: '203.0.113.99:{udp_port}', to: '127.0.0.1:{udp_port}'}},\n"
+                "]\n"
+                "localnet: [{network: 127.0.0.0/8}]\n"
+            ),
+            blocked_code=71,
+        )
+        udp_request(
+            "UDP connected: local echo server reachable",
+            "connected",
+            "127.0.0.1",
+            udp_token,
+        )
+        udp_request(
+            "UDP connected no localnet: dead proxy drops datagram",
+            "connected",
+            "127.0.0.1",
+            udp_token,
+            rules="",
+            blocked_code=71,
+        )
+        udp_request(
+            "UDP connected localnet: matching network and port bypasses proxy",
+            "connected",
+            "127.0.0.1",
+            udp_token,
+            rules=f"localnet: [{{network: 127.0.0.0/8, port: {udp_port}}}]\n",
+        )
+        udp_request(
+            "UDP connected localnet: wrong port does not bypass proxy",
+            "connected",
+            "127.0.0.1",
+            udp_token,
+            rules=f"localnet: [{{network: 127.0.0.0/8, port: {wrong_udp_port}}}]\n",
+            blocked_code=71,
+        )
+        udp_request(
+            "UDP connected localname: exact hostname bypasses proxy",
+            "connected",
+            "localhost",
+            udp_token,
+            rules="localname: [localhost]\n",
+        )
+        udp_request(
+            f"UDP connected localname: wildcard {wildcard_pattern} matches {wildcard_host}",
+            "connected",
+            wildcard_host,
+            udp_token,
+            rules=f"localname: ['{wildcard_pattern}']\n",
+        )
+        udp_request(
+            "UDP connected no localname: dead proxy drops hostname datagram",
+            "connected",
+            "localhost",
+            udp_token,
+            rules="",
+            blocked_code=71,
+        )
+        udp_request(
+            "UDP connected DNAT + localnet: rewritten echo bypasses proxy with peer restored",
+            "connected",
+            dnat_ip,
+            udp_token,
+            rules=udp_dnat_rule + "localnet: [{network: 127.0.0.0/8}]\n",
+        )
+        udp_request(
+            "UDP connected DNAT without localnet: dead proxy drops datagram",
+            "connected",
+            dnat_ip,
+            udp_token,
+            rules=udp_dnat_rule,
             blocked_code=71,
         )
     print(
