@@ -99,17 +99,24 @@ enum {
  * points at a reference-counted pxy_socket object shared by dup and fork copies
  * in this process. Shared fields live in pxy_socket under obj->lock; only the
  * fd number, slot generation and descriptor flags (FD_CLOEXEC) are per-fd.
- * exec drops all shim state with the old address space; fork snapshots the
- * table and objects through pxy_state_init()'s pthread_atfork handlers.
+ * exec drops all shim state with the old address space. fork snapshots the
+ * table and objects: pxy_state_init()'s pthread_atfork handlers take the
+ * locks around fork and reinitialize the child eagerly, but glibc's atfork
+ * handler order is an implementation detail (another library's child handler
+ * may run first and call an intercepted hook while table.lock is still held
+ * from prepare). Every hook therefore enters through pxy_enter(), which
+ * lazily rebuilds the child state on first use whenever the recorded owner
+ * PID is not the current process.
  *
  * Lock order is fixed: table.lock -> object locks in ascending id order
  * (table.objects is kept sorted by id). Never take table.lock while holding
  * an object lock; drop object locks before blocking on broker RPC or I/O.
+ * Covered close() holds table.lock across the kernel close and slot removal
+ * so hooks and fork prepare observe either the live slot or the closed one.
  */
 enum pxy_slot_state {
   PXY_SLOT_EMPTY = 0, /* not a covered UDP descriptor */
-  PXY_SLOT_COVERED,   /* live fd entry pointing at obj */
-  PXY_SLOT_CLOSING    /* close() detached it; object ref drops at finish */
+  PXY_SLOT_COVERED    /* live fd entry pointing at obj */
 };
 
 enum pxy_socket_state {
@@ -173,7 +180,7 @@ struct pxy_fd_entry {
   int cloexec;         /* per-fd FD_CLOEXEC shadow; kernel is authoritative */
   dev_t dev;           /* endpoint identity captured on install; guards */
   ino_t ino;           /* against fd-number reuse after a bypassed close */
-  struct pxy_socket *obj; /* valid for COVERED and CLOSING */
+  struct pxy_socket *obj; /* valid when state == PXY_SLOT_COVERED */
 };
 
 struct pxy_fd_ref {
@@ -185,8 +192,6 @@ struct pxy_fd_ref {
 
 struct pxy_table {
   pthread_mutex_t lock;
-  pthread_cond_t close_cond;   /* broadcast when active_closes reaches 0 */
-  unsigned int active_closes;  /* covered close calls between begin and finish */
   struct pxy_fd_entry *fds;
   size_t nfds;
   struct pxy_socket **objects; /* registry sorted by object id for atfork */
@@ -202,15 +207,18 @@ struct pxy_table {
 #define PXY_INTERNAL_UNUSED
 #endif
 
-static struct pxy_table table = {
-    .lock = PTHREAD_MUTEX_INITIALIZER,
-    .close_cond = PTHREAD_COND_INITIALIZER};
+static struct pxy_table table = {.lock = PTHREAD_MUTEX_INITIALIZER};
+/* PID of the process that owns the current table/object snapshot. Zero until
+ * initialize() runs; pxy_after_fork() refreshes it in a fork child. */
+static _Atomic pid_t owner_pid;
 static _Thread_local unsigned int pxy_internal_depth;
 
 static void pxy_state_init(void);
 static void pxy_fork_prepare(void);
 static void pxy_fork_parent(void);
 static void pxy_fork_child(void);
+static void pxy_after_fork(void);
+static void pxy_enter(void);
 static struct pxy_socket *pxy_socket_create(void) PXY_INTERNAL_UNUSED;
 static void pxy_socket_destroy(struct pxy_socket *obj) PXY_INTERNAL_UNUSED;
 static int pxy_table_install_locked(int fd, struct pxy_socket *obj, int cloexec,
@@ -218,7 +226,6 @@ static int pxy_table_install_locked(int fd, struct pxy_socket *obj, int cloexec,
 static int pxy_table_install(int fd, struct pxy_socket *obj, int cloexec,
                              uint32_t *generation) PXY_INTERNAL_UNUSED;
 static int pxy_slot_is_covered_locked(int fd);
-static int pxy_slot_closing_locked(int fd);
 static void pxy_slot_drop_locked(int fd);
 static int pxy_socket_begin_activation(struct pxy_socket *obj);
 static void pxy_socket_finish_activation(struct pxy_socket *obj, int success);
@@ -229,17 +236,6 @@ static int pxy_fd_ref_check(const struct pxy_fd_ref *ref)
     PXY_INTERNAL_UNUSED;
 static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
 static int pxy_fd_ref_reject(struct pxy_fd_ref *ref, int error)
-    PXY_INTERNAL_UNUSED;
-/* Begin/finish-close serialization (Stage 3.5/10.7/12.5): begin marks a
- * covered slot CLOSING under table.lock and counts the in-flight close
- * (1 = claimed, 0 = nothing live to close, -1 = a close is already in flight
- * and the caller must fail EBADF), the kernel close runs without the table
- * lock, and finish drops the slot, releases the object reference exactly once
- * and decrements the active close count (waking fork's atfork prepare, which
- * waits for no CLOSING slot to be inherited). */
-static int pxy_table_begin_close(int fd, uint32_t expected_generation,
-                                 uint32_t *generation) PXY_INTERNAL_UNUSED;
-static int pxy_table_finish_close(int fd, uint32_t generation)
     PXY_INTERNAL_UNUSED;
 /* Hidden reservation socket and automatic bind (2.4/2.5); defined with the
  * bind/connect transitions, needed earlier by the send path. */
@@ -398,6 +394,11 @@ static void initialize(void) {
   real_splice = symbol("splice");
   real_sendfile = symbol("sendfile");
   real_sendfile64 = symbol("sendfile64");
+  /* pthread_once() re-runs initialize() in a fork child (its recorded fork
+   * generation goes stale); never overwrite the inherited nonzero owner_pid
+   * there, or pxy_enter() would skip the lazy child recovery. */
+  if (atomic_load_explicit(&owner_pid, memory_order_relaxed) == 0)
+    atomic_store_explicit(&owner_pid, getpid(), memory_order_release);
   pxy_state_init();
 }
 
@@ -690,14 +691,6 @@ static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) {
   if (fd < 0)
     return 0;
   pthread_mutex_lock(&table.lock);
-  if (pxy_slot_closing_locked(fd)) {
-    /* close() claimed this covered descriptor and its kernel close is still
-     * in flight: report the post-close state (EBADF) instead of falling
-     * through to the Unix SOCK_SEQPACKET endpoint or a reused number. */
-    pthread_mutex_unlock(&table.lock);
-    errno = EBADF;
-    return -1;
-  }
   if (!pxy_slot_is_covered_locked(fd)) {
     pthread_mutex_unlock(&table.lock);
     return 0;
@@ -776,95 +769,6 @@ static int pxy_fd_ref_reject(struct pxy_fd_ref *ref, int error) {
   return -1;
 }
 
-/* True while a close() has claimed fd and its kernel close is still running
- * (Stage 3.5/12.5): the CLOSING slot belongs to the pending close, so other
- * hooks must neither use nor replace that descriptor number. */
-static int pxy_slot_closing_locked(int fd) {
-  return fd >= 0 && (size_t)fd < table.nfds &&
-         table.fds[fd].state == PXY_SLOT_CLOSING;
-}
-
-static int pxy_table_begin_close(int fd, uint32_t expected_generation,
-                                 uint32_t *generation) {
-  struct pxy_fd_entry *slot;
-  if (fd < 0)
-    return 0;
-  pthread_mutex_lock(&table.lock);
-  if (pxy_slot_closing_locked(fd)) {
-    /* Another close claimed this number and its kernel close is in flight:
-     * report the post-close state instead of issuing a second close, which
-     * could hit a descriptor created at the reused number (Stage 12.5). */
-    pthread_mutex_unlock(&table.lock);
-    return -1;
-  }
-  if (!pxy_slot_is_covered_locked(fd)) {
-    pthread_mutex_unlock(&table.lock);
-    return 0;
-  }
-  slot = &table.fds[fd];
-  if (expected_generation != 0 &&
-      slot->generation != expected_generation) {
-    pthread_mutex_unlock(&table.lock);
-    return 0;
-  }
-  slot->state = PXY_SLOT_CLOSING;
-  table.active_closes++;
-  if (generation)
-    *generation = slot->generation;
-  pthread_mutex_unlock(&table.lock);
-  return 1;
-}
-
-/* Complete one close claim and wake a fork waiting for the slot to settle.
- * Called under table.lock on every path after a successful begin_close. */
-static void pxy_table_end_close_locked(void) {
-  if (table.active_closes == 0)
-    return;
-  table.active_closes--;
-  if (table.active_closes == 0)
-    pthread_cond_broadcast(&table.close_cond);
-}
-
-static int pxy_table_finish_close(int fd, uint32_t generation) {
-  struct pxy_fd_entry *slot;
-  struct pxy_socket *obj = NULL;
-  int free_obj = 0;
-  int saved = errno;
-  if (fd < 0 || generation == 0)
-    return 0;
-  pthread_mutex_lock(&table.lock);
-  if ((size_t)fd >= table.nfds) {
-    pxy_table_end_close_locked();
-    pthread_mutex_unlock(&table.lock);
-    errno = saved;
-    return 0;
-  }
-  slot = &table.fds[fd];
-  if (slot->state != PXY_SLOT_CLOSING || slot->fd != fd ||
-      slot->generation != generation) {
-    pxy_table_end_close_locked();
-    pthread_mutex_unlock(&table.lock);
-    errno = saved;
-    return 0;
-  }
-  obj = slot->obj;
-  slot->state = PXY_SLOT_EMPTY;
-  slot->fd = -1;
-  slot->cloexec = 0;
-  slot->dev = 0;
-  slot->ino = 0;
-  slot->obj = NULL;
-  /* Keep the old nonzero generation; the next install gets a fresh one. */
-  if (obj)
-    free_obj = pxy_object_unref_locked(obj);
-  pxy_table_end_close_locked();
-  pthread_mutex_unlock(&table.lock);
-  if (free_obj)
-    pxy_socket_free(obj);
-  errno = saved;
-  return 1;
-}
-
 static int pxy_socket_find_fd_locked(const struct pxy_socket *obj) {
   for (size_t i = 0; i < table.nfds; i++) {
     const struct pxy_fd_entry *slot = &table.fds[i];
@@ -886,13 +790,11 @@ static int pxy_socket_find_fd_locked(const struct pxy_socket *obj) {
  * preserved for the caller of fork(). */
 static void pxy_fork_prepare(void) {
   int saved = errno;
+  pthread_once(&once, initialize);
   pthread_mutex_lock(&table.lock);
-  /* A fork must never snapshot a CLOSING slot: the kernel close and slot
-   * cleanup happen without the table lock, so wait for every in-flight
-   * covered close to finish before taking the object locks. The cond wait
-   * drops table.lock while waiting, so closing threads can complete. */
-  while (table.active_closes > 0)
-    pthread_cond_wait(&table.close_cond, &table.lock);
+  /* close() holds table.lock across the kernel close and slot removal, so
+   * acquiring it here waits for every in-flight covered close before taking
+   * the object locks and snapshotting the table. */
   for (size_t i = 0; i < table.nobjects; i++)
     pthread_mutex_lock(&table.objects[i]->lock);
   for (size_t i = 0; i < table.nobjects; i++) {
@@ -914,14 +816,26 @@ static void pxy_fork_parent(void) {
   pthread_mutex_unlock(&table.lock);
 }
 
-static void pxy_fork_child(void) {
+/* Idempotent child-side rebuild, usable both from the eager atfork child
+ * handler and lazily from pxy_enter() when another library's atfork handler
+ * (or a raw fork bypassing pthread_atfork) calls an intercepted hook first.
+ * The guard makes repeated entries after the first recovery a no-op.
+ *
+ * The child inherits only the descriptors in its own copy of the table.
+ * Parent threads may have held transient pins (refs > descriptors) while
+ * blocked in I/O at the fork instant; those pins do not exist in the child,
+ * so rebuild every refcount from the inherited slots instead of trusting the
+ * copied counts. Reinitialize each object lock before any object can be
+ * destroyed, while no other threads exist in the child. */
+static void pxy_after_fork(void) {
+  int saved = errno;
   size_t keep = 0;
-  /* The child inherits only the descriptors in its own copy of the table.
-   * Parent threads may have held transient pins (refs > descriptors) while
-   * blocked in I/O at the fork instant; those pins do not exist in the child,
-   * so rebuild every refcount from the inherited slots instead of trusting
-   * the copied counts. Reinitialize each object lock before any object can be
-   * destroyed, while no other threads exist in the child. */
+  pid_t self = getpid();
+  if (atomic_load_explicit(&owner_pid, memory_order_relaxed) == self) {
+    errno = saved;
+    return;
+  }
+  (void)pthread_mutex_init(&table.lock, NULL);
   for (size_t i = 0; i < table.nobjects; i++) {
     struct pxy_socket *obj = table.objects[i];
     (void)pthread_mutex_init(&obj->lock, NULL);
@@ -931,17 +845,8 @@ static void pxy_fork_child(void) {
     struct pxy_fd_entry *slot = &table.fds[fd];
     if (slot->state == PXY_SLOT_EMPTY || !slot->obj)
       continue;
-    /* A close in flight in the parent has no thread to finish it in the
-     * child; let the slot count as an inherited descriptor again so the
-     * child owns releasing it (a stale kernel fd is reaped on next use). */
-    if (slot->state == PXY_SLOT_CLOSING)
-      slot->state = PXY_SLOT_COVERED;
     slot->obj->refs++;
   }
-  (void)pthread_mutex_init(&table.lock, NULL);
-  (void)pthread_cond_init(&table.close_cond, NULL);
-  table.active_closes = 0;
-  pxy_internal_depth = 0;
   /* Compact the registry in place, freeing objects with no inherited
    * descriptor (for example ones kept alive only by a parent pin). */
   for (size_t i = 0; i < table.nobjects; i++) {
@@ -955,7 +860,14 @@ static void pxy_fork_child(void) {
   }
   table.nobjects = keep;
   pxy_internal_depth = 0;
+  atomic_store_explicit(&owner_pid, self, memory_order_release);
+  errno = saved;
 }
+
+/* Eager child path: the fast path when our child handler runs before any
+ * intercepted call. pxy_after_fork() is a no-op if lazy recovery already
+ * ran from another atfork handler. */
+static void pxy_fork_child(void) { pxy_after_fork(); }
 
 /* Registration must be idempotent: pthread_once() re-runs initialize() in
  * every fork() child (its recorded fork generation goes stale across fork),
@@ -969,6 +881,16 @@ static void pxy_state_init(void) {
     return;
   registered = 1;
   (void)pthread_atfork(pxy_fork_prepare, pxy_fork_parent, pxy_fork_child);
+}
+
+/* Every intercepted hook enters through pxy_enter(). pthread_once() may
+ * re-run initialize() in a fork child (which preserves the inherited
+ * owner_pid); comparing it with getpid() then lazily recovers the child
+ * before any table/object lock is touched. */
+static void pxy_enter(void) {
+  pthread_once(&once, initialize);
+  if (atomic_load_explicit(&owner_pid, memory_order_acquire) != getpid())
+    pxy_after_fork();
 }
 
 static void request(unsigned char *req, int op, const void *ip,
@@ -2338,7 +2260,7 @@ static int status(const unsigned char *reply) {
 
 int socket(int domain, int type, int protocol) {
   int fd, covered;
-  pthread_once(&once, initialize);
+  pxy_enter();
   /* Determine coverage from the caller's original arguments, before any
    * descriptor replacement can turn a socket into a Unix endpoint. Internal
    * RPC calls (Unix stream sockets) and ordinary TCP/Unix/IPv6 sockets stay on
@@ -2444,59 +2366,46 @@ rollback:
 }
 
 /* Stage 12.5 close bookkeeping for covered UDP descriptors (Stage 3.5/2.9):
- * under table.lock the covered slot is marked CLOSING (fresh generation on
- * the next install), the kernel endpoint descriptor is closed without the
- * table lock held, and finish drops the slot and releases exactly one object
- * reference. The shared socket object, its shadow state and its reservation
- * fd survive while any duplicate or in-flight pinned reference remains; the
- * last release frees the object, and the broker association ends by itself
+ * table.lock is held across the kernel close and slot removal, so concurrent
+ * hooks and fork's prepare handler see either the live covered slot or the
+ * fully closed one, never a half-finished close. Removing the slot releases
+ * exactly one object reference (fresh generation on the next install); the
+ * shared socket object, its shadow state and its reservation fd survive while
+ * any duplicate or pinned reference remains, and the last release frees the
+ * object and closes its reservation. The broker association ends by itself
  * when the kernel closes the last endpoint copy (broker EOF, Stage 7.7) —
  * the shim never manages association teardown here and never closes the
- * descriptor twice. All dup variants and F_DUPFD* share the socket object
- * with per-fd fd number, generation and FD_CLOEXEC flag (2.9/12.4), and
- * fork/exec remain Stage 12.6/12.7. */
+ * descriptor twice. A close error (e.g. EIO) still removes the slot and
+ * releases the reference; closed fds are not restored, and errno is
+ * preserved. All dup variants and F_DUPFD* share the socket object with
+ * per-fd fd number, generation and FD_CLOEXEC flag (2.9/12.4), and fork/exec
+ * remain Stage 12.6/12.7. */
 int close(int fd) {
-  int result, saved, begun;
-  uint32_t generation = 0;
-  pthread_once(&once, initialize);
+  int result, saved;
+  pxy_enter();
   if (pxy_internal_depth > 0 || fd < 0)
     return real_close(fd);
-  begun = pxy_table_begin_close(fd, 0, &generation);
-  if (begun < 0) {
-    /* A concurrent close already claimed the number: its slot is CLOSING and
-     * the descriptor is logically closed, so POSIX double close fails EBADF
-     * without a second kernel close (which could hit a reused number). */
-    errno = EBADF;
-    return -1;
-  }
-  if (begun == 0)
+  pthread_mutex_lock(&table.lock);
+  if (!pxy_slot_is_covered_locked(fd)) {
+    pthread_mutex_unlock(&table.lock);
     return real_close(fd);
+  }
   result = real_close(fd);
   saved = errno;
-  /* Drop the CLOSING slot and release the object reference; on a close
-   * error (e.g. EIO) the slot stays removed, closed fds are not restored. */
-  (void)pxy_table_finish_close(fd, generation);
-  if (result < 0)
-    errno = saved;
+  pxy_slot_drop_locked(fd);
+  pthread_mutex_unlock(&table.lock);
+  errno = saved;
   return result;
 }
 
 int dup(int oldfd) {
   struct pxy_socket *src;
   int newfd, saved;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth > 0 || oldfd < 0)
     return real_dup(oldfd);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(oldfd)) {
-    if (pxy_slot_closing_locked(oldfd)) {
-      /* A close is in flight on this number (Stage 12.5): serializing with
-       * it reports the post-close state, EBADF, instead of duplicating a
-       * descriptor whose object is being released. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
-      return -1;
-    }
     newfd = real_dup(oldfd);
     saved = errno;
     pthread_mutex_unlock(&table.lock);
@@ -2533,26 +2442,11 @@ int dup2(int oldfd, int newfd) {
   dev_t src_dev;
   ino_t src_ino;
   int result, saved = 0;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth > 0 || oldfd < 0 || newfd < 0)
     return real_dup2(oldfd, newfd);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(oldfd)) {
-    if (pxy_slot_closing_locked(oldfd)) {
-      /* Source is being closed (Stage 12.5): report the post-close EBADF
-       * instead of duplicating a descriptor that is being released. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
-      return -1;
-    }
-    if (oldfd != newfd && pxy_slot_closing_locked(newfd)) {
-      /* The kernel dup2 would close and replace a number whose covered
-       * close is still in flight; the pending close would then destroy the
-       * fresh duplicate. Serialize to the post-close EBADF (Stage 12.5). */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
-      return -1;
-    }
     result = real_dup2(oldfd, newfd);
     saved = errno;
     if (result >= 0 && oldfd != newfd)
@@ -2570,14 +2464,6 @@ int dup2(int oldfd, int newfd) {
     if (src->refs == UINT_MAX) {
       pthread_mutex_unlock(&table.lock);
       errno = EOVERFLOW;
-      return -1;
-    }
-    if (pxy_slot_closing_locked(newfd)) {
-      /* Target's covered close is in flight (Stage 12.5): the kernel dup2
-       * would be undone by the pending close, so report the post-close
-       * EBADF and change no state. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
       return -1;
     }
     if (pxy_table_reserve_locked((size_t)newfd + 1) < 0) {
@@ -2624,24 +2510,11 @@ int dup3(int oldfd, int newfd, int flags) {
   dev_t src_dev;
   ino_t src_ino;
   int result, saved = 0;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth > 0 || oldfd < 0 || newfd < 0)
     return real_dup3(oldfd, newfd, flags);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(oldfd)) {
-    if (pxy_slot_closing_locked(oldfd)) {
-      /* Source is being closed (Stage 12.5): post-close EBADF. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
-      return -1;
-    }
-    if (oldfd != newfd && pxy_slot_closing_locked(newfd)) {
-      /* Target's covered close is in flight (Stage 12.5): post-close EBADF
-       * instead of a duplicate the pending close would destroy. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
-      return -1;
-    }
     result = real_dup3(oldfd, newfd, flags);
     saved = errno;
     if (result >= 0 && oldfd != newfd)
@@ -2659,13 +2532,6 @@ int dup3(int oldfd, int newfd, int flags) {
     if (src->refs == UINT_MAX) {
       pthread_mutex_unlock(&table.lock);
       errno = EOVERFLOW;
-      return -1;
-    }
-    if (pxy_slot_closing_locked(newfd)) {
-      /* Target's covered close is in flight (Stage 12.5): post-close EBADF
-       * and no state change. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
       return -1;
     }
     if (pxy_table_reserve_locked((size_t)newfd + 1) < 0) {
@@ -2718,7 +2584,7 @@ int fcntl(int fd, int cmd, ...) {
   unsigned long arg;
   struct pxy_socket *src;
   int result, saved = 0;
-  pthread_once(&once, initialize);
+  pxy_enter();
   /* The third fcntl argument is absent for F_GETFD/F_GETFL-style commands.
    * Reading one pointer-sized variadic word regardless is the standard
    * interposition practice: the register/stack slot exists on the supported
@@ -2730,13 +2596,6 @@ int fcntl(int fd, int cmd, ...) {
     return real_fcntl(fd, cmd, arg);
   pthread_mutex_lock(&table.lock);
   if (!pxy_slot_is_covered_locked(fd)) {
-    if (pxy_slot_closing_locked(fd)) {
-      /* A close is in flight on this number (Stage 12.5): report the
-       * post-close EBADF instead of duplicating a released descriptor. */
-      pthread_mutex_unlock(&table.lock);
-      errno = EBADF;
-      return -1;
-    }
     result = real_fcntl(fd, cmd, arg);
     saved = errno;
     pthread_mutex_unlock(&table.lock);
@@ -3178,13 +3037,12 @@ static void pxy_udp_synthetic_dns_refresh(void) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void pxy_udp_synthetic_dns_init(void) {
   pxy_udp_synthetic_dns_refresh();
-  /* Register atfork handlers at load time, before other libraries (libuv,
-   * V8, ...) register their own. glibc runs child handlers in registration
-   * order: if another library's child handler runs before pxy_fork_child, any
-   * intercepted call it makes (e.g. libuv writing its signal pipe) tries to
-   * lock table.lock while it is still held from pxy_fork_prepare and
-   * deadlocks the child. */
-  pxy_state_init();
+  /* Atfork handlers are registered by initialize() when the shim is first
+   * used, not here at load time. Handler order across libraries is an
+   * implementation detail, so correctness does not depend on being first:
+   * pxy_enter() lazily recovers the child by PID if another library's child
+   * handler (e.g. libuv writing its signal pipe) calls a hook before
+   * pxy_fork_child, while pxy_fork_child remains the eager fast path. */
 }
 #endif
 
@@ -3349,7 +3207,7 @@ static int pxy_udp_connect(const struct pxy_fd_ref *ref,
 }
 
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   struct pxy_fd_ref ref;
   int pinned;
   /* Identify a covered UDP descriptor from the shim table before the TCP
@@ -3427,7 +3285,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
 int bind(int fd, const struct sockaddr *addr, socklen_t len) {
   struct pxy_fd_ref ref;
   int pinned, result, saved;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     pinned = pxy_table_pin(fd, &ref);
     if (pinned < 0)
@@ -3445,7 +3303,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
 
 ssize_t sendto(int fd, const void *buf, size_t len, int flags,
                const struct sockaddr *addr, socklen_t addrlen) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3464,7 +3322,7 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
 }
 
 ssize_t send(int fd, const void *buf, size_t len, int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3484,7 +3342,7 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
 
 ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
                  struct sockaddr *addr, socklen_t *addrlen) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3503,7 +3361,7 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
 }
 
 ssize_t recv(int fd, void *buf, size_t len, int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3522,7 +3380,7 @@ ssize_t recv(int fd, void *buf, size_t len, int flags) {
 }
 
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3541,7 +3399,7 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
 }
 
 ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3567,7 +3425,7 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
  * rejected, including vlen == 0, so the rejection is unconditional. Other
  * descriptors keep the native libc batching path. */
 int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3582,7 +3440,7 @@ int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
 
 int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
              struct timespec *timeout) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3609,7 +3467,7 @@ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
  * be a covered fd, whatever the other end, length or flags. Other
  * descriptors keep the native libc calls. */
 int shutdown(int fd, int how) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3624,7 +3482,7 @@ int shutdown(int fd, int how) {
 
 ssize_t splice(int fd_in, off64_t *off_in, int fd_out, off64_t *off_out,
                size_t len, unsigned int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd_in, &ref);
@@ -3644,7 +3502,7 @@ ssize_t splice(int fd_in, off64_t *off_in, int fd_out, off64_t *off_out,
 }
 
 ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(out_fd, &ref);
@@ -3664,7 +3522,7 @@ ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count) {
 }
 
 ssize_t sendfile64(int out_fd, int in_fd, off64_t *offset, size_t count) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(out_fd, &ref);
@@ -3684,7 +3542,7 @@ ssize_t sendfile64(int out_fd, int in_fd, off64_t *offset, size_t count) {
 }
 
 ssize_t read(int fd, void *buf, size_t len) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3702,7 +3560,7 @@ ssize_t read(int fd, void *buf, size_t len) {
 }
 
 ssize_t write(int fd, const void *buf, size_t len) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3720,7 +3578,7 @@ ssize_t write(int fd, const void *buf, size_t len) {
 }
 
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3739,7 +3597,7 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     struct pxy_fd_ref ref;
     int pinned = pxy_table_pin(fd, &ref);
@@ -3767,7 +3625,7 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
 int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
   struct pxy_fd_ref ref;
   int pinned, result, saved;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     pinned = pxy_table_pin(fd, &ref);
     if (pinned < 0)
@@ -3786,7 +3644,7 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
 int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen) {
   struct pxy_fd_ref ref;
   int pinned, result, saved;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     pinned = pxy_table_pin(fd, &ref);
     if (pinned < 0)
@@ -3811,7 +3669,7 @@ int getsockopt(int fd, int level, int optname, void *optval,
                socklen_t *optlen) {
   struct pxy_fd_ref ref;
   int pinned, result, saved;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     pinned = pxy_table_pin(fd, &ref);
     if (pinned < 0)
@@ -3832,7 +3690,7 @@ int setsockopt(int fd, int level, int optname, const void *optval,
                socklen_t optlen) {
   struct pxy_fd_ref ref;
   int pinned, result, saved;
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (pxy_internal_depth == 0) {
     pinned = pxy_table_pin(fd, &ref);
     if (pinned < 0)
@@ -3866,7 +3724,7 @@ static int resolve(const char *name, struct in_addr *ip) {
 
 int getaddrinfo(const char *node, const char *service,
                 const struct addrinfo *hints, struct addrinfo **res) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   struct in_addr ip;
   struct in6_addr ip6;
   if (!node || (hints && (hints->ai_flags & AI_NUMERICHOST)) ||
@@ -3901,7 +3759,7 @@ int getaddrinfo(const char *node, const char *service,
 }
 
 void freeaddrinfo(struct addrinfo *res) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   real_freeaddrinfo(res);
 }
 
@@ -3924,7 +3782,7 @@ static struct hostent *hostent_result(const char *name, struct in_addr ip) {
 }
 
 struct hostent *gethostbyname(const char *name) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   struct in_addr ip;
   if (!name) {
     h_errno = HOST_NOT_FOUND;
@@ -3957,7 +3815,7 @@ static int reverse(const void *ip, char *name) {
 
 int getnameinfo(const struct sockaddr *addr, socklen_t len, char *host,
                 socklen_t hostlen, char *serv, socklen_t servlen, int flags) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (!addr || addr->sa_family != AF_INET || len < sizeof(struct sockaddr_in) ||
       !host || !hostlen || (flags & NI_NUMERICHOST))
     return real_getnameinfo(addr, len, host, hostlen, serv, servlen, flags);
@@ -3978,7 +3836,7 @@ int getnameinfo(const struct sockaddr *addr, socklen_t len, char *host,
 }
 
 struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type) {
-  pthread_once(&once, initialize);
+  pxy_enter();
   if (type != AF_INET || len != 4)
     return real_gethostbyaddr(addr, len, type);
   char name[256];

@@ -926,7 +926,13 @@ event-loop behavior for covered UDP sockets.
   the instant of `fork`; `parent` releases them and `child` reinitializes all
   shim mutexes/condition variables. Thus a multi-threaded parent cannot leave
   a child with a permanently locked mutex, and activation/peer/fd replacement
-  is quiescent across the fork.
+  is quiescent across the fork. Handler order across libraries is an
+  implementation detail (another library's child handler may run before
+  `pxy_fork_child`), so the state is also self-recovering: every intercepted
+  hook enters through `pxy_enter()`, which compares the recorded owner PID
+  with `getpid()` and lazily runs the same idempotent child rebuild before
+  touching any lock (covering third-party early child handlers and raw forks
+  that bypass `pthread_atfork`). `pxy_fork_child` remains the eager fast path.
 - Each process gets an independent copy of the shim table and socket objects
   with reference counts reflecting its own inherited descriptors; state changes
   after `fork` (connect/disconnect, shadow bind, options, refcounts) are not
@@ -1292,7 +1298,7 @@ struct pxy_socket {              /* one logical covered UDP socket */
 };
 
 struct pxy_fd_entry {            /* one slot per fd number */
-    unsigned char state;         /* EMPTY, COVERED, CLOSING */
+    unsigned char state;         /* EMPTY, COVERED */
     uint32_t generation;         /* never 0; fresh on every install */
     struct pxy_socket *obj;      /* valid only when state == COVERED */
 };
@@ -1338,7 +1344,10 @@ struct pxy_table {
 - `obj->lock` protects logical state (`connected`, `peer`, shadow bind/options,
   reservation fd lifecycle, endpoint state). No broker RPC, blocking I/O or
   user-callback/allocator operation (other than the explicitly allowed malloc)
-  is performed while holding `table.lock` or `obj->lock`. An operation that
+  is performed while holding `table.lock` or `obj->lock`, except that covered
+  `close()` holds `table.lock` across the kernel `close` syscall and slot
+  removal so hooks, `dup*` and `fork` prepare observe either the live slot or
+  the fully closed one. An operation that
   must block or talk to the broker snapshots the needed state under the lock,
   releases it, performs the RPC/syscall, then reacquires the lock to validate
   the generation/id and commit. If the slot or object was closed/replaced
@@ -1384,14 +1393,16 @@ struct pxy_table {
     a mixed one. If the kernel `dup2` fails (`EBADF`, `EINVAL`, etc.), no table
     state changes.
 - `close(fd)`: under `table.lock`, look up the slot; if `EMPTY`, delegate
-  unchanged. If `COVERED`, transition the slot to `CLOSING`/remove it (fresh
-  generation on future reuse), release `table.lock`, issue the real `close`
-  on that fd number, and finally drop the object reference under its lock;
-  the object drops its reservation fd when `refs` reaches zero. Marking the
-  slot before the syscall prevents a concurrent duplicate `close` from closing
-  the same fd twice and prevents a stale entry from being treated as live. If
-  `close` reports an error (e.g. `EIO`), the slot remains removed; closed fds
-  are not restored.
+  unchanged. If `COVERED`, keep `table.lock` held across the real `close` on
+  that fd number and the slot removal (fresh generation on future reuse),
+  releasing exactly one object reference; the object drops its reservation fd
+  when `refs` reaches zero. Holding `table.lock` across both steps serializes
+  the close with every concurrent hook, duplicate `close`, `dup*` target
+  replacement and `fork` prepare, so they observe either the live covered slot
+  or the fully closed one, never a half-finished close, and a duplicate
+  `close` cannot close the same fd twice. If `close` reports an error (e.g.
+  `EIO`), the slot is still removed and the reference released; closed fds are
+  not restored and the error `errno` is preserved.
 - The hidden reservation fd is owned by the object, not an application slot;
   it is closed when the object is freed or replaced during a failed bind
   rollback, and it never participates in application fd-number refcounts.
@@ -1412,8 +1423,9 @@ struct pxy_table {
   non-socket file that inherited the same number.
 - Operations check slot state, not merely the fd number: `EMPTY` means delegate
   to the real syscall (even if the fd is a covered endpoint that lost its shim
-  state across `exec`), `COVERED` means use `obj`, and `CLOSING` is serialized
-  with the close. Closing an unrelated fd never clears another slot's state.
+  state across `exec`), `COVERED` means use `obj`, and a covered `close` holds
+  `table.lock` so it is serialized with every other hook. Closing an unrelated
+  fd never clears another slot's state.
 - A `dup2`/`dup3` target replacement and a concurrent covered operation use the
   same table/object lock protocol so the operation sees a consistent
   `(fd, generation, obj)` tuple. The old object survives while any duplicate
@@ -1422,15 +1434,22 @@ struct pxy_table {
 ### `fork` and process boundaries
 
 - The shim registers `pthread_atfork` handlers. `prepare` acquires
-  `table.lock`, then every live object lock in sorted `id`/address order, so at
-  the instant of `fork` no other thread holds a shim lock and no activation,
-  `connect`, option update, `dup2` or `close` bookkeeping is in progress.
+  `table.lock` (waiting for any covered `close()` to finish its kernel close
+  and slot removal, which both happen under that lock), then every live object
+  lock in sorted `id`/address order, so at the instant of `fork` no other
+  thread holds a shim lock and no activation, `connect`, option update, `dup2`
+  or `close` bookkeeping is in progress.
   `parent` releases the object locks in reverse order and then `table.lock`.
   `child` does not merely unlock inherited mutexes (which may be inconsistent
   after `fork` in a multithreaded process): it reinitializes `table.lock` and
   each object's `pthread_mutex_t`, rebuilds/keeps the registry, resets any
   thread-local recursion flag for the sole child thread, and resumes only with
-  locks in the unlocked state.
+  locks in the unlocked state. The same rebuild is exposed as an idempotent
+  `pxy_after_fork()` guarded by the recorded owner PID; `pxy_fork_child` calls
+  it eagerly, and `pxy_enter()` invokes it lazily on the first intercepted hook
+  in a child whose owner PID still names the parent (for example when another
+  library's atfork child handler runs first or a raw `fork` bypasses
+  `pthread_atfork`).
 - After `fork`, each process has an independent COW copy of the table, entries,
   objects and refcounts. The child's `refs` counts the descriptors inherited in
   that child (equal to the parent's at fork time), not a shared count. Logical

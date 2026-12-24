@@ -4005,16 +4005,6 @@ static int count_covered_slots(void) {
   return count;
 }
 
-static int count_closing_slots(void) {
-  int count = 0;
-  pthread_mutex_lock(&table.lock);
-  for (size_t fd = 0; fd < table.nfds; fd++)
-    if (table.fds[fd].state == PXY_SLOT_CLOSING)
-      count++;
-  pthread_mutex_unlock(&table.lock);
-  return count;
-}
-
 static size_t count_objects(void) {
   size_t objects;
   pthread_mutex_lock(&table.lock);
@@ -4472,10 +4462,10 @@ static void test_close_shared_object_lifecycle(void) {
 
 /* Stage 12.5: close() racing covered send/recv on duplicates of one object,
  * and close racing dup2 over the same target number. Pinned references keep
- * the object alive under in-flight calls, the CLOSING mark keeps the kernel
- * close single-shot and stops dup2 from replacing a number whose close is in
- * flight, so every worker observes only completed operations or clean errnos
- * (EBADF, EAGAIN) — never a crash or a double free. */
+ * the object alive under in-flight calls, and table.lock held across close
+ * serializes the kernel close and slot removal with every other hook, so each
+ * worker observes only completed operations or clean errnos (EBADF, EAGAIN) —
+ * never a crash or a double free. */
 struct close_io_arg {
   int fd;
   int shared;
@@ -4649,14 +4639,14 @@ static void test_close_concurrent_io(void) {
   }
 }
 
-/* Stage 12.5 regression: while close() has marked a covered slot CLOSING and
- * its kernel close is still in flight, every concurrent hook on that fd must
- * report the post-close EBADF. Letting the pin treat the slot as uncovered
- * falls through to the Unix SOCK_SEQPACKET endpoint: getsockname() reports
- * AF_UNIX, getsockopt(SO_TYPE) reports SOCK_SEQPACKET, shutdown() succeeds,
- * send() writes an unframed record and recv() returns unframed bytes. The
- * gate blocks real_close() after the CLOSING mark to hold that window
- * deterministically. */
+/* Stage 12.5 regression: close() holds table.lock across real_close() and
+ * slot removal, so every concurrent hook on that fd blocks on table.lock and
+ * then reports the post-close EBADF. Letting a hook treat the slot as
+ * uncovered would fall through to the Unix SOCK_SEQPACKET endpoint during the
+ * close window: getsockname() reports AF_UNIX, getsockopt(SO_TYPE) reports
+ * SOCK_SEQPACKET, shutdown() succeeds, send() writes an unframed record and
+ * recv() returns unframed bytes. The gate blocks real_close() while the
+ * closer still owns table.lock to hold that window deterministically. */
 static pthread_mutex_t closing_gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t closing_gate_cond = PTHREAD_COND_INITIALIZER;
 static int closing_gate_fd = -1;
@@ -4689,16 +4679,78 @@ static void *closing_gate_closer(void *arg) {
   return NULL;
 }
 
-static void test_close_closing_hooks(void) {
-  int sv[2], value, on = 1, slots_base;
+struct closing_hook_arg {
+  int fd;
+  int on;
+  struct sockaddr_in peer;
+  atomic_int started;
+  atomic_int finished;
+};
+
+static void *closing_hook_worker(void *arg) {
+  struct closing_hook_arg *work = arg;
+  struct sockaddr_in name;
+  socklen_t len;
+  int value;
+  unsigned char buf[16];
+
+  atomic_store(&work->started, 1);
+  errno = 0;
+  CHECK(send(work->fd, "ping", 4, MSG_DONTWAIT) == -1 && errno == EBADF);
+  errno = 0;
+  CHECK(sendto(work->fd, "ping", 4, MSG_DONTWAIT,
+               (const struct sockaddr *)&work->peer, sizeof(work->peer)) ==
+            -1 &&
+        errno == EBADF);
+  errno = 0;
+  CHECK(recv(work->fd, buf, sizeof(buf), MSG_DONTWAIT) == -1 &&
+        errno == EBADF);
+  memset(&name, 0, sizeof(name));
+  len = sizeof(name);
+  errno = 0;
+  CHECK(recvfrom(work->fd, buf, sizeof(buf), MSG_DONTWAIT,
+                 (struct sockaddr *)&name, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(name);
+  memset(&name, 0, sizeof(name));
+  errno = 0;
+  CHECK(getsockname(work->fd, (struct sockaddr *)&name, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(name);
+  memset(&name, 0, sizeof(name));
+  errno = 0;
+  CHECK(getpeername(work->fd, (struct sockaddr *)&name, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(value);
+  value = 0;
+  errno = 0;
+  CHECK(getsockopt(work->fd, SOL_SOCKET, SO_TYPE, &value, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(value);
+  value = 0;
+  errno = 0;
+  CHECK(getsockopt(work->fd, SOL_SOCKET, SO_DOMAIN, &value, &len) == -1 &&
+        errno == EBADF);
+  errno = 0;
+  CHECK(setsockopt(work->fd, SOL_SOCKET, SO_REUSEADDR, &work->on,
+                   sizeof(work->on)) == -1 &&
+        errno == EBADF);
+  errno = 0;
+  CHECK(shutdown(work->fd, SHUT_RDWR) == -1 && errno == EBADF);
+  atomic_store(&work->finished, 1);
+  return NULL;
+}
+
+static void test_close_serializes_hooks(void) {
+  int sv[2], slots_base;
   size_t objects_base;
   struct pxy_socket *obj;
-  struct pxy_fd_entry snap;
-  struct sockaddr_in peer, name;
-  socklen_t len;
+  struct sockaddr_in peer;
   struct closing_gate_arg work;
-  pthread_t closer;
-  unsigned char buf[16], raw[16];
+  struct closing_hook_arg hooks;
+  pthread_t closer, hooker;
+  struct timespec pause = {0, 1000000L};
+  unsigned char raw[16];
   ssize_t n;
 
   slots_base = count_covered_slots();
@@ -4726,48 +4778,21 @@ static void test_close_closing_hooks(void) {
     pthread_cond_wait(&closing_gate_cond, &closing_gate_lock);
   pthread_mutex_unlock(&closing_gate_lock);
 
-  /* close() is now blocked in real_close() with the slot marked CLOSING. */
-  snap = slot_snapshot(sv[1]);
-  CHECK(snap.state == PXY_SLOT_CLOSING && snap.fd == sv[1]);
+  /* close() is now blocked in real_close() while still holding table.lock,
+   * and the covered slot is still live in the table. */
+  CHECK(pthread_mutex_trylock(&table.lock) == EBUSY);
 
-  errno = 0;
-  CHECK(send(sv[1], "ping", 4, MSG_DONTWAIT) == -1 && errno == EBADF);
-  errno = 0;
-  CHECK(sendto(sv[1], "ping", 4, MSG_DONTWAIT, (const struct sockaddr *)&peer,
-               sizeof(peer)) == -1 &&
-        errno == EBADF);
-  errno = 0;
-  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1 && errno == EBADF);
-  memset(&name, 0, sizeof(name));
-  len = sizeof(name);
-  errno = 0;
-  CHECK(recvfrom(sv[1], buf, sizeof(buf), MSG_DONTWAIT,
-                 (struct sockaddr *)&name, &len) == -1 &&
-        errno == EBADF);
-  memset(&name, 0, sizeof(name));
-  errno = 0;
-  CHECK(getsockname(sv[1], (struct sockaddr *)&name, &len) == -1 &&
-        errno == EBADF);
-  len = sizeof(name);
-  memset(&name, 0, sizeof(name));
-  errno = 0;
-  CHECK(getpeername(sv[1], (struct sockaddr *)&name, &len) == -1 &&
-        errno == EBADF);
-  len = sizeof(value);
-  value = 0;
-  errno = 0;
-  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == -1 &&
-        errno == EBADF);
-  len = sizeof(value);
-  value = 0;
-  errno = 0;
-  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_DOMAIN, &value, &len) == -1 &&
-        errno == EBADF);
-  errno = 0;
-  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == -1 &&
-        errno == EBADF);
-  errno = 0;
-  CHECK(shutdown(sv[1], SHUT_RDWR) == -1 && errno == EBADF);
+  hooks.fd = sv[1];
+  hooks.on = 1;
+  hooks.peer = peer;
+  atomic_store(&hooks.started, 0);
+  atomic_store(&hooks.finished, 0);
+  CHECK(pthread_create(&hooker, NULL, closing_hook_worker, &hooks) == 0);
+  while (!atomic_load(&hooks.started))
+    nanosleep(&pause, &pause);
+  nanosleep(&pause, &pause);
+  /* Every hook serializes on table.lock and cannot complete before close(). */
+  CHECK(atomic_load(&hooks.finished) == 0);
 
   /* No hook reached the endpoint: the peer received no unframed send and
    * the queued raw record is still untouched. */
@@ -4782,6 +4807,7 @@ static void test_close_closing_hooks(void) {
   pthread_cond_broadcast(&closing_gate_cond);
   pthread_mutex_unlock(&closing_gate_lock);
   CHECK(pthread_join(closer, NULL) == 0);
+  CHECK(pthread_join(hooker, NULL) == 0);
   real_close = closing_gate_saved_close;
   closing_gate_fd = -1;
   CHECK(work.result == 0);
@@ -4798,8 +4824,8 @@ static void test_close_closing_hooks(void) {
  * 3.5) requires that a reused fd number never matches a stale entry: every
  * slot install takes a fresh generation and records the endpoint's kernel
  * identity (st_dev/st_ino), every hook pins the slot through an
- * identity-checked lookup, and the CLOSING mark serializes close against
- * dup/double close. These tests adversarially verify that a number left
+ * identity-checked lookup, and table.lock held across close serializes close
+ * against dup/double close and fork prepare. These tests adversarially verify that a number left
  * stale by a raw close, or freed and reused by a regular file, pipe,
  * socketpair or epoll descriptor, is never served with the old covered
  * socket's state, and that closing a number another thread is pinned on
@@ -5296,14 +5322,20 @@ static void test_concurrent_close_send_reuse(void) {
  * pthread_atfork handlers (pxy_fork_prepare/pxy_fork_parent/pxy_fork_child,
  * Stage 2.9/3.5) lock the table and every object lock around fork and
  * reinitialize all shim mutexes in the child, so the child never inherits a
- * locked mutex from a thread that held one at the fork instant. These tests
- * fork while other threads contend the shim locks, run covered-socket calls
- * in the child (which must not deadlock), and verify that the child's table
- * and object copies are independent: state changes in one process are
- * invisible to the other, while the inherited kernel descriptors keep
- * sharing one open file description (a close in the child leaves the
- * parent's endpoint and its association copy alive). alarm() bounds every
- * fork so a deadlock fails the test instead of hanging it. */
+ * locked mutex from a thread that held one at the fork instant. Because
+ * glibc's atfork handler order is an implementation detail, every
+ * intercepted hook enters through pxy_enter(), which compares owner_pid with
+ * getpid() and lazily runs the idempotent pxy_after_fork() rebuild before
+ * touching any lock: a third-party child handler or a raw fork bypassing
+ * pthread_atfork therefore recovers the child state on its first hook, while
+ * pxy_fork_child remains the eager fast path. These tests fork while other
+ * threads contend the shim locks, run covered-socket calls in the child
+ * (which must not deadlock), and verify that the child's table and object
+ * copies are independent: state changes in one process are invisible to the
+ * other, while the inherited kernel descriptors keep sharing one open file
+ * description (a close in the child leaves the parent's endpoint and its
+ * association copy alive). alarm() bounds every fork so a deadlock fails the
+ * test instead of hanging it. */
 
 static void fail_child(const char *what) {
   fprintf(stderr, "FAIL(child): %s (errno=%d: %s)\n", what, errno,
@@ -5634,13 +5666,13 @@ static void test_fork_multithreaded_no_deadlock(void) {
   }
 }
 
-/* fork() racing an in-flight covered close: close() marks the slot CLOSING,
- * closes the kernel fd without the table lock, and only then calls
- * finish_close(). The atfork prepare handler must wait for that close to
- * finish so the child never inherits a CLOSING slot or a kernel descriptor
- * whose bookkeeping is still in flight. The close is paused inside the kernel
- * close via a gated real_close while fork() runs; the delayed releaser lets
- * fork() enter prepare with the close provably active (bounded by alarm). */
+/* fork() racing an in-flight covered close: close() holds table.lock across
+ * real_close() and slot removal, so the atfork prepare handler must wait on
+ * table.lock for that close to finish and the child never inherits a slot
+ * whose kernel descriptor is still being closed. The close is paused inside
+ * the kernel close via a gated real_close while fork() runs; the delayed
+ * releaser lets fork() enter prepare with the close provably active (bounded
+ * by alarm). */
 static int (*test_gated_libc_close)(int);
 static atomic_int test_gated_close_entered;
 static atomic_int test_gated_close_release;
@@ -5714,11 +5746,9 @@ static void test_fork_race_in_flight_close(void) {
     if (nanosleep(&pause, &pause) != 0 && errno != EINTR)
       break;
 
-  /* The close hooks must show one active close and a CLOSING slot now. */
-  pthread_mutex_lock(&table.lock);
-  CHECK(table.active_closes > 0);
-  CHECK(table.fds[dupfd].state == PXY_SLOT_CLOSING);
-  pthread_mutex_unlock(&table.lock);
+  /* close() owns table.lock while paused inside real_close(); fork()'s
+   * prepare handler will block on this lock until the close finishes. */
+  CHECK(pthread_mutex_trylock(&table.lock) == EBUSY);
 
   CHECK(pthread_create(&releaser, NULL, gated_close_releaser, NULL) == 0);
   alarm(60);
@@ -5730,9 +5760,9 @@ static void test_fork_race_in_flight_close(void) {
      * wrapper before any covered close goes through it. */
     atomic_store(&test_gated_close_release, 1);
     atomic_store(&test_gated_close_active, 0);
-    /* fork() waited for the in-flight close, so the slot is EMPTY and the
-     * kernel descriptor is already closed, never inherited as CLOSING. */
-    CHECK_CHILD(count_closing_slots() == 0);
+    /* fork() waited on table.lock for the in-flight close, so the slot is
+     * EMPTY and the kernel descriptor is already closed, never inherited
+     * mid-close. */
     CHECK_CHILD(count_covered_slots() == 1);
     CHECK_CHILD(count_objects() == 1);
     CHECK_CHILD(slot_snapshot(dupfd).state == PXY_SLOT_EMPTY);
@@ -5772,6 +5802,273 @@ static void test_fork_race_in_flight_close(void) {
   CHECK(count_covered_slots() == slots_base);
   CHECK(count_objects() == objects_base);
   CHECK(real_close(sv[0]) == 0);
+}
+
+
+/* Register a third-party atfork child handler before initialize() registers
+ * pxy's handlers (main() does this before its initialize() call). glibc runs
+ * child handlers in registration order, so this handler runs before
+ * pxy_fork_child while pxy_fork_prepare still holds table.lock from the
+ * parent: its intercepted write() would deadlock the old code. The active
+ * flag keeps the handler inert for every other fork in the suite. */
+static atomic_int fork_order_handler_active;
+static atomic_int fork_order_handler_ran;
+static int fork_order_pipe[2] = {-1, -1};
+
+static void fork_order_third_party_child(void) {
+  if (!atomic_load_explicit(&fork_order_handler_active, memory_order_relaxed))
+    return;
+  char token = 'X';
+  ssize_t n = write(fork_order_pipe[1], &token, 1);
+  if (n == 1)
+    atomic_store_explicit(&fork_order_handler_ran, 1, memory_order_relaxed);
+}
+
+static void test_fork_atfork_child_hook_order(void) {
+  int sv[2], value, status;
+  socklen_t len;
+  char token = 0;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  CHECK(pipe(fork_order_pipe) == 0);
+  atomic_store_explicit(&fork_order_handler_active, 1, memory_order_relaxed);
+  atomic_store_explicit(&fork_order_handler_ran, 0, memory_order_relaxed);
+
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30);
+    /* The handler ran before pxy_fork_child and its write() succeeded
+     * through the lazy pxy_enter() recovery path. */
+    CHECK_CHILD(atomic_load_explicit(&fork_order_handler_ran,
+                                     memory_order_relaxed) == 1);
+    CHECK_CHILD(atomic_load_explicit(&owner_pid, memory_order_acquire) ==
+                getpid());
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK_CHILD(value == SOCK_DGRAM);
+    CHECK_CHILD(close(sv[1]) == 0);
+    _exit(42);
+  }
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+  atomic_store_explicit(&fork_order_handler_active, 0, memory_order_relaxed);
+
+  ssize_t n = real_read(fork_order_pipe[0], &token, 1);
+  CHECK(n == 1 && token == 'X');
+  CHECK(real_close(fork_order_pipe[0]) == 0);
+  CHECK(real_close(fork_order_pipe[1]) == 0);
+  fork_order_pipe[0] = fork_order_pipe[1] = -1;
+
+  /* Parent copy is intact and still owned by the parent. */
+  CHECK(atomic_load_explicit(&owner_pid, memory_order_acquire) == getpid());
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+  CHECK(value == SOCK_DGRAM);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj->refs == 1);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Lazy recovery without pxy's atfork child handler: syscall(SYS_fork)
+ * bypasses pthread_atfork entirely, so prepare/parent/child never run. The
+ * parent deliberately holds table.lock and object locks across the fork,
+ * while objects carry transient pins from an in-flight hook. The child's
+ * first intercepted call must reinitialize the mutexes, recount refs from
+ * inherited slots, free pin-only objects (and their reservation fds), reset
+ * the recursion depth, and update owner_pid. Repeated recovery and subsequent
+ * hooks must be idempotent. */
+static void test_fork_lazy_recovery_raw_syscall(void) {
+  int sv_pin[2], sv_live[2], dupfd, res_pin, res_live, status;
+  struct sockaddr_in sin;
+  struct pxy_socket *obj_pin, *obj_live;
+  struct pxy_fd_ref ref_pin, ref_live;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  /* Object 1 is kept alive only by a parent pin after its slot was closed. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_pin) == 0);
+  obj_pin = install_covered_endpoint(sv_pin[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv_pin[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  res_pin = obj_pin->reservation_fd;
+  CHECK(res_pin >= 0);
+  CHECK(pxy_table_pin(sv_pin[1], &ref_pin) == 1 && ref_pin.obj == obj_pin);
+  CHECK(close(sv_pin[1]) == 0);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj_pin->refs == 1);
+  pthread_mutex_unlock(&table.lock);
+
+  /* Object 2 has two inherited slots plus a parent pin. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_live) == 0);
+  obj_live = install_covered_endpoint(sv_live[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv_live[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  res_live = obj_live->reservation_fd;
+  CHECK(res_live >= 0);
+  dupfd = dup(sv_live[1]);
+  CHECK(dupfd >= 0);
+  CHECK(pxy_table_pin(sv_live[1], &ref_live) == 1 &&
+        ref_live.obj == obj_live);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj_live->refs == 3);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(count_covered_slots() == slots_base + 2);
+  CHECK(count_objects() == objects_base + 2);
+
+  /* Hold the shim locks in the parent across the raw fork so the child
+   * inherits them locked; only lazy recovery can unlock its copy. */
+  pthread_mutex_lock(&table.lock);
+  pthread_mutex_lock(&obj_live->lock);
+  pthread_mutex_lock(&obj_pin->lock);
+  alarm(60);
+  pid_t pid = (pid_t)syscall(SYS_fork);
+  if (pid == 0) {
+    int value;
+    socklen_t len = sizeof(value);
+    /* First action in the child: an intercepted hook. */
+    CHECK_CHILD(getsockopt(sv_live[1], SOL_SOCKET, SO_TYPE, &value, &len) ==
+                0);
+    CHECK_CHILD(value == SOCK_DGRAM);
+    CHECK_CHILD(atomic_load_explicit(&owner_pid, memory_order_acquire) ==
+                getpid());
+    /* All inherited mutexes were reinitialized. */
+    pthread_mutex_lock(&table.lock);
+    pthread_mutex_unlock(&table.lock);
+    pthread_mutex_lock(&obj_live->lock);
+    pthread_mutex_unlock(&obj_live->lock);
+    /* refs count only the two inherited slots (parent pin dropped), and
+     * the pin-only object was freed with its reservation fd. */
+    pthread_mutex_lock(&table.lock);
+    CHECK_CHILD(table.fds[dupfd].state == PXY_SLOT_COVERED);
+    CHECK_CHILD(obj_live->refs == 2);
+    pthread_mutex_unlock(&table.lock);
+    CHECK_CHILD(count_covered_slots() == slots_base + 2);
+    CHECK_CHILD(count_objects() == objects_base + 1);
+    errno = 0;
+    CHECK_CHILD(real_fcntl(res_pin, F_GETFD) == -1 && errno == EBADF);
+    CHECK_CHILD(real_fcntl(res_live, F_GETFD) >= 0);
+    /* Repeated pxy_after_fork() is a no-op: errno, owner_pid, slots and
+     * refs are untouched (no double free or recount). */
+    errno = EAGAIN;
+    pxy_after_fork();
+    CHECK_CHILD(errno == EAGAIN);
+    pxy_after_fork();
+    CHECK_CHILD(errno == EAGAIN);
+    CHECK_CHILD(atomic_load_explicit(&owner_pid, memory_order_acquire) ==
+                getpid());
+    CHECK_CHILD(count_covered_slots() == slots_base + 2);
+    CHECK_CHILD(count_objects() == objects_base + 1);
+    pthread_mutex_lock(&table.lock);
+    CHECK_CHILD(obj_live->refs == 2);
+    pthread_mutex_unlock(&table.lock);
+    /* Several consecutive hooks still work and release the object once. */
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(dupfd, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK_CHILD(close(dupfd) == 0);
+    CHECK_CHILD(close(sv_live[1]) == 0);
+    CHECK_CHILD(count_covered_slots() == slots_base);
+    CHECK_CHILD(count_objects() == objects_base);
+    errno = 0;
+    CHECK_CHILD(real_fcntl(res_live, F_GETFD) == -1 && errno == EBADF);
+    _exit(42);
+  }
+  CHECK(pid > 0);
+  /* Parent's copy was never touched: release the locks it still holds. */
+  pthread_mutex_unlock(&obj_pin->lock);
+  pthread_mutex_unlock(&obj_live->lock);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  CHECK(atomic_load_explicit(&owner_pid, memory_order_acquire) == getpid());
+  pthread_mutex_lock(&table.lock);
+  CHECK(table.fds[dupfd].state == PXY_SLOT_COVERED);
+  CHECK(table.fds[dupfd].obj == obj_live);
+  CHECK(obj_live->refs == 3);
+  CHECK(obj_pin->refs == 1);
+  pthread_mutex_unlock(&table.lock);
+
+  pxy_fd_ref_unpin(&ref_live);
+  CHECK(obj_live->refs == 2);
+  CHECK(close(dupfd) == 0);
+  CHECK(close(sv_live[1]) == 0);
+  CHECK(count_objects() == objects_base + 1);
+  errno = 0;
+  CHECK(real_fcntl(res_live, F_GETFD) == -1 && errno == EBADF);
+  pxy_fd_ref_unpin(&ref_pin);
+  CHECK(count_objects() == objects_base);
+  errno = 0;
+  CHECK(real_fcntl(res_pin, F_GETFD) == -1 && errno == EBADF);
+  CHECK(real_close(sv_live[0]) == 0);
+  CHECK(real_close(sv_pin[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+}
+
+/* Prepare has already locked table.lock and every object lock for a foreign
+ * child handler (or raw fork) that enters a hook before pxy_fork_child runs.
+ * The child's intercepted hook must lazily recover the locks, while the
+ * parent still releases its copy through pxy_fork_parent(). */
+static void test_fork_prepare_without_child_handler(void) {
+  int sv[2], value, status;
+  socklen_t len;
+  struct sockaddr_in peer, got;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&peer, "192.0.2.80", 8800);
+  CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
+
+  alarm(60);
+  pxy_fork_prepare();
+  pid_t pid = (pid_t)syscall(SYS_fork);
+  if (pid == 0) {
+    /* No pthread_atfork child handler ran: locks are still held from the
+     * parent's prepare until this first hook lazily rebuilds them. */
+    CHECK_CHILD(atomic_load_explicit(&owner_pid, memory_order_acquire) !=
+                getpid());
+    len = sizeof(value);
+    CHECK_CHILD(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK_CHILD(value == SOCK_DGRAM);
+    CHECK_CHILD(atomic_load_explicit(&owner_pid, memory_order_acquire) ==
+                getpid());
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0);
+    len = sizeof(got);
+    CHECK_CHILD(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+    CHECK_CHILD(memcmp(&got, &peer, sizeof(got)) == 0);
+    pxy_after_fork();
+    CHECK_CHILD(close(sv[1]) == 0);
+    CHECK_CHILD(count_objects() == objects_base);
+    _exit(42);
+  }
+  CHECK(pid > 0);
+  pxy_fork_parent();
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  CHECK(obj->shared_filter == 1 && obj->kernel_filter == 0);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &peer, sizeof(got)) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
 }
 
 /* ---- Stage 12.7: exec() with and without FD_CLOEXEC ----
@@ -7943,6 +8240,11 @@ static void test_pinned_ref_revalidation_retarget(void) {
 }
 
 int main(int argc, char **argv) {
+  /* Register the third-party child handler before initialize() registers
+   * pxy's atfork handlers so it runs first in fork children. */
+  atomic_store_explicit(&fork_order_handler_active, 0, memory_order_relaxed);
+  atomic_store_explicit(&fork_order_handler_ran, 0, memory_order_relaxed);
+  CHECK(pthread_atfork(NULL, NULL, fork_order_third_party_child) == 0);
   initialize();
   CHECK(real_sendmsg != NULL);
   /* Stage 13.1 watchdog: an unexpected blocking regression must kill the
@@ -8006,7 +8308,7 @@ int main(int argc, char **argv) {
   test_dup_concurrency();
   test_close_shared_object_lifecycle();
   test_close_concurrent_io();
-  test_close_closing_hooks();
+  test_close_serializes_hooks();
   test_reuse_after_covered_close();
   test_reuse_across_types();
   test_close_foreign_and_reuse();
@@ -8015,6 +8317,9 @@ int main(int argc, char **argv) {
   test_fork_recomputes_pinned_refs();
   test_fork_multithreaded_no_deadlock();
   test_fork_race_in_flight_close();
+  test_fork_atfork_child_hook_order();
+  test_fork_lazy_recovery_raw_syscall();
+  test_fork_prepare_without_child_handler();
   test_exec_keeps_uncovered_fd();
   test_exec_closes_cloexec_fd();
   test_synthetic_dns_connected_filter();
