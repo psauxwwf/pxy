@@ -311,7 +311,9 @@ The implemented MVP covers outgoing IPv4 `SOCK_DGRAM` through that one
 that `bind()` a local port first and send later. IPv6 UDP, UDP over
 multi-hop or non-SOCKS5 chains, and bind-only receive sockets are outside it;
 [`docs/udp-design.md`](docs/udp-design.md) records the exact scope, exceptions
-and error behavior.
+and error behavior. This coverage is interception-based, not a sandbox: pxy
+proxies only the libc calls it hooks, so it does not guarantee isolation of
+all network traffic — see the first bullet of **General limitations**.
 
 ### UDP routing and DNS
 
