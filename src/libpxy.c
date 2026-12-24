@@ -3088,16 +3088,24 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return -1;
   }
   /* Replace the application's descriptor only after a complete handshake.
-   * Preserve O_NONBLOCK and FD_CLOEXEC on replacement. */
-  result = dup2(received, fd);
+   * Apply the saved flags to the received endpoint before it replaces fd, so
+   * an fcntl failure leaves the application's descriptor untouched. dup3
+   * installs FD_CLOEXEC atomically because dup2 clears it, avoiding any
+   * post-replacement fcntl. */
+  if (fcntl(received, F_SETFL, flags) < 0 ||
+      fcntl(received, F_SETFD, fdflags) < 0) {
+    saved = errno;
+    close(received);
+    errno = saved;
+    return -1;
+  }
+  result = dup3(received, fd, (fdflags & FD_CLOEXEC) ? O_CLOEXEC : 0);
   saved = errno;
   close(received);
   if (result < 0) {
     errno = saved;
     return -1;
   }
-  if (fcntl(fd, F_SETFL, flags) < 0 || fcntl(fd, F_SETFD, fdflags) < 0)
-    return -1;
   return 0;
 }
 

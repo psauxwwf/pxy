@@ -7551,6 +7551,173 @@ static void test_kernel_filter_fork_parent_reconnect(void) {
   CHECK(real_close(sv[0]) == 0);
 }
 
+/* Minimal fake control broker for the TCP connect() flag tests. It reads one
+ * 264-byte request per connection and replies OK with a Unix stream endpoint
+ * attached through SCM_RIGHTS, matching the real broker's wire layout. */
+struct fake_tcp_broker {
+  char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+  int listen_fd;
+  int endpoint_fd;
+  int connections;
+  int failed;
+  pthread_t thread;
+};
+
+static void *fake_tcp_broker_main(void *arg) {
+  struct fake_tcp_broker *b = arg;
+  for (int i = 0; i < b->connections; i++) {
+    int conn = accept(b->listen_fd, NULL, NULL);
+    if (conn < 0) {
+      b->failed = 1;
+      return NULL;
+    }
+    unsigned char req[MESSAGE_SIZE], reply[MESSAGE_SIZE] = {0};
+    size_t done = 0;
+    while (done < sizeof(req)) {
+      ssize_t n = recv(conn, req + done, sizeof(req) - done, 0);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0) {
+        b->failed = 1;
+        close(conn);
+        return NULL;
+      }
+      done += (size_t)n;
+    }
+    struct iovec iov = {reply, sizeof(reply)};
+    char control[CMSG_SPACE(sizeof(int))];
+    struct msghdr msg = {0};
+    memset(control, 0, sizeof(control));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &b->endpoint_fd, sizeof(int));
+    ssize_t sent = sendmsg(conn, &msg, 0);
+    close(conn);
+    if (sent != (ssize_t)sizeof(reply)) {
+      b->failed = 1;
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
+static void fake_tcp_broker_start(struct fake_tcp_broker *b, int connections) {
+  static int sequence;
+  struct sockaddr_un addr = {0};
+  memset(b, 0, sizeof(*b));
+  b->connections = connections;
+  b->listen_fd = real_socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(b->listen_fd >= 0);
+  b->endpoint_fd = real_socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(b->endpoint_fd >= 0);
+  snprintf(b->path, sizeof(b->path), "/tmp/pxy-fake-broker-%d-%d.sock",
+           (int)getpid(), sequence++);
+  CHECK(unlink(b->path) == 0 || errno == ENOENT);
+  addr.sun_family = AF_UNIX;
+  strncpy(addr.sun_path, b->path, sizeof(addr.sun_path) - 1);
+  CHECK(bind(b->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  CHECK(listen(b->listen_fd, connections) == 0);
+  CHECK(setenv("PXY_SOCKET", b->path, 1) == 0);
+  CHECK(pthread_create(&b->thread, NULL, fake_tcp_broker_main, b) == 0);
+}
+
+static void fake_tcp_broker_stop(struct fake_tcp_broker *b) {
+  CHECK(pthread_join(b->thread, NULL) == 0);
+  CHECK(!b->failed);
+  CHECK(unsetenv("PXY_SOCKET") == 0);
+  CHECK(close(b->listen_fd) == 0);
+  CHECK(close(b->endpoint_fd) == 0);
+  CHECK(unlink(b->path) == 0);
+}
+
+static int (*saved_fcntl_impl)(int, int, ...);
+static int fail_fcntl_setfl;
+static int fail_fcntl_errno;
+
+static int failing_fcntl(int fd, int cmd, ...) {
+  va_list ap;
+  va_start(ap, cmd);
+  unsigned long arg = va_arg(ap, unsigned long);
+  va_end(ap);
+  if (fail_fcntl_setfl && cmd == F_SETFL) {
+    errno = fail_fcntl_errno;
+    return -1;
+  }
+  return saved_fcntl_impl(fd, cmd, arg);
+}
+
+/* Replacing fd must preserve O_NONBLOCK and FD_CLOEXEC for every combination,
+ * including clearing FD_CLOEXEC after the broker's SCM_RIGHTS handoff set it. */
+static void test_tcp_connect_flags(void) {
+  struct fake_tcp_broker broker;
+  struct sockaddr_in target;
+  make_addr(&target, "192.0.2.1", 443);
+  fake_tcp_broker_start(&broker, 4);
+  for (int nonblock = 0; nonblock <= 1; nonblock++) {
+    for (int cloexec = 0; cloexec <= 1; cloexec++) {
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(fd >= 0);
+      int flags = fcntl(fd, F_GETFL);
+      CHECK(flags >= 0);
+      CHECK(fcntl(fd, F_SETFL, nonblock ? (flags | O_NONBLOCK)
+                                        : (flags & ~O_NONBLOCK)) == 0);
+      int fdflags = fcntl(fd, F_GETFD);
+      CHECK(fdflags >= 0);
+      CHECK(fcntl(fd, F_SETFD, cloexec ? (fdflags | FD_CLOEXEC)
+                                       : (fdflags & ~FD_CLOEXEC)) == 0);
+      CHECK(connect(fd, (struct sockaddr *)&target, sizeof(target)) == 0);
+      CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) ==
+            (nonblock ? O_NONBLOCK : 0));
+      CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) ==
+            (cloexec ? FD_CLOEXEC : 0));
+      CHECK(close(fd) == 0);
+    }
+  }
+  fake_tcp_broker_stop(&broker);
+}
+
+/* A failure applying flags must leave the application's descriptor intact,
+ * not replaced with the broker endpoint, and preserve the fcntl errno. */
+static void test_tcp_connect_fcntl_failure_preserves_fd(void) {
+  struct fake_tcp_broker broker;
+  struct sockaddr_in target;
+  struct stat before, after;
+  make_addr(&target, "192.0.2.2", 443);
+  fake_tcp_broker_start(&broker, 1);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  int flags = fcntl(fd, F_GETFL);
+  CHECK(flags >= 0);
+  CHECK(fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
+  CHECK(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
+  CHECK(fstat(fd, &before) == 0);
+
+  int (*original)(int, int, ...) = real_fcntl;
+  saved_fcntl_impl = original;
+  real_fcntl = failing_fcntl;
+  fail_fcntl_setfl = 1;
+  fail_fcntl_errno = EINVAL;
+  errno = 0;
+  int result = connect(fd, (struct sockaddr *)&target, sizeof(target));
+  int error = errno;
+  fail_fcntl_setfl = 0;
+  real_fcntl = original;
+  CHECK(result == -1 && error == EINVAL);
+
+  CHECK(fstat(fd, &after) == 0);
+  CHECK(before.st_dev == after.st_dev && before.st_ino == after.st_ino);
+  CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
+  CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+  CHECK(close(fd) == 0);
+  fake_tcp_broker_stop(&broker);
+}
+
 int main(int argc, char **argv) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -7638,6 +7805,8 @@ int main(int argc, char **argv) {
   test_kernel_filter_fork_peer_isolation();
   test_kernel_filter_fork_child_disconnect();
   test_kernel_filter_fork_parent_reconnect();
+  test_tcp_connect_flags();
+  test_tcp_connect_fcntl_failure_preserves_fd();
   printf("udp frame helper tests: ok\n");
   return 0;
 }
