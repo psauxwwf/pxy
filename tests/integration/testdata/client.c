@@ -2874,6 +2874,89 @@ static void udp_short_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 15.4 failure modes exercised through the covered UDP path. ---- */
+
+/* One datagram toward an echo that must never answer: the mock completes the
+ * SOCKS5 greeting, selects username/password authentication and rejects the
+ * subnegotiation (or refuses UDP ASSOCIATE with REP 5), so the broker drops
+ * the datagram and keeps the association alive (Stage 5: the send is accepted
+ * locally, no synchronous error is promised, there is no direct fallback). A
+ * bounded receive window may only ever see EAGAIN/EWOULDBLOCK: a datagram
+ * would mean something delivered one anyway, ECONNRESET would mean the
+ * association ended. */
+static void udp_noecho_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[128];
+	struct timespec start;
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, "dropped", 7, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 7);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	while (udp_elapsed_ms(&start) < 2000) {
+		errno = 0;
+		n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+		CHECK(n == -1 && UDP_EAGAIN);
+		struct timespec pause = {0, 20 * 1000 * 1000L};
+		while (nanosleep(&pause, &pause) != 0 && errno == EINTR)
+			;
+	}
+	CHECK(close(fd) == 0);
+}
+
+/* One datagram that the mock relay forwards before it drops the association's
+ * TCP control connection mid-use (Stage 15.4, mockFailDrop): the association
+ * must then end for good (Stage 6.8, no re-association, no direct fallback).
+ * A bounded nonblocking receive poll observes the echo reply if it won the
+ * race, otherwise EAGAIN, and finally the IPC EOF mapped to ECONNRESET
+ * (Stage 5.3). Afterwards a repeated receive stays at ECONNRESET and the next
+ * send fails with EPIPE or ECONNRESET instead of silently recovering. */
+static void udp_drop_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[128];
+	struct timespec start;
+	ssize_t n;
+	int reset = 0;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, "dropped", 7, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 7);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	while (!reset) {
+		CHECK(udp_elapsed_ms(&start) < 5000);
+		errno = 0;
+		n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+		if (n >= 0) {
+			/* The echo reply may arrive before the teardown does. */
+			CHECK(n == 7 && memcmp(buf, "dropped", 7) == 0);
+			continue;
+		}
+		if (errno == ECONNRESET) {
+			reset = 1;
+		} else {
+			CHECK(UDP_EAGAIN);
+		}
+		struct timespec pause = {0, 10 * 1000 * 1000L};
+		while (nanosleep(&pause, &pause) != 0 && errno == EINTR)
+			;
+	}
+	errno = 0;
+	CHECK(recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL) == -1);
+	CHECK(errno == ECONNRESET);
+	errno = 0;
+	n = sendto(fd, "after-drop", 10, 0, (struct sockaddr *)&echo,
+	           sizeof(echo));
+	CHECK(n == -1 && (errno == EPIPE || errno == ECONNRESET));
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -2998,6 +3081,10 @@ int main(int argc, char **argv) {
 		udp_zero_ops(host, port);
 	} else if (!strcmp(mode, "udp-short")) {
 		udp_short_ops(host, port);
+	} else if (!strcmp(mode, "udp-noecho")) {
+		udp_noecho_ops(host, port);
+	} else if (!strcmp(mode, "udp-drop")) {
+		udp_drop_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

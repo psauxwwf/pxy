@@ -182,7 +182,37 @@ type proxy struct {
 	// relay socket and stops the goroutine without leaving anything behind.
 	relays    sync.WaitGroup
 	openRelay atomic.Int32
+
+	// Stage 15.4 failure-mode state. mode selects a negative-path behavior
+	// (mockFailAuth, mockFailAssociate, mockFailDrop); the zero value serves
+	// normally. failedAuths records one entry per rejected username/password
+	// subnegotiation, stating whether the client offered credentials. drop is
+	// closed once by the relay goroutine of mockFailDrop's first association
+	// right after it forwarded the first datagram, triggering the abrupt
+	// control-connection drop.
+	mode        string
+	failedAuths []bool
+	drop        chan struct{}
+	dropOnce    sync.Once
 }
+
+// The Stage 15.4 mock failure modes. They only affect the SOCKS5 kind; every
+// other kind serves normally regardless of mode.
+const (
+	// mockFailAuth completes the greeting, selects username/password
+	// authentication and rejects the subnegotiation with status 1, even for
+	// correct credentials: authentication fails without the 0xFF
+	// no-acceptable-method path, so the client's credential offer is observed.
+	mockFailAuth = "auth"
+	// mockFailAssociate completes authentication and answers every UDP
+	// ASSOCIATE with REP 5 (connection refused) without allocating a relay;
+	// CONNECT requests on the same mock still succeed.
+	mockFailAssociate = "associate"
+	// mockFailDrop completes UDP ASSOCIATE, allocates the relay and abruptly
+	// closes the TCP control connection (RST, as on a proxy crash) as soon as
+	// the relay forwarded the association's first datagram.
+	mockFailDrop = "drop"
+)
 
 // socks5Request is one parsed SOCKS5 request: the requested command (1
 // CONNECT, 3 UDP ASSOCIATE), the negotiated authentication method (0x00 none,
@@ -278,6 +308,34 @@ func (p *proxy) waitRelayDatagrams(t *testing.T, n int) []relayDatagram {
 	}
 }
 
+// authFailures returns a snapshot of the rejected username/password
+// subnegotiations observed so far; each entry states whether the client
+// offered credentials.
+func (p *proxy) authFailures() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.failedAuths)
+}
+
+// waitAuthFailures waits until at least n username/password rejections have
+// been observed, then returns the snapshot.
+func (p *proxy) waitAuthFailures(t *testing.T, n int) []bool {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		failures := p.authFailures()
+		if len(failures) >= n {
+			return failures
+		}
+		select {
+		case <-timer.C:
+			t.Fatalf("mock proxy rejected %d authentications, want at least %d", len(failures), n)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 // relayedToward splits the recorded datagrams exchanged with one inner peer
 // address into the outbound datagrams the relay forwarded to it and the
 // inbound replies it encapsulated back to the client.
@@ -356,9 +414,23 @@ func (rec tunnelRecorder) Write(chunk []byte) (int, error) {
 	return len(chunk), nil
 }
 
+// mockProxy starts a mock proxy server of the given kind with default
+// behavior; see mockProxyMode for the Stage 15.4 failure modes.
 func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) *proxy {
+	return mockProxyMode(t, kind, backend, user, password, reject, "")
+}
+
+// mockProxyMode starts a mock proxy server whose SOCKS5 behavior follows
+// mode: "" serves normally, mockFailAuth rejects the username/password
+// subnegotiation, mockFailAssociate refuses every UDP ASSOCIATE with REP 5
+// and mockFailDrop tears the control connection down mid-association. The
+// mode only affects the socks5 kind and is independent of reject.
+func mockProxyMode(t *testing.T, kind, backend, user, password string, reject bool, mode string) *proxy {
 	t.Helper()
-	p := &proxy{}
+	p := &proxy{mode: mode}
+	if mode == mockFailDrop {
+		p.drop = make(chan struct{})
+	}
 	p.address = listen(t, func(c net.Conn) {
 		r := bufio.NewReader(c)
 		var target string
@@ -427,7 +499,7 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				return
 			}
 			method := byte(0)
-			if user != "" {
+			if user != "" || p.mode == mockFailAuth {
 				method = 2
 			}
 			c.Write([]byte{5, method})
@@ -452,8 +524,17 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				// presence is observed, never their contents.
 				offered = true
 				status := byte(0)
-				if string(u) != user || string(pw) != password {
+				if p.mode == mockFailAuth || string(u) != user || string(pw) != password {
 					status = 1
+				}
+				if status != 0 {
+					// Observe the rejected subnegotiation before answering:
+					// the method was selected and credentials were offered,
+					// so this is an authentication failure, not the 0xFF
+					// no-acceptable-method path (Stage 15.4).
+					p.mu.Lock()
+					p.failedAuths = append(p.failedAuths, offered)
+					p.mu.Unlock()
 				}
 				c.Write([]byte{1, status})
 				if status != 0 {
@@ -502,7 +583,7 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 			if header[1] == 3 {
 				// UDP ASSOCIATE: the control connection stays open for the
 				// lifetime of the association and no upstream is dialed.
-				p.udpAssociate(c, reject)
+				p.udpAssociate(c, reject || p.mode == mockFailAssociate)
 				return
 			}
 			status := byte(0)
@@ -540,14 +621,18 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 }
 
 // udpAssociate handles one SOCKS5 UDP ASSOCIATE request on a fresh control
-// connection (greeting and optional authentication already succeeded). It
-// binds a loopback UDP relay socket, replies with the wildcard BND.ADDR
-// convention from Stage 6.5 (a conforming client falls back to the proxy host
-// it dialed) and the real relay port, and relays encapsulated datagrams until
-// the TCP control connection closes: the relay socket is then closed, which
-// stops its serving goroutine, so nothing outlives the control connection.
-func (p *proxy) udpAssociate(c net.Conn, reject bool) {
-	if reject {
+// connection (greeting and optional authentication already succeeded). With
+// refuse set (reject or the mockFailAssociate mode) it answers REP 5 without
+// allocating a relay. Otherwise it binds a loopback UDP relay socket, replies
+// with the wildcard BND.ADDR convention from Stage 6.5 (a conforming client
+// falls back to the proxy host it dialed) and the real relay port, and relays
+// encapsulated datagrams until the TCP control connection closes: the relay
+// socket is then closed, which stops its serving goroutine, so nothing
+// outlives the control connection. In mockFailDrop mode the relay goroutine
+// itself closes the control connection abruptly after the first forwarded
+// datagram, simulating a proxy crash while the association is in use.
+func (p *proxy) udpAssociate(c net.Conn, refuse bool) {
+	if refuse {
 		c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0}) // connection refused
 		return
 	}
@@ -564,7 +649,7 @@ func (p *proxy) udpAssociate(c net.Conn, reject bool) {
 	}
 	p.relays.Add(1)
 	p.openRelay.Add(1)
-	go p.serveUDPRelay(relay)
+	go p.serveUDPRelay(relay, c)
 	// RFC 1928 sends no control data after the reply, so the association ends
 	// when the control connection does: read until EOF or the listen deadline
 	// elapses, then return and let the deferred Close stop the relay.
@@ -584,8 +669,10 @@ func (p *proxy) udpAssociate(c net.Conn, reject bool) {
 // encapsulated back to the client from the same relay socket, so their source
 // matches the endpoint the client was told to use. Every forwarded datagram
 // and every encapsulated reply is recorded in the observation store with the
-// relay port, the inner peer address and the payload (Stage 15.3).
-func (p *proxy) serveUDPRelay(relay *net.UDPConn) {
+// relay port, the inner peer address and the payload (Stage 15.3). In
+// mockFailDrop mode control is the association's TCP control connection and
+// the first forwarded datagram triggers its abrupt close (Stage 15.4).
+func (p *proxy) serveUDPRelay(relay *net.UDPConn, control net.Conn) {
 	defer p.relays.Done()
 	defer p.openRelay.Add(-1)
 	port := relay.LocalAddr().(*net.UDPAddr).Port
@@ -622,6 +709,20 @@ func (p *proxy) serveUDPRelay(relay *net.UDPConn) {
 			payload:  append([]byte(nil), payload...),
 		})
 		p.mu.Unlock()
+		if p.drop != nil {
+			// Stage 15.4 mockFailDrop: the association's first relayed
+			// datagram proves the relay is in use, so the mock now drops the
+			// TCP control connection the way a crashed proxy would: with
+			// SO_LINGER zero the close sends RST instead of a clean FIN. The
+			// read loop in udpAssociate notices and its deferred relay Close
+			// stops this goroutine.
+			p.dropOnce.Do(func() {
+				if tcp, ok := control.(*net.TCPConn); ok {
+					tcp.SetLinger(0)
+				}
+				control.Close()
+			})
+		}
 	}
 }
 
@@ -1392,6 +1493,116 @@ func TestUDPProxyRelayControlClose(t *testing.T) {
 	}
 	// Control EOF must close every relay socket and stop every relay
 	// goroutine: the open count returns to the pre-association baseline.
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyAuthFail(t *testing.T) {
+	// Stage 15.4: the mock completes the greeting, selects the
+	// username/password method and rejects the subnegotiation with status 1
+	// even though the client offers exactly the credentials the mock accepts
+	// — an authentication failure, not the 0xFF no-acceptable-method path.
+	// The association's lazy handshake fails before any SOCKS5 request and
+	// the datagram is dropped: the client's send stays locally accepted, its
+	// bounded receive window sees only EAGAIN (no reply, no association end,
+	// Stage 5) and the echo never records a datagram, so nothing fell back
+	// to a direct route.
+	echo := localUDPEcho(t)
+	p := mockProxyMode(t, "socks5", "", "user", "pass", false, mockFailAuth)
+	conf := "proxies:\n" + proxyLine("socks5", p, "user pass")
+	if out, err := invoke(t, conf, "udp-noecho", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP auth-failure client: %v\n%s", err, out)
+	}
+	failures := p.waitAuthFailures(t, 1)
+	if !failures[0] {
+		t.Fatal("mock rejected an authentication without the client offering credentials")
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock parsed %d SOCKS5 requests despite the authentication failure", len(requests))
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d datagrams despite the authentication failure", len(datagrams))
+	}
+	if records := echo.records(); len(records) != 0 {
+		t.Fatalf("echo received %d datagrams despite the authentication failure", len(records))
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyAssociateFail(t *testing.T) {
+	// Stage 15.4: the mock completes authentication and answers UDP
+	// ASSOCIATE with REP 5 without allocating a relay, while CONNECT on the
+	// same mock keeps working. The association's lazy handshake fails per
+	// datagram, the datagram is dropped and the echo never records one — no
+	// direct fallback and no relay socket left behind.
+	backend := echo(t)
+	udpEcho := localUDPEcho(t)
+	p := mockProxyMode(t, "socks5", "", "", "", false, mockFailAssociate)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-noecho", "127.0.0.1", udpEcho.port); err != nil {
+		t.Fatalf("UDP associate-failure client: %v\n%s", err, out)
+	}
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want the one refused association", len(requests))
+	}
+	if requests[0].cmd != 3 || requests[0].method != 0 || requests[0].offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", requests[0])
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d datagrams despite the refused ASSOCIATE", len(datagrams))
+	}
+	if records := udpEcho.records(); len(records) != 0 {
+		t.Fatalf("echo received %d datagrams despite the refused ASSOCIATE", len(records))
+	}
+	p.waitRelays(t, 0)
+	// The failure mode only covers UDP ASSOCIATE: a CONNECT through the same
+	// mock tunnels to the backend as usual.
+	_, port, _ := net.SplitHostPort(backend)
+	conf := "chain: {mode: strict}\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "connect", "127.0.0.1", port); err != nil {
+		t.Fatalf("CONNECT through the associate-failing mock: %v\n%s", err, out)
+	}
+}
+
+func TestUDPProxyControlDrop(t *testing.T) {
+	// Stage 15.4: the mock completes UDP ASSOCIATE, allocates the relay and
+	// abruptly closes the TCP control connection (RST, as on a proxy crash)
+	// as soon as the association's first datagram has been relayed. The
+	// client pins the implemented Stage 6.8 policy: the association ends for
+	// good — the receive poll ends at ECONNRESET (the Stage 5.3 IPC EOF
+	// mapping), a repeated receive stays there and the next send fails with
+	// EPIPE or ECONNRESET instead of re-associating — while the echo only
+	// ever received the datagram that triggered the drop and the broker
+	// logged the control loss (the launcher runs without --quiet).
+	udpEcho := localUDPEcho(t)
+	p := mockProxyMode(t, "socks5", "", "", "", false, mockFailDrop)
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(proxyUDPConf(p)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--file", path,
+		client, "udp-drop", "127.0.0.1", udpEcho.port)
+	cmd.Env = cleanEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("UDP control-drop client: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "udp association closed") {
+		t.Fatalf("broker did not log the lost control connection: %s", out)
+	}
+	// The datagram that triggered the drop reached the echo through the
+	// relay; nothing followed it.
+	records := waitUDPRecords(t, udpEcho, 1)
+	if len(records) != 1 || string(records[0].payload) != "dropped" {
+		t.Fatalf("echo recorded %d datagrams, want exactly one \"dropped\"", len(records))
+	}
+	datagrams := p.waitRelayDatagrams(t, 1)
+	outbound, _ := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", udpEcho.port))
+	if len(outbound) != 1 || string(outbound[0].payload) != "dropped" {
+		t.Fatalf("relay recorded %d datagrams toward the echo, want exactly one \"dropped\"", len(outbound))
+	}
+	// The dropped control connection tore the mock's relay down with it.
 	p.waitRelays(t, 0)
 }
 

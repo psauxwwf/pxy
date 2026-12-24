@@ -500,7 +500,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
   UDP relay и корректным завершением relay при закрытии control.
 - [x] 15.3. Добавить в mock наблюдение за командой, методом auth, адресом
   назначения и полученным payload с защитой от гонок.
-- [ ] 15.4. Добавить тестовый режим mock для отказа auth/associate и для
+- [x] 15.4. Добавить тестовый режим mock для отказа auth/associate и для
   обрыва TCP control; не обращаться к реальному proxy в обычных тестах.
 - [ ] 15.5. В `tests/integration/testdata/client.c` добавить connected UDP:
   `connect` + `send`/`recv` и `write`/`read`.
