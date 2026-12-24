@@ -1635,6 +1635,242 @@ func TestUDPProxyRelayConnected(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+// assertSingleRelay fails the test if the datagrams were not all exchanged on
+// one and the same relay socket, the relay-side observation of ONE broker
+// association shared by every descriptor involved.
+func assertSingleRelay(t *testing.T, datagrams []relayDatagram) {
+	t.Helper()
+	for _, rec := range datagrams {
+		if rec.relay != datagrams[0].relay {
+			t.Fatalf("relay datagram observed on relay port %d, want the single shared association relay %d",
+				rec.relay, datagrams[0].relay)
+		}
+	}
+}
+
+// assertUDPAssociateRequests asserts the mock observed exactly n UDP
+// ASSOCIATE requests (command 3, no authentication, nonzero advertised client
+// endpoint) and returns them.
+func assertUDPAssociateRequests(t *testing.T, p *proxy, n int) []socks5Request {
+	t.Helper()
+	requests := p.waitSocks5Requests(t, n)
+	if len(requests) != n {
+		t.Fatalf("mock observed %d SOCKS5 requests, want %d UDP ASSOCIATEs", len(requests), n)
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+			t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+		}
+	}
+	return requests
+}
+
+// assertEchoPayloads waits for the echo server to record len(want) datagrams
+// and compares their payloads either in order or (unordered) as a multiset.
+func assertEchoPayloads(t *testing.T, echo *udpEchoServer, want []string, ordered bool) {
+	t.Helper()
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	got := make([]string, 0, len(records))
+	for _, rec := range records {
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %q from unexpected source %v", rec.payload, rec.from)
+		}
+		got = append(got, string(rec.payload))
+	}
+	if !ordered {
+		slices.Sort(got)
+		want = slices.Clone(want)
+		slices.Sort(want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestUDPProxyRelayDup(t *testing.T) {
+	// Stage 16.6: dup across the relay. The mode dups one covered socket
+	// and exchanges datagrams through the original, a dup() copy, a
+	// survivor after the original closed and the last remaining copy after
+	// every other duplicate closed: all of them share ONE association, so
+	// the mock observes a single UDP ASSOCIATE and relays every datagram
+	// through the same relay socket in send order. Only after the last
+	// copy closes does the relay disappear (last-copy close teardown).
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-dup", "127.0.0.1", echo.port,
+		"PXY_TEST_UDP_ECHO=127.0.0.1:"+echo.port); err != nil {
+		t.Fatalf("UDP dup relay client: %v\n%s", err, out)
+	}
+	want := []string{"dup-original", "dup-duplicate", "dup-survivor", "dup-last-copy"}
+	assertEchoPayloads(t, echo, want, true)
+	assertUDPAssociateRequests(t, p, 1)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(outbound) != len(want) || len(inbound) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams, want %d each",
+			len(outbound), len(inbound), len(want))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	for i, rec := range inbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	assertSingleRelay(t, datagrams)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayFork(t *testing.T) {
+	// Stage 16.6: fork across the relay. The parent establishes the
+	// association with a datagram before fork(); the forked child sends on
+	// its inherited copy of the SAME association while the parent is
+	// blocked in waitpid, and the parent exchanges another datagram after
+	// reaping the child. The mock observes one UDP ASSOCIATE whose relay
+	// socket carries all datagrams, so the association demonstrably
+	// survives the fork with datagrams flowing from both processes, and it
+	// is torn down only when both processes closed their copies.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-fork", "127.0.0.1", echo.port,
+		"PXY_TEST_UDP_ECHO=127.0.0.1:"+echo.port); err != nil {
+		t.Fatalf("UDP fork relay client: %v\n%s", err, out)
+	}
+	want := []string{"fork-before", "fork-child", "fork-after"}
+	assertEchoPayloads(t, echo, want, true)
+	assertUDPAssociateRequests(t, p, 1)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(outbound) != len(want) || len(inbound) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams, want %d each",
+			len(outbound), len(inbound), len(want))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	for i, rec := range inbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	assertSingleRelay(t, datagrams)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayExec(t *testing.T) {
+	// Stage 16.6: exec across the relay. The parent exchanges a datagram
+	// before exec'ing itself (association established, relay open), and the
+	// exec'd image keeps the inherited descriptor without shim state
+	// (Stage 2.9): a well-formed raw frame written to it is still forwarded
+	// through the SAME association, proving the association survives exec
+	// on the very relay socket that served it before the exec. A fresh
+	// covered socket in the exec'd image exchanges datagrams through a NEW
+	// second association, and both relays disappear only once the exec'd
+	// image — the last holder of both endpoint copies — exits.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-exec", "127.0.0.1", echo.port,
+		"PXY_TEST_UDP_ECHO=127.0.0.1:"+echo.port); err != nil {
+		t.Fatalf("UDP exec relay client: %v\n%s", err, out)
+	}
+	// The raw frame through the surviving association and the fresh
+	// socket's datagram are sent back to back on different relays, so
+	// their arrival order at the echo is not deterministic.
+	assertEchoPayloads(t, echo, []string{"exec-before", "exec-raw", "exec-fresh"}, false)
+	assertUDPAssociateRequests(t, p, 2)
+	datagrams := p.waitRelayDatagrams(t, 6)
+	byRelay := make(map[int][]relayDatagram)
+	for _, rec := range datagrams {
+		byRelay[rec.relay] = append(byRelay[rec.relay], rec)
+	}
+	if len(byRelay) != 2 {
+		t.Fatalf("relay datagrams observed on %d relay sockets, want one per association (2)", len(byRelay))
+	}
+	survived, fresh := false, false
+	for _, recs := range byRelay {
+		var outbound, inbound []relayDatagram
+		for _, rec := range recs {
+			if rec.outbound {
+				outbound = append(outbound, rec)
+			} else {
+				inbound = append(inbound, rec)
+			}
+		}
+		var payloads []string
+		for _, rec := range outbound {
+			payloads = append(payloads, string(rec.payload))
+		}
+		if slices.Contains(payloads, "exec-before") {
+			// The surviving association: one datagram before the exec
+			// and the exec'd image's raw frame after it, on the same
+			// relay socket, each answered by the echo.
+			survived = true
+			if len(outbound) != 2 || payloads[0] != "exec-before" || payloads[1] != "exec-raw" {
+				t.Fatalf("surviving association relayed %v, want [exec-before exec-raw] on one relay", payloads)
+			}
+			if len(inbound) != 2 {
+				t.Fatalf("surviving association relay recorded %d inbound datagrams, want 2", len(inbound))
+			}
+		} else {
+			// The fresh socket's own association in the exec'd image.
+			fresh = true
+			if len(payloads) != 1 || payloads[0] != "exec-fresh" || len(inbound) != 1 {
+				t.Fatalf("fresh association relayed %v (outbound) with %d inbound, want only exec-fresh and one reply", payloads, len(inbound))
+			}
+		}
+	}
+	if !survived || !fresh {
+		t.Fatalf("expected one surviving pre-exec association (exec-before, exec-raw) and one fresh post-exec association (exec-fresh), got %v", byRelay)
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayThreads(t *testing.T) {
+	// Stage 16.6: multithreaded sends and receives on the SAME covered
+	// socket across the relay: two pthreads each send three uniquely named
+	// datagrams and then consume three replies from the shared endpoint
+	// queue (replies interleave across threads), the echo records every
+	// datagram exactly once, the mock relays all of them on the one
+	// association's relay socket, and the relay disappears when the socket
+	// is closed after both threads join.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-threads", "127.0.0.1", echo.port,
+		"PXY_TEST_UDP_ECHO=127.0.0.1:"+echo.port); err != nil {
+		t.Fatalf("UDP threads relay client: %v\n%s", err, out)
+	}
+	want := []string{"thr0-0", "thr0-1", "thr0-2", "thr1-0", "thr1-1", "thr1-2"}
+	assertEchoPayloads(t, echo, want, false)
+	assertUDPAssociateRequests(t, p, 1)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(outbound) != len(want) || len(inbound) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams, want %d each",
+			len(outbound), len(inbound), len(want))
+	}
+	if got := sortedPayloads(outbound); !slices.Equal(got, want) {
+		t.Fatalf("relay forwarded datagrams %v, want %v", got, want)
+	}
+	if got := sortedPayloads(inbound); !slices.Equal(got, want) {
+		t.Fatalf("relay returned replies %v, want %v", got, want)
+	}
+	assertSingleRelay(t, datagrams)
+	p.waitRelays(t, 0)
+}
+
 func TestUDPProxyRelayHostname(t *testing.T) {
 	// Stage 16.1: with dns.proxy: true a UDP datagram addressed to a
 	// hostname crosses the relay with the original hostname as its inner

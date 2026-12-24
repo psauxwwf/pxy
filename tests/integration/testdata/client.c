@@ -139,6 +139,61 @@ static void check_same_description(int a, int b) {
 	CHECK(sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
 }
 
+static struct sockaddr_in udp_addr(const char *host, unsigned short port) {
+	struct sockaddr_in addr = {0};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	CHECK(inet_pton(AF_INET, host, &addr.sin_addr) == 1);
+	return addr;
+}
+
+static struct sockaddr_in udp_hostport(const char *spec) {
+	const char *colon = strrchr(spec, ':');
+	CHECK(colon != NULL && colon != spec);
+	char host[32];
+	size_t len = (size_t)(colon - spec);
+	CHECK(len < sizeof(host));
+	memcpy(host, spec, len);
+	host[len] = 0;
+	return udp_addr(host, (unsigned short)strtoul(colon + 1, NULL, 10));
+}
+
+/* Waits until the endpoint has a datagram queued; used where a nonblocking
+ * socket must not race the echo reply. */
+static void udp_wait_readable(int fd) {
+	struct pollfd pfd = {fd, POLLIN, 0};
+	int ready;
+	do {
+		ready = poll(&pfd, 1, 5000);
+	} while (ready < 0 && errno == EINTR);
+	CHECK(ready == 1 && (pfd.revents & POLLIN));
+}
+
+/* Stage 16.6: one echo round trip through a covered socket: the datagram is
+ * sent (explicit destination when unconnected, committed peer when
+ * connected) and the identical payload must come back before the caller
+ * proceeds, so integration tests observe every relayed datagram in a
+ * deterministic order. The echo target comes from PXY_TEST_UDP_ECHO
+ * (host:port), the convention of PXY_TEST_UDP_ALT. */
+static void udp_echo_round(int fd, const struct sockaddr_in *peer,
+                           const char *payload, size_t len, int connected) {
+	char buf[64];
+	if (connected) {
+		CHECK(send(fd, payload, len, 0) == (ssize_t)len);
+	} else {
+		CHECK(sendto(fd, payload, len, 0, (struct sockaddr *)peer,
+		             sizeof(*peer)) == (ssize_t)len);
+	}
+	udp_wait_readable(fd);
+	ssize_t n;
+	if (connected) {
+		n = recv(fd, buf, sizeof(buf), 0);
+	} else {
+		n = recvfrom(fd, buf, sizeof(buf), 0, NULL, NULL);
+	}
+	CHECK(n == (ssize_t)len && memcmp(buf, payload, len) == 0);
+}
+
 struct udp_churn_arg {
 	int target;
 	int iterations;
@@ -199,6 +254,38 @@ static void *udp_close_race_worker(void *arg) {
 	return NULL;
 }
 
+struct udp_echo_arg {
+	int fd;
+	struct sockaddr_in peer;
+	int id;
+	int each;
+};
+
+/* Stage 16.6: one concurrent echo worker: it sends its share of uniquely
+ * named datagrams on the shared covered socket, then consumes the same
+ * number of replies from the shared endpoint queue. Replies interleave
+ * across workers (every send is echoed to the one shared association), so
+ * only membership in the expected payload set is checked per read. */
+static void *udp_echo_worker(void *arg) {
+	struct udp_echo_arg *work = arg;
+	char payload[16], buf[16];
+	for (int i = 0; i < work->each; i++) {
+		int len = snprintf(payload, sizeof(payload), "thr%d-%d",
+		                   work->id, i);
+		CHECK(len == 6);
+		CHECK(sendto(work->fd, payload, len, 0,
+		             (struct sockaddr *)&work->peer,
+		             sizeof(work->peer)) == len);
+	}
+	for (int i = 0; i < work->each; i++) {
+		udp_wait_readable(work->fd);
+		CHECK(recvfrom(work->fd, buf, sizeof(buf), 0, NULL, NULL) == 6);
+		CHECK(strncmp(buf, "thr0-", 5) == 0 ||
+		      strncmp(buf, "thr1-", 5) == 0);
+	}
+	return NULL;
+}
+
 static void udp_threads(void) {
 	int baseline = count_fds();
 	enum { WORKERS = 6, ITERATIONS = 24, RACE_ITERATIONS = 300 };
@@ -234,6 +321,34 @@ static void udp_threads(void) {
 	if (close(race_target) != 0)
 		CHECK(errno == EBADF);
 	CHECK(close(shared) == 0);
+
+	/* Stage 16.6: with an echo configured (PXY_TEST_UDP_ECHO=host:port)
+	 * two threads concurrently exchange datagrams on the SAME covered
+	 * socket through one association: sends interleave as whole frames
+	 * and the shared queue delivers exactly one reply per datagram to
+	 * whichever thread consumes it. */
+	const char *echo_spec = getenv("PXY_TEST_UDP_ECHO");
+	if (echo_spec != NULL) {
+		enum { ECHO_WORKERS = 2, ECHO_EACH = 3 };
+		struct sockaddr_in peer = udp_hostport(echo_spec);
+		int shared = socket(AF_INET, SOCK_DGRAM, 0);
+		CHECK(shared >= 0);
+		check_udp_endpoint(shared);
+		struct udp_echo_arg echo_arg[ECHO_WORKERS];
+		pthread_t echo_threads[ECHO_WORKERS];
+		for (int i = 0; i < ECHO_WORKERS; i++) {
+			echo_arg[i].fd = shared;
+			echo_arg[i].peer = peer;
+			echo_arg[i].id = i;
+			echo_arg[i].each = ECHO_EACH;
+			CHECK(pthread_create(&echo_threads[i], NULL,
+			                     udp_echo_worker,
+			                     &echo_arg[i]) == 0);
+		}
+		for (int i = 0; i < ECHO_WORKERS; i++)
+			CHECK(pthread_join(echo_threads[i], NULL) == 0);
+		CHECK(close(shared) == 0);
+	}
 	CHECK(count_fds() == baseline);
 }
 
@@ -356,6 +471,29 @@ static void udp_dup(void) {
 	CHECK(size == sizeof(got) && got == 1);
 	check_flags(copy, 0, 0);
 
+	/* Stage 16.6: with an echo configured (PXY_TEST_UDP_ECHO=host:port)
+	 * every duplicate sends through ONE broker association and reads ONE
+	 * shared endpoint queue: the replies arrive in send order whichever
+	 * duplicate consumes them. */
+	const char *echo_spec = getenv("PXY_TEST_UDP_ECHO");
+	struct sockaddr_in echo_peer;
+	if (echo_spec != NULL) {
+		echo_peer = udp_hostport(echo_spec);
+		CHECK(sendto(fd, "dup-original", 12, 0,
+		             (struct sockaddr *)&echo_peer,
+		             sizeof(echo_peer)) == 12);
+		CHECK(sendto(copy, "dup-duplicate", 13, 0,
+		             (struct sockaddr *)&echo_peer,
+		             sizeof(echo_peer)) == 13);
+		udp_wait_readable(fd);
+		char buf[16];
+		CHECK(recvfrom(fd, buf, sizeof(buf), 0, NULL, NULL) == 12 &&
+		      memcmp(buf, "dup-original", 12) == 0);
+		udp_wait_readable(copy);
+		CHECK(recvfrom(copy, buf, sizeof(buf), 0, NULL, NULL) == 13 &&
+		      memcmp(buf, "dup-duplicate", 13) == 0);
+	}
+
 	/* dup2(fd, fd) is a no-op; dup2 onto an occupied number clears
 	 * FD_CLOEXEC; dup3 sets it only with O_CLOEXEC. */
 	CHECK(dup2(fd, fd) == fd);
@@ -386,19 +524,19 @@ static void udp_dup(void) {
 	check_udp_endpoint(copy);
 	check_udp_endpoint(dupfd);
 	check_udp_endpoint(dupfd_cloexec);
+	/* Stage 16.6: the association survives intermediate closes; the last
+	 * remaining copy still exchanges datagrams over the same relay, and
+	 * only its close tears the association down (the relay test observes
+	 * the teardown with waitRelays(0)). */
+	if (echo_spec != NULL)
+		udp_echo_round(copy, &echo_peer, "dup-survivor", 12, 0);
 	CHECK(close(copy) == 0);
 	CHECK(close(dupfd) == 0);
+	if (echo_spec != NULL)
+		udp_echo_round(dupfd_cloexec, &echo_peer, "dup-last-copy", 13, 0);
 	CHECK(close(dupfd_cloexec) == 0);
 
 	CHECK(count_fds() == baseline);
-}
-
-static struct sockaddr_in udp_addr(const char *host, unsigned short port) {
-	struct sockaddr_in addr = {0};
-	addr.sin_family = AF_INET;
-	addr.sin_port = htons(port);
-	CHECK(inet_pton(AF_INET, host, &addr.sin_addr) == 1);
-	return addr;
 }
 
 /* Stage 12.5: close() on covered sockets releases exactly one object
@@ -526,11 +664,27 @@ static void udp_fork(const char *host, const char *port) {
 	struct sockaddr_in child_peer = udp_addr("203.0.113.9", 9053);
 	CHECK(connect(copy, (struct sockaddr *)&peer, sizeof(peer)) == 0);
 
+	/* Stage 16.6: with an echo configured (PXY_TEST_UDP_ECHO=host:port)
+	 * the association carries a datagram before the fork so the relay is
+	 * already established when both processes inherit it. */
+	const char *echo_spec = getenv("PXY_TEST_UDP_ECHO");
+	struct sockaddr_in echo_peer;
+	if (echo_spec != NULL) {
+		echo_peer = udp_hostport(echo_spec);
+		udp_echo_round(copy, &echo_peer, "fork-before", 11, 1);
+	}
+
 	pid_t child = fork();
 	CHECK(child >= 0);
 	if (child == 0) {
 		check_udp_endpoint(fd);
 		check_udp_endpoint(copy);
+		/* Stage 16.6: the child's sends use the SAME inherited
+		 * association and shared endpoint queue (Stage 12.6); the
+		 * parent is blocked in waitpid, so the queue carries only
+		 * this exchange. */
+		if (echo_spec != NULL)
+			udp_echo_round(copy, &echo_peer, "fork-child", 10, 1);
 		/* The child's connect commits only in its own object copy. */
 		CHECK(connect(fd, (struct sockaddr *)&child_peer,
 		              sizeof(child_peer)) == 0);
@@ -558,6 +712,10 @@ static void udp_fork(const char *host, const char *port) {
 	CHECK(memcmp(&got, &peer, sizeof(got)) == 0);
 	check_udp_endpoint(copy);
 	check_udp_endpoint(fd);
+	/* Stage 16.6: the association outlives the child; the parent keeps
+	 * exchanging datagrams on its copy over the same relay. */
+	if (echo_spec != NULL)
+		udp_echo_round(copy, &echo_peer, "fork-after", 10, 1);
 	CHECK(close(copy) == 0);
 	CHECK(close(fd) == 0);
 	CHECK(count_fds() == baseline);
@@ -647,6 +805,36 @@ static void udp_exec_shim_child(const char *fdstr) {
 	static const unsigned char garbage[10] = {0x7f, 0x7f, 1, 2, 3, 4, 5, 6, 7, 8};
 	CHECK(send(fd, garbage, sizeof(garbage), MSG_DONTWAIT) ==
 	      (ssize_t)sizeof(garbage));
+	/* Stage 16.6: with an echo configured (PXY_TEST_UDP_ECHO=host:port) a
+	 * well-formed raw frame on the inherited endpoint (explicit
+	 * destination, Stage 4.4 header: flags 1, reserved 0, port, IPv4) is
+	 * forwarded by the broker through the association exec kept alive, and
+	 * the echo reply arrives as one header-bearing raw record whose source
+	 * is the echo address (Stage 2.9 raw-frame behavior in the exec'd
+	 * image). */
+	const char *echo_spec = getenv("PXY_TEST_UDP_ECHO");
+	if (echo_spec != NULL) {
+		struct sockaddr_in peer = udp_hostport(echo_spec);
+		unsigned char frame[8 + 8];
+		frame[0] = 1; /* UDP_FLAG_DEST */
+		frame[1] = 0;
+		memcpy(frame + 2, &peer.sin_port, sizeof(peer.sin_port));
+		memcpy(frame + 4, &peer.sin_addr.s_addr,
+		       sizeof(peer.sin_addr.s_addr));
+		memcpy(frame + 8, "exec-raw", 8);
+		CHECK(send(fd, frame, sizeof(frame), 0) ==
+		      (ssize_t)sizeof(frame));
+		unsigned char reply[64];
+		udp_wait_readable(fd);
+		ssize_t n = recv(fd, reply, sizeof(reply), 0);
+		CHECK(n == (ssize_t)sizeof(frame));
+		CHECK(reply[0] == 0 && reply[1] == 0); /* data/source header */
+		CHECK(memcmp(reply + 2, &peer.sin_port, sizeof(peer.sin_port)) ==
+		      0);
+		CHECK(memcmp(reply + 4, &peer.sin_addr.s_addr,
+		             sizeof(peer.sin_addr.s_addr)) == 0);
+		CHECK(memcmp(reply + 8, "exec-raw", 8) == 0);
+	}
 	/* Prove the fresh shim is really active: without PXY_SOCKET a covered
 	 * socket() fails closed instead of falling back to a native socket
 	 * (Stage 2.9; same pattern as the fork test). */
@@ -661,6 +849,12 @@ static void udp_exec_shim_child(const char *fdstr) {
 	int fresh = socket(AF_INET, SOCK_DGRAM, 0);
 	CHECK(fresh >= 0);
 	check_udp_endpoint(fresh);
+	/* Stage 16.6: the fresh socket exchanges datagrams through its own
+	 * NEW association over the relay. */
+	if (echo_spec != NULL) {
+		struct sockaddr_in peer = udp_hostport(echo_spec);
+		udp_echo_round(fresh, &peer, "exec-fresh", 10, 0);
+	}
 	CHECK(close(fresh) == 0);
 }
 
@@ -706,6 +900,17 @@ static void udp_exec(const char *self) {
 	check_udp_endpoint(fresh);
 	CHECK(close(fresh) == 0);
 	CHECK(count_fds() == baseline + 1);
+
+	/* Stage 16.6: with an echo configured (PXY_TEST_UDP_ECHO=host:port)
+	 * the association carries a datagram before the final exec so the
+	 * exec'd image inherits an open relay; the exec'd child proves the
+	 * association still forwards from the new image (udp-exec-child). */
+	const char *echo_spec = getenv("PXY_TEST_UDP_ECHO");
+	struct sockaddr_in echo_peer;
+	if (echo_spec != NULL) {
+		echo_peer = udp_hostport(echo_spec);
+		udp_echo_round(fd, &echo_peer, "exec-before", 11, 0);
+	}
 
 	/* Final exec keeps the descriptor (no FD_CLOEXEC) with LD_PRELOAD
 	 * active and replaces this image: it never returns. */
@@ -999,17 +1204,6 @@ static void udp_sockopts(void) {
 	len = sizeof(value);
 	CHECK(getsockopt(fd, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
 	CHECK(errno == EBADF);
-}
-
-static struct sockaddr_in udp_hostport(const char *spec) {
-	const char *colon = strrchr(spec, ':');
-	CHECK(colon != NULL && colon != spec);
-	char host[32];
-	size_t len = (size_t)(colon - spec);
-	CHECK(len < sizeof(host));
-	memcpy(host, spec, len);
-	host[len] = 0;
-	return udp_addr(host, (unsigned short)strtoul(colon + 1, NULL, 10));
 }
 
 static void udp_send_ops(const char *host, const char *port) {
@@ -1746,17 +1940,6 @@ static void *udp_delayed_sender(void *arg) {
 	             (struct sockaddr *)&job->dest, sizeof(job->dest)) ==
 	      (ssize_t)job->len);
 	return NULL;
-}
-
-/* Waits until the endpoint has a datagram queued; used where a nonblocking
- * socket must not race the echo reply. */
-static void udp_wait_readable(int fd) {
-	struct pollfd pfd = {fd, POLLIN, 0};
-	int ready;
-	do {
-		ready = poll(&pfd, 1, 5000);
-	} while (ready < 0 && errno == EINTR);
-	CHECK(ready == 1 && (pfd.revents & POLLIN));
 }
 
 #define UDP_EAGAIN (errno == EAGAIN || errno == EWOULDBLOCK)
