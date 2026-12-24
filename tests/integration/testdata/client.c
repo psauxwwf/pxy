@@ -3156,6 +3156,100 @@ static void udp_hostname(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 16.2: a hostname resolved locally — under dns.proxy: false, or as a
+ * configured localname — must come back as the real IPv4 the system resolver
+ * supplied, never a synthetic remote-DNS answer: the broker replies Direct
+ * (or resolves the localname) and the shim falls through to the real
+ * resolver. The datagram sent to that literal address routes by the broker's
+ * rules; the integration test observes the relay and echo sides to pin
+ * ATYP=1 or the direct path, so this mode only pins the resolution itself
+ * plus the round trip. */
+static void udp_localres(const char *host, const char *port) {
+	struct addrinfo hints = {0}, *res = NULL;
+	struct sockaddr_in dest, src;
+	char numeric[INET_ADDRSTRLEN];
+	char buf[64];
+	socklen_t srclen;
+	ssize_t n;
+	int fd;
+
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	CHECK(getaddrinfo(host, port, &hints, &res) == 0);
+	CHECK(res != NULL && res->ai_addrlen == sizeof(dest));
+	dest = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
+	/* Neither dns.proxy: false nor localname claims remote DNS: the answer
+	 * is the real locally resolved loopback address, never a synthetic
+	 * 224/4 one. */
+	CHECK(strncmp(numeric, "224.", 4) != 0);
+	CHECK(dest.sin_addr.s_addr == inet_addr("127.0.0.1"));
+	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, "localres-datagram", 17, 0, (struct sockaddr *)&dest,
+	             sizeof(dest)) == 17);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 17 && memcmp(buf, "localres-datagram", 17) == 0);
+	/* The reply reports the destination as its source, direct or relayed
+	 * (9.7). */
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest.sin_port);
+	CHECK(src.sin_addr.s_addr == dest.sin_addr.s_addr);
+	CHECK(close(fd) == 0);
+}
+
+/* Stage 16.2: a datagram to a synthetic-subnet address no lookup ever mapped.
+ * The send is accepted, the broker drops it by routing policy without an
+ * application error frame and keeps the association open (8.3): the next
+ * datagram, addressed to a properly resolved destination, still crosses the
+ * relay on the same association and its reply reports the echo's real
+ * address. An error frame or association teardown would surface here as
+ * ECONNRESET instead of the expected reply. */
+static void udp_unknown_synthetic(const char *host, const char *port) {
+	struct sockaddr_in unknown =
+	    udp_addr("224.0.0.100", (unsigned short)strtoul(port, NULL, 10));
+	struct addrinfo hints = {0}, *res = NULL;
+	struct sockaddr_in dest, src;
+	char numeric[INET_ADDRSTRLEN];
+	char buf[64];
+	socklen_t srclen;
+	ssize_t n;
+	int fd;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, "unknown-synthetic", 17, 0, (struct sockaddr *)&unknown,
+	             sizeof(unknown)) == 17);
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	CHECK(getaddrinfo(host, port, &hints, &res) == 0);
+	CHECK(res != NULL && res->ai_addrlen == sizeof(dest));
+	dest = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
+	/* dns.proxy: true must answer the shim with a synthetic 224/4 address. */
+	CHECK(strncmp(numeric, "224.", 4) == 0);
+	CHECK(sendto(fd, "after-synthetic", 15, 0, (struct sockaddr *)&dest,
+	             sizeof(dest)) == 15);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 15 && memcmp(buf, "after-synthetic", 15) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest.sin_port);
+	CHECK(src.sin_addr.s_addr == inet_addr("127.0.0.1"));
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -3290,6 +3384,10 @@ int main(int argc, char **argv) {
 		udp_unconnected_ops(host, port);
 	} else if (!strcmp(mode, "udp-hostname")) {
 		udp_hostname(host, port);
+	} else if (!strcmp(mode, "udp-localres")) {
+		udp_localres(host, port);
+	} else if (!strcmp(mode, "udp-unknown-synthetic")) {
+		udp_unknown_synthetic(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

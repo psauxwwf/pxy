@@ -1650,6 +1650,227 @@ func TestUDPProxyRelayHostname(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+func TestUDPProxyDNSDisabledRealIPv4Relay(t *testing.T) {
+	// Stage 16.2: dns.proxy: false never claims remote DNS. The client's
+	// getaddrinfo is answered Direct by the broker and falls through to the
+	// system resolver, so the datagram targets the real locally resolved
+	// loopback address — the client asserts the answer is never a synthetic
+	// 224/4 one. With no localnet or localname rule for it, the locally
+	// resolved IPv4 still routes through the relay, and the relay must
+	// observe the literal IPv4 (ATYP=1) as the inner destination: claiming
+	// the local resolution as remote DNS would instead show the hostname
+	// (16.1) or a synthetic 224/4 address. The /etc/hosts snapshot
+	// counterpart of this pin cannot be exercised portably in an
+	// integration run (the broker reads the real /etc/hosts at startup) and
+	// stays covered at unit level (TestUDPProxyHostsSnapshotStaysIPv4).
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := "dns: {proxy: false}\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-localres", "localhost", echo.port); err != nil {
+		t.Fatalf("UDP dns.proxy false client: %v\n%s", err, out)
+	}
+	records := waitUDPRecords(t, echo, 1)
+	if len(records) != 1 || string(records[0].payload) != "localres-datagram" {
+		t.Fatalf("echo server recorded %+v, want one %q datagram", records, "localres-datagram")
+	}
+	if records[0].from == nil || !records[0].from.IP.IsLoopback() || records[0].from.Port == 0 {
+		t.Fatalf("echo received datagram from unexpected source %v", records[0].from)
+	}
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+	}
+	if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	} else if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+	datagrams := p.waitRelayDatagrams(t, 2)
+	if len(datagrams) != 2 {
+		t.Fatalf("relay recorded %d datagrams, want exactly 2", len(datagrams))
+	}
+	literal := net.JoinHostPort("127.0.0.1", echo.port)
+	outbound, inbound := relayedToward(datagrams, literal)
+	if len(outbound) != 1 || len(inbound) != 1 {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward %q, want 1 and 1",
+			len(outbound), len(inbound), literal)
+	}
+	if string(outbound[0].payload) != "localres-datagram" {
+		t.Fatalf("relay forwarded payload %q, want %q", outbound[0].payload, "localres-datagram")
+	}
+	if string(inbound[0].payload) != "localres-datagram" {
+		t.Fatalf("relay returned reply payload %q, want %q", inbound[0].payload, "localres-datagram")
+	}
+	// Every inner destination the relay saw is the literal locally resolved
+	// IPv4: no hostname (that would present local resolution as remote DNS)
+	// and no synthetic 224/4 address.
+	for _, rec := range datagrams {
+		host, _, err := net.SplitHostPort(rec.dst)
+		if err != nil {
+			t.Fatalf("relay recorded inner destination %q: %v", rec.dst, err)
+		}
+		if ip := net.ParseIP(host); ip == nil || ip.To4() == nil || ip.To4()[0] == 224 {
+			t.Fatalf("relay recorded inner destination %q, want the literal IPv4 %q", rec.dst, literal)
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPLocalnameDirect(t *testing.T) {
+	// Stage 16.2: a localname resolves through the system resolver even
+	// with dns.proxy: false and marks every returned IPv4 local, so the
+	// datagram to the resolved address goes direct: the echo records it
+	// while the mock observes nothing at all — no UDP ASSOCIATE and no
+	// relay datagram — and no relay socket outlives the client.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := "localname: [localhost]\ndns: {proxy: false}\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-localres", "localhost", echo.port); err != nil {
+		t.Fatalf("UDP localname client: %v\n%s", err, out)
+	}
+	records := waitUDPRecords(t, echo, 1)
+	if len(records) != 1 || string(records[0].payload) != "localres-datagram" {
+		t.Fatalf("echo server recorded %+v, want one %q datagram", records, "localres-datagram")
+	}
+	if records[0].from == nil || !records[0].from.IP.IsLoopback() || records[0].from.Port == 0 {
+		t.Fatalf("echo received datagram from unexpected source %v", records[0].from)
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none for a direct datagram", len(requests))
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d datagrams, want none for a direct datagram", len(datagrams))
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {
+	// Stage 16.2: datagrams addressed to a synthetic-subnet address no
+	// lookup ever mapped (8.3). With dns.proxy: true the datagram is
+	// dropped without an application error frame and the association stays
+	// open: the next datagram on the same association still crosses the
+	// relay, the unknown destination appears nowhere — no direct leak to
+	// the echo and nothing at the mock — and, without --quiet, the broker
+	// logs the routing failure with the unknown-synthetic reason. With
+	// dns.proxy: false the subnet alone rejects nothing: the same kind of
+	// address is an ordinary literal IPv4 that crosses the relay
+	// (remote_subnet pinned to 127 so the mock's forwarding stays on
+	// loopback).
+	t.Run("proxy-dns", func(t *testing.T) {
+		echo := localUDPEcho(t)
+		p := mockProxy(t, "socks5", "127.0.0.1:"+echo.port, "", "", false)
+		conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
+		path := filepath.Join(t.TempDir(), "pxy.yaml")
+		if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Without --quiet the broker logs every dropped datagram with its
+		// route and reason (the Stage 15.9 pattern).
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, launcher, "--file", path,
+			client, "udp-unknown-synthetic", "echo.invalid", echo.port)
+		cmd.Env = cleanEnv()
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("UDP unknown-synthetic client: %v\n%s", err, out)
+		}
+		for _, want := range []string{
+			"[pxy] datagram failed",
+			"unknown synthetic DNS address 224.0.0.100",
+			"destination=224.0.0.100:" + echo.port,
+			"route=routing",
+		} {
+			if !strings.Contains(string(out), want) {
+				t.Fatalf("datagram log %q missing %q", out, want)
+			}
+		}
+		// The client's datagram after the drop round-tripped: the
+		// association survived, and only the resolved destination ever
+		// reached the echo.
+		records := waitUDPRecords(t, echo, 1)
+		if len(records) != 1 || string(records[0].payload) != "after-synthetic" {
+			t.Fatalf("echo server recorded %+v, want one %q datagram", records, "after-synthetic")
+		}
+		if records[0].from == nil || !records[0].from.IP.IsLoopback() || records[0].from.Port == 0 {
+			t.Fatalf("echo received datagram from unexpected source %v", records[0].from)
+		}
+		// Exactly one association for the client's single socket: the drop
+		// never tore it down or re-associated.
+		requests := p.waitSocks5Requests(t, 1)
+		if len(requests) != 1 {
+			t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+		}
+		if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		// The relay exchanged only the hostname datagram and its reply; the
+		// unknown synthetic destination never crossed it.
+		datagrams := p.waitRelayDatagrams(t, 2)
+		if len(datagrams) != 2 {
+			t.Fatalf("relay recorded %d datagrams, want exactly 2", len(datagrams))
+		}
+		hostname := net.JoinHostPort("echo.invalid", echo.port)
+		outbound, _ := relayedToward(datagrams, hostname)
+		if len(outbound) != 1 || string(outbound[0].payload) != "after-synthetic" {
+			t.Fatalf("relay recorded %d outbound datagrams toward %q, want one %q",
+				len(outbound), hostname, "after-synthetic")
+		}
+		loopback := net.JoinHostPort("127.0.0.1", echo.port)
+		_, inbound := relayedToward(datagrams, loopback)
+		if len(inbound) != 1 || string(inbound[0].payload) != "after-synthetic" {
+			t.Fatalf("relay recorded %d inbound datagrams from %q, want one %q",
+				len(inbound), loopback, "after-synthetic")
+		}
+		for _, rec := range datagrams {
+			if rec.dst == net.JoinHostPort("224.0.0.100", echo.port) {
+				t.Fatalf("relay observed the unknown synthetic destination %q", rec.dst)
+			}
+		}
+		p.waitRelays(t, 0)
+	})
+	t.Run("dns-disabled", func(t *testing.T) {
+		echo := localUDPEcho(t)
+		p := mockProxy(t, "socks5", "", "", "", false)
+		conf := "dns: {proxy: false, remote_subnet: 127}\nproxies:\n" + proxyLine("socks5", p, "")
+		// udp-noecho sends one datagram to the literal address and spends
+		// its bounded receive window on EAGAIN: nothing answers at
+		// 127.0.0.100, and an unknown-synthetic rejection would keep the
+		// mock silent instead.
+		if out, err := invoke(t, conf, "udp-noecho", "127.0.0.100", echo.port); err != nil {
+			t.Fatalf("UDP disabled-subnet client: %v\n%s", err, out)
+		}
+		// The datagram crossed the relay addressed to the literal IPv4:
+		// with proxy DNS disabled the subnet alone rejected nothing.
+		requests := p.waitSocks5Requests(t, 1)
+		if len(requests) != 1 {
+			t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+		}
+		if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		datagrams := p.waitRelayDatagrams(t, 1)
+		if len(datagrams) != 1 {
+			t.Fatalf("relay recorded %d datagrams, want exactly 1", len(datagrams))
+		}
+		literal := net.JoinHostPort("127.0.0.100", echo.port)
+		outbound, inbound := relayedToward(datagrams, literal)
+		if len(outbound) != 1 || string(outbound[0].payload) != "dropped" {
+			t.Fatalf("relay recorded %d outbound datagrams toward %q, want one %q",
+				len(outbound), literal, "dropped")
+		}
+		if len(inbound) != 0 {
+			t.Fatalf("relay recorded %d inbound datagrams, want none", len(inbound))
+		}
+		// No direct leak: the datagram exists only at the relay, and the
+		// echo at the same port on 127.0.0.1 stays silent.
+		if records := echo.records(); len(records) != 0 {
+			t.Fatalf("echo received %d datagrams, want none", len(records))
+		}
+		p.waitRelays(t, 0)
+	})
+}
+
 func TestUDPUnconnectedTwoDestinations(t *testing.T) {
 	// Stage 15.6: one unconnected socket alternates sendto/recvfrom between
 	// two proxied echo destinations over a single association. Every datagram
