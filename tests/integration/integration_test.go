@@ -1751,6 +1751,53 @@ func TestUDPProxyAssociateFail(t *testing.T) {
 	}
 }
 
+func TestUDPNoDirectFallbackWithDeadProxy(t *testing.T) {
+	// Stage 15.9 negative control: with a single dead SOCKS5 proxy — a
+	// loopback port nothing listens on — and no localnet/localname rule, the
+	// loopback echo would be reachable directly if the shim ever fell back;
+	// it must stay silent. The association's lazy handshake dies at the TCP
+	// dial (ECONNREFUSED) before any SOCKS5 byte is exchanged: a dial error,
+	// not the mock's protocol refusal, repeated on every send retry. The
+	// datagram is dropped on the proxy route (Stage 5: the send stays locally
+	// accepted) and the echo never records one.
+	echo := localUDPEcho(t)
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Without --quiet the broker logs every dropped datagram with its route:
+	// the log pins that the datagram was handed to the proxy route and
+	// dropped there instead of being sent to the reachable echo directly.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--file", path,
+		client, "udp-noecho", "127.0.0.1", echo.port)
+	cmd.Env = cleanEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("UDP dead-proxy client: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"[pxy] datagram failed",
+		"destination=" + net.JoinHostPort("127.0.0.1", echo.port),
+		"route=proxy",
+		"proxy=127.0.0.1:1",
+		"connection refused",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("datagram log %q missing %q", out, want)
+		}
+	}
+	// The client has spent its whole bounded receive window (udp-noecho: the
+	// send accepted, receives only EAGAIN) since queueing the datagram, so a
+	// direct fallback would have delivered it long ago. The echo must have
+	// recorded nothing.
+	if records := echo.records(); len(records) != 0 {
+		t.Fatalf("echo received %d datagrams despite the dead proxy", len(records))
+	}
+}
+
 func TestUDPProxyControlDrop(t *testing.T) {
 	// Stage 15.4: the mock completes UDP ASSOCIATE, allocates the relay and
 	// abruptly closes the TCP control connection (RST, as on a proxy crash)
