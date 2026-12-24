@@ -4639,6 +4639,149 @@ static void test_close_concurrent_io(void) {
   }
 }
 
+/* Stage 12.5 regression: while close() has marked a covered slot CLOSING and
+ * its kernel close is still in flight, every concurrent hook on that fd must
+ * report the post-close EBADF. Letting the pin treat the slot as uncovered
+ * falls through to the Unix SOCK_SEQPACKET endpoint: getsockname() reports
+ * AF_UNIX, getsockopt(SO_TYPE) reports SOCK_SEQPACKET, shutdown() succeeds,
+ * send() writes an unframed record and recv() returns unframed bytes. The
+ * gate blocks real_close() after the CLOSING mark to hold that window
+ * deterministically. */
+static pthread_mutex_t closing_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t closing_gate_cond = PTHREAD_COND_INITIALIZER;
+static int closing_gate_fd = -1;
+static int closing_gate_entered;
+static int closing_gate_release;
+static int (*closing_gate_saved_close)(int);
+
+static int closing_gate_close(int fd) {
+  if (fd == closing_gate_fd) {
+    pthread_mutex_lock(&closing_gate_lock);
+    closing_gate_entered = 1;
+    pthread_cond_broadcast(&closing_gate_cond);
+    while (!closing_gate_release)
+      pthread_cond_wait(&closing_gate_cond, &closing_gate_lock);
+    pthread_mutex_unlock(&closing_gate_lock);
+  }
+  return closing_gate_saved_close(fd);
+}
+
+struct closing_gate_arg {
+  int fd;
+  int result;
+  int error;
+};
+
+static void *closing_gate_closer(void *arg) {
+  struct closing_gate_arg *work = arg;
+  work->result = close(work->fd);
+  work->error = errno;
+  return NULL;
+}
+
+static void test_close_closing_hooks(void) {
+  int sv[2], value, on = 1, slots_base;
+  size_t objects_base;
+  struct pxy_socket *obj;
+  struct pxy_fd_entry snap;
+  struct sockaddr_in peer, name;
+  socklen_t len;
+  struct closing_gate_arg work;
+  pthread_t closer;
+  unsigned char buf[16], raw[16];
+  ssize_t n;
+
+  slots_base = count_covered_slots();
+  objects_base = count_objects();
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&peer, "192.0.2.60", 6060);
+  connect_test_socket(obj, &peer);
+
+  /* An unframed record queued at the endpoint: a raw recv() during the
+   * close window would hand these bytes to the application. */
+  CHECK(real_send(sv[0], "raw", 3, 0) == 3);
+
+  closing_gate_fd = sv[1];
+  closing_gate_entered = 0;
+  closing_gate_release = 0;
+  closing_gate_saved_close = real_close;
+  real_close = closing_gate_close;
+  work.fd = sv[1];
+  work.result = -1;
+  work.error = 0;
+  CHECK(pthread_create(&closer, NULL, closing_gate_closer, &work) == 0);
+  pthread_mutex_lock(&closing_gate_lock);
+  while (!closing_gate_entered)
+    pthread_cond_wait(&closing_gate_cond, &closing_gate_lock);
+  pthread_mutex_unlock(&closing_gate_lock);
+
+  /* close() is now blocked in real_close() with the slot marked CLOSING. */
+  snap = slot_snapshot(sv[1]);
+  CHECK(snap.state == PXY_SLOT_CLOSING && snap.fd == sv[1]);
+
+  errno = 0;
+  CHECK(send(sv[1], "ping", 4, MSG_DONTWAIT) == -1 && errno == EBADF);
+  errno = 0;
+  CHECK(sendto(sv[1], "ping", 4, MSG_DONTWAIT, (const struct sockaddr *)&peer,
+               sizeof(peer)) == -1 &&
+        errno == EBADF);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1 && errno == EBADF);
+  memset(&name, 0, sizeof(name));
+  len = sizeof(name);
+  errno = 0;
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), MSG_DONTWAIT,
+                 (struct sockaddr *)&name, &len) == -1 &&
+        errno == EBADF);
+  memset(&name, 0, sizeof(name));
+  errno = 0;
+  CHECK(getsockname(sv[1], (struct sockaddr *)&name, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(name);
+  memset(&name, 0, sizeof(name));
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)&name, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(value);
+  value = 0;
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_TYPE, &value, &len) == -1 &&
+        errno == EBADF);
+  len = sizeof(value);
+  value = 0;
+  errno = 0;
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_DOMAIN, &value, &len) == -1 &&
+        errno == EBADF);
+  errno = 0;
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == -1 &&
+        errno == EBADF);
+  errno = 0;
+  CHECK(shutdown(sv[1], SHUT_RDWR) == -1 && errno == EBADF);
+
+  /* No hook reached the endpoint: the peer received no unframed send and
+   * the queued raw record is still untouched. */
+  errno = 0;
+  n = real_recv(sv[0], raw, sizeof(raw), MSG_DONTWAIT);
+  CHECK(n == -1 && IS_EAGAIN);
+  n = real_recv(sv[1], raw, sizeof(raw), MSG_PEEK | MSG_DONTWAIT);
+  CHECK(n == 3 && memcmp(raw, "raw", 3) == 0);
+
+  pthread_mutex_lock(&closing_gate_lock);
+  closing_gate_release = 1;
+  pthread_cond_broadcast(&closing_gate_cond);
+  pthread_mutex_unlock(&closing_gate_lock);
+  CHECK(pthread_join(closer, NULL) == 0);
+  real_close = closing_gate_saved_close;
+  closing_gate_fd = -1;
+  CHECK(work.result == 0);
+  CHECK(work.error == 0);
+  CHECK(slot_snapshot(sv[1]).state == PXY_SLOT_EMPTY);
+  CHECK(close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
 /* ---- Stage 12.8: fd number reuse, foreign closes, close/send races ----
  *
  * The design contract (docs/udp-design.md "Data ownership" table and Stage
@@ -6949,6 +7092,7 @@ int main(int argc, char **argv) {
   test_dup_concurrency();
   test_close_shared_object_lifecycle();
   test_close_concurrent_io();
+  test_close_closing_hooks();
   test_reuse_after_covered_close();
   test_reuse_across_types();
   test_close_foreign_and_reuse();

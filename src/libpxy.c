@@ -216,6 +216,7 @@ static int pxy_table_install_locked(int fd, struct pxy_socket *obj, int cloexec,
 static int pxy_table_install(int fd, struct pxy_socket *obj, int cloexec,
                              uint32_t *generation) PXY_INTERNAL_UNUSED;
 static int pxy_slot_is_covered_locked(int fd);
+static int pxy_slot_closing_locked(int fd);
 static void pxy_slot_drop_locked(int fd);
 static int pxy_socket_begin_activation(struct pxy_socket *obj);
 static void pxy_socket_finish_activation(struct pxy_socket *obj, int success);
@@ -654,6 +655,14 @@ static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) {
   if (fd < 0)
     return 0;
   pthread_mutex_lock(&table.lock);
+  if (pxy_slot_closing_locked(fd)) {
+    /* close() claimed this covered descriptor and its kernel close is still
+     * in flight: report the post-close state (EBADF) instead of falling
+     * through to the Unix SOCK_SEQPACKET endpoint or a reused number. */
+    pthread_mutex_unlock(&table.lock);
+    errno = EBADF;
+    return -1;
+  }
   if (!pxy_slot_is_covered_locked(fd)) {
     pthread_mutex_unlock(&table.lock);
     return 0;
