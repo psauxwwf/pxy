@@ -1,13 +1,13 @@
 services:
   pxy:
+    image: pxy:build
     build:
       context: .
       dockerfile: Dockerfile
-    image: pxy:build
+    container_name: pxy
+    volumes:
+      - ./bin:/pxy/bin
+    network_mode: host
     # Compose cannot query the host UID/GID, and shells do not export UID/GID.
     # Require them explicitly instead of silently defaulting to 1000:1000.
     user: "${UID:?set UID to host user id, e.g. env UID=$(id -u) GID=$(id -g) docker compose ...}:${GID:?set GID to host group id, e.g. env GID=$(id -g)}"
-    volumes:
-      - ./bin:/pxy/bin
-    container_name: pxy
-    network_mode: host

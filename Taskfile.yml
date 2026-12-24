@@ -146,6 +146,7 @@ tasks:
       PXY_SMOKE_PROXY_PASSWORD: '{{.SMOKE_PROXY_PASSWORD | default ""}}'
     cmds:
       - python3 tests/smoke_e2e.py
+      - python3 tests/smoke_e2e_shim.py
 
   install:
     desc: Install binaries, library, example config and shell completion
