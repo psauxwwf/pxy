@@ -971,6 +971,20 @@ func TestUDPNonblock(t *testing.T) {
 	waitUDPPayloads(t, echo, []string{"nb-fsetfl", "nb-restored"})
 }
 
+func TestUDPPoll(t *testing.T) {
+	// Stage 13.2 through the real broker: poll and select are not
+	// intercepted, so readiness on the covered socket is the kernel
+	// readiness of the Unix endpoint: POLLOUT and no POLLIN before the
+	// first datagram, a bounded wait times out on the empty socket, the
+	// echo reply wakes a blocking poll and select for the receive, and a
+	// mixed fd set reports the pipe's events beside the silent socket.
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-poll", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP poll client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"poll-echo", "poll-select"})
+}
+
 func TestUDPZeroPayload(t *testing.T) {
 	echo := localUDPEcho(t)
 	if out, err := invoke(t, directUDPConf(), "udp-zero", "127.0.0.1", echo.port); err != nil {

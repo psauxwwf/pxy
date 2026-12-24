@@ -4,8 +4,10 @@
 #define _GNU_SOURCE
 #include "../src/libpxy.c"
 #include <signal.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 
 static void fail(const char *what) {
@@ -1545,6 +1547,266 @@ static void test_nonblock_contract(void) {
 
   destroy_test_socket(&obj2);
   CHECK(real_close(nb[0]) == 0 && real_close(nb[1]) == 0);
+}
+
+/* Stage 13.2: poll and select are not intercepted; the covered descriptor is
+ * the Unix SOCK_SEQPACKET endpoint from socket() (early activation, 3.4), so
+ * readiness is the kernel readiness of that endpoint (Stage 2 matrix and the
+ * Stage 3 readiness section). Before the first datagram POLLIN is absent and
+ * POLLOUT is set; a frame the broker side queued raises POLLIN for poll and
+ * readability for select, level-triggered; blocking waits wake on the frame
+ * write; timeouts return 0 without events after the requested interval; a
+ * full send queue drops POLLOUT until the peer drains (13.1 semantics); a
+ * mixed fd set reports each fd's own events; broker close surfaces as
+ * POLLIN|POLLHUP with the queued frame delivered first and raw EOF mapped to
+ * ECONNRESET by the receive hook (Stage 5.3). The timing assertions and the
+ * alarm() watchdog bound every wait. */
+static void test_poll_select_readiness(void) {
+  int sv[2], pp[2], queued, nfds_max;
+  struct pxy_socket *obj;
+  struct sockaddr_in src;
+  unsigned char frame[64], buf[64];
+  size_t frame_len;
+  struct pollfd fds[2];
+  fd_set readfds;
+  struct timeval tv;
+  struct delayed_io job;
+  pthread_t thread;
+  long long started, waited;
+
+  alarm(30);
+
+  /* Empty endpoint: no spurious readability, POLLOUT while the send queue
+   * has room, zero timeout returns at once and a non-zero timeout really
+   * waits without reporting readiness. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&src, "203.0.113.9", 9000);
+  connect_test_socket(obj, &src);
+
+  fds[0].fd = sv[1];
+  fds[0].events = POLLIN;
+  fds[0].revents = 0;
+  CHECK(poll(fds, 1, 0) == 0);
+  CHECK(fds[0].revents == 0);
+
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  tv.tv_sec = 0;
+  tv.tv_usec = 0;
+  CHECK(select(sv[1] + 1, &readfds, NULL, NULL, &tv) == 0);
+  CHECK(!FD_ISSET(sv[1], &readfds));
+
+  fds[0].events = POLLOUT;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK(fds[0].revents == POLLOUT);
+  fds[0].events = POLLIN | POLLOUT;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK(fds[0].revents == POLLOUT);
+
+  started = monotonic_ms();
+  fds[0].events = POLLIN;
+  CHECK(poll(fds, 1, 150) == 0);
+  CHECK(fds[0].revents == 0);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 100 && waited < 1000);
+
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  tv.tv_sec = 0;
+  tv.tv_usec = 150000;
+  started = monotonic_ms();
+  CHECK(select(sv[1] + 1, &readfds, NULL, NULL, &tv) == 0);
+  CHECK(!FD_ISSET(sv[1], &readfds));
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 100 && waited < 1000);
+
+  /* A queued broker frame raises POLLIN beside POLLOUT, and select reports
+   * readability; both stay level-triggered until the frame is consumed. */
+  frame_len = make_response_frame(frame, &src, "poll-ready", 10, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  fds[0].events = POLLIN | POLLOUT;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK(fds[0].revents == (short)(POLLIN | POLLOUT));
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  tv.tv_sec = 0;
+  tv.tv_usec = 0;
+  CHECK(select(sv[1] + 1, &readfds, NULL, NULL, &tv) == 1);
+  CHECK(FD_ISSET(sv[1], &readfds));
+  fds[0].events = POLLIN;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK(fds[0].revents == POLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 10);
+  CHECK(memcmp(buf, "poll-ready", 10) == 0);
+
+  /* A blocking poll with a timeout wakes early on the frame write. */
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "late-frame", 10, 0, 0);
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  started = monotonic_ms();
+  fds[0].events = POLLIN;
+  CHECK(poll(fds, 1, 2000) == 1);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 150 && waited < 1500);
+  CHECK(fds[0].revents == POLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 10);
+  CHECK(memcmp(buf, "late-frame", 10) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+
+  /* A blocking select wakes the same way. */
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "sel-wake", 8, 0, 0);
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  tv.tv_sec = 2;
+  tv.tv_usec = 0;
+  started = monotonic_ms();
+  CHECK(select(sv[1] + 1, &readfds, NULL, NULL, &tv) == 1);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 150 && waited < 1500);
+  CHECK(FD_ISSET(sv[1], &readfds));
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 8);
+  CHECK(memcmp(buf, "sel-wake", 8) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+
+  /* Infinite poll(-1) blocks until the writer thread delivers a frame. */
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "wake-up", 7, 0, 0);
+  job.delay_ms = 150;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  started = monotonic_ms();
+  fds[0].events = POLLIN;
+  CHECK(poll(fds, 1, -1) == 1);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 100 && waited < 1500);
+  CHECK(fds[0].revents == POLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 7);
+  CHECK(memcmp(buf, "wake-up", 7) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* Full send queue: POLLOUT clears and returns after the peer drains, the
+   * readiness view of the 13.1 backpressure semantics. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  connect_test_socket(obj, &src);
+  queued = 0;
+  for (;;) {
+    errno = 0;
+    if (send(sv[1], "f", 1, MSG_DONTWAIT) == 1) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  CHECK(queued > 0);
+  fds[0].fd = sv[1];
+  fds[0].events = POLLOUT;
+  CHECK(poll(fds, 1, 0) == 0);
+  CHECK(fds[0].revents == 0);
+  for (int i = 0; i < queued; i++)
+    CHECK(real_recv(sv[0], buf, sizeof(buf), 0) >=
+          (ssize_t)UDP_FRAME_HEADER_SIZE);
+  errno = 0;
+  CHECK(real_recv(sv[0], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  fds[0].events = POLLOUT;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK(fds[0].revents == POLLOUT);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* A mixed wait over the covered endpoint and an unrelated pipe reports
+   * each fd's own events, for poll and select alike. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  connect_test_socket(obj, &src);
+  CHECK(pipe(pp) == 0);
+  CHECK(write(pp[1], "p", 1) == 1);
+  fds[0].fd = sv[1];
+  fds[0].events = POLLIN;
+  fds[1].fd = pp[0];
+  fds[1].events = POLLIN;
+  CHECK(poll(fds, 2, 0) == 1);
+  CHECK(fds[0].revents == 0);
+  CHECK(fds[1].revents == POLLIN);
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  FD_SET(pp[0], &readfds);
+  tv.tv_sec = 0;
+  tv.tv_usec = 0;
+  nfds_max = sv[1] > pp[0] ? sv[1] : pp[0];
+  CHECK(select(nfds_max + 1, &readfds, NULL, NULL, &tv) == 1);
+  CHECK(!FD_ISSET(sv[1], &readfds));
+  CHECK(FD_ISSET(pp[0], &readfds));
+  frame_len = make_response_frame(frame, &src, "mixed", 5, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  fds[0].events = POLLIN;
+  fds[1].events = POLLIN;
+  CHECK(poll(fds, 2, 0) == 2);
+  CHECK(fds[0].revents == POLLIN);
+  CHECK(fds[1].revents == POLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 5);
+  CHECK(memcmp(buf, "mixed", 5) == 0);
+  CHECK(read(pp[0], buf, sizeof(buf)) == 1);
+  CHECK(close(pp[0]) == 0);
+  CHECK(close(pp[1]) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* Broker close: POLLIN|POLLHUP while a frame is queued; the frame is
+   * delivered first, then raw EOF stays readable (poll and select) and the
+   * receive hook maps it to ECONNRESET, repeatedly (Stage 5.3). */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  connect_test_socket(obj, &src);
+  frame_len = make_response_frame(frame, &src, "hup-frame", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(real_close(sv[0]) == 0);
+  fds[0].fd = sv[1];
+  fds[0].events = POLLIN;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK((fds[0].revents & POLLIN) != 0);
+  CHECK((fds[0].revents & POLLHUP) != 0);
+  CHECK((fds[0].revents & (POLLERR | POLLNVAL)) == 0);
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  tv.tv_sec = 0;
+  tv.tv_usec = 0;
+  CHECK(select(sv[1] + 1, &readfds, NULL, NULL, &tv) == 1);
+  CHECK(FD_ISSET(sv[1], &readfds));
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "hup-frame", 9) == 0);
+  fds[0].events = POLLIN;
+  CHECK(poll(fds, 1, 0) == 1);
+  CHECK((fds[0].revents & POLLIN) != 0);
+  CHECK((fds[0].revents & POLLHUP) != 0);
+  FD_ZERO(&readfds);
+  FD_SET(sv[1], &readfds);
+  tv.tv_sec = 0;
+  tv.tv_usec = 0;
+  CHECK(select(sv[1] + 1, &readfds, NULL, NULL, &tv) == 1);
+  CHECK(FD_ISSET(sv[1], &readfds));
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(errno == ECONNRESET);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(errno == ECONNRESET);
+  CHECK(close(sv[1]) == 0);
+
+  alarm(0);
 }
 
 /* Zero-length datagrams: send(NULL, 0), sendto(NULL, 0) and sendmsg with no
@@ -4671,6 +4933,7 @@ int main(int argc, char **argv) {
   test_trunc_reports_full_length();
   test_dontwait_independent_of_nonblock();
   test_nonblock_contract();
+  test_poll_select_readiness();
   test_zero_length_datagrams();
   test_short_buffer_keeps_next_datagram();
   test_unsupported_flags_rejected_before_io();

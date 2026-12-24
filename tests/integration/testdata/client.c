@@ -1998,6 +1998,101 @@ static void udp_nonblock_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 13.2 with the real broker: poll and select are not intercepted, so
+ * readiness on the covered socket is the kernel readiness of the endpoint.
+ * Before any datagram POLLIN is absent and POLLOUT is set and a bounded wait
+ * times out silent; the echo reply wakes a blocking poll and select for the
+ * receive; a mixed fd set with an unrelated pipe reports each fd's own
+ * events. */
+static void udp_poll_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct pollfd fds[2];
+	fd_set readfds;
+	struct timeval tv;
+	char buf[64];
+	struct timespec start;
+	long waited;
+	int nfds_max, rc;
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* Before any datagram: no readability, POLLOUT ready, and a bounded
+	 * wait on the empty socket really waits and returns no events. */
+	fds[0].fd = fd;
+	fds[0].events = POLLIN;
+	fds[0].revents = 0;
+	CHECK(poll(fds, 1, 0) == 0);
+	CHECK(fds[0].revents == 0);
+	fds[0].events = POLLOUT;
+	CHECK(poll(fds, 1, 0) == 1);
+	CHECK(fds[0].revents == POLLOUT);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	fds[0].events = POLLIN;
+	CHECK(poll(fds, 1, 150) == 0);
+	CHECK(fds[0].revents == 0);
+	waited = udp_elapsed_ms(&start);
+	CHECK(waited >= 100 && waited < 1000);
+
+	/* The echo reply wakes a blocking poll for the receive. */
+	CHECK(sendto(fd, "poll-echo", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	fds[0].events = POLLIN;
+	do {
+		rc = poll(fds, 1, 5000);
+	} while (rc < 0 && errno == EINTR);
+	CHECK(rc == 1 && (fds[0].revents & POLLIN));
+	waited = udp_elapsed_ms(&start);
+	CHECK(waited < 3000);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 9 && memcmp(buf, "poll-echo", 9) == 0);
+
+	/* select sees the next reply as readable. */
+	CHECK(sendto(fd, "poll-select", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	FD_ZERO(&readfds);
+	FD_SET(fd, &readfds);
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+	do {
+		rc = select(fd + 1, &readfds, NULL, NULL, &tv);
+	} while (rc < 0 && errno == EINTR);
+	CHECK(rc == 1 && FD_ISSET(fd, &readfds));
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 11 && memcmp(buf, "poll-select", 11) == 0);
+
+	/* Mixed set: the drained covered socket stays silent while the pipe is
+	 * readable, in one poll and one select. */
+	int pp[2];
+	CHECK(pipe(pp) == 0);
+	CHECK(write(pp[1], "p", 1) == 1);
+	fds[0].fd = fd;
+	fds[0].events = POLLIN;
+	fds[1].fd = pp[0];
+	fds[1].events = POLLIN;
+	CHECK(poll(fds, 2, 0) == 1);
+	CHECK(fds[0].revents == 0);
+	CHECK(fds[1].revents == POLLIN);
+	FD_ZERO(&readfds);
+	FD_SET(fd, &readfds);
+	FD_SET(pp[0], &readfds);
+	tv.tv_sec = 0;
+	tv.tv_usec = 0;
+	nfds_max = fd > pp[0] ? fd : pp[0];
+	CHECK(select(nfds_max + 1, &readfds, NULL, NULL, &tv) == 1);
+	CHECK(!FD_ISSET(fd, &readfds));
+	CHECK(FD_ISSET(pp[0], &readfds));
+	CHECK(read(pp[0], buf, sizeof(buf)) == 1);
+	CHECK(close(pp[0]) == 0);
+	CHECK(close(pp[1]) == 0);
+
+	CHECK(close(fd) == 0);
+}
+
 /* MSG_PEEK (11.7): the next datagram is returned with its source without
  * being consumed, so repeated peeks and the following receive all see the
  * same data. Short buffers, MSG_TRUNC and zero-length datagrams follow the
@@ -2685,6 +2780,8 @@ int main(int argc, char **argv) {
 		udp_dontwait_ops(host, port);
 	} else if (!strcmp(mode, "udp-nonblock")) {
 		udp_nonblock_ops(host, port);
+	} else if (!strcmp(mode, "udp-poll")) {
+		udp_poll_ops(host, port);
 	} else if (!strcmp(mode, "udp-zero")) {
 		udp_zero_ops(host, port);
 	} else if (!strcmp(mode, "udp-short")) {
