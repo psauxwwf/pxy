@@ -99,6 +99,35 @@ func TestHelpAndVersionAliases(t *testing.T) {
 	}
 }
 
+func TestHelpDescribesTCPAndUDP(t *testing.T) {
+	root := rootCmd()
+	if root.Short != "Run a Linux TCP or UDP client through a chain of proxies" {
+		t.Errorf("Short = %q", root.Short)
+	}
+	for _, want := range []string{
+		"Run a Linux TCP or UDP client through a chain of proxies.",
+		"TCP is proxied through every chain type; UDP datagrams are proxied",
+		"only through SOCKS5, via a single UDP ASSOCIATE hop.",
+	} {
+		if !strings.Contains(root.Long, want) {
+			t.Errorf("Long missing %q: %q", want, root.Long)
+		}
+	}
+	cmd := rootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--help"})
+	if err := fang.Execute(context.Background(), cmd, executeOptions()...); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"TCP", "UDP", "SOCKS5", "UDP ASSOCIATE"} {
+		if !strings.Contains(out.String(), name) {
+			t.Errorf("rendered help missing %s: %s", name, out.String())
+		}
+	}
+}
+
 func TestWriteConfigAliases(t *testing.T) {
 	t.Setenv("PXY_SOCKS5_PORT", "invalid")
 	t.Setenv("PXY_CONF_FILE", "/nonexistent/config.yaml")
