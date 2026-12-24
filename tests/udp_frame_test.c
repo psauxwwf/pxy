@@ -7225,9 +7225,11 @@ static void test_logical_connected_filter_fallback(void) {
   CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
 }
 
-/* The endpoint and its kernel filter are shared across fork while shim peer
- * state is copy-on-write: a child reconnect must keep the parent's committed
- * peer admissible, and the child's new peer admissible until it exits. */
+/* The endpoint is shared across fork while shim peer state is copy-on-write:
+ * the shared BPF filter is detached once at fork and both processes use
+ * software filtering, so a child reconnect must keep the parent's committed
+ * peer admissible in the parent, and the child's new peer admissible until it
+ * exits. */
 static void test_kernel_filter_fork_shared_endpoint(void) {
   int sv[2];
   struct sockaddr_in a, b, src;
@@ -7248,7 +7250,9 @@ static void test_kernel_filter_fork_shared_endpoint(void) {
   pid_t pid = fork();
   CHECK(pid >= 0);
   if (pid == 0) {
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0);
     CHECK_CHILD(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == 0);
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0);
     flen = make_response_frame(frame, &b, "child-b", 7, 0, 0);
     send_test_record(sv[0], frame, flen);
     srclen = sizeof(src);
@@ -7263,7 +7267,8 @@ static void test_kernel_filter_fork_shared_endpoint(void) {
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
   alarm(0);
 
-  CHECK(obj->kernel_filter == 1 && obj->peer.sin_port == a.sin_port);
+  CHECK(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+        obj->peer.sin_port == a.sin_port);
   flen = make_response_frame(frame, &a, "parent-a", 8, 0, 0);
   send_test_record(sv[0], frame, flen);
   pfd.fd = sv[1];
@@ -7275,6 +7280,273 @@ static void test_kernel_filter_fork_shared_endpoint(void) {
                  &srclen) == 8);
   CHECK(memcmp(buf, "parent-a", 8) == 0 && src.sin_port == a.sin_port);
 
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* Deterministic parent/child byte handshakes over ordinary pipes; the shared
+ * endpoint queue is only touched by the process currently testing it. */
+static void fork_parent_send_byte(int fd, char value) {
+  ssize_t n;
+  do {
+    n = real_write(fd, &value, 1);
+  } while (n < 0 && errno == EINTR);
+  CHECK(n == 1);
+}
+
+static void fork_parent_wait_byte(int fd, char want) {
+  char got = 0;
+  ssize_t n;
+  do {
+    n = real_read(fd, &got, 1);
+  } while (n < 0 && errno == EINTR);
+  CHECK(n == 1 && got == want);
+}
+
+static void fork_child_send_byte(int fd, char value) {
+  ssize_t n;
+  do {
+    n = real_write(fd, &value, 1);
+  } while (n < 0 && errno == EINTR);
+  CHECK_CHILD(n == 1);
+}
+
+static void fork_child_wait_byte(int fd, char want) {
+  char got = 0;
+  ssize_t n;
+  do {
+    n = real_read(fd, &got, 1);
+  } while (n < 0 && errno == EINTR);
+  CHECK_CHILD(n == 1 && got == want);
+}
+
+/* (a) After fork each process enforces its own copied peer: the parent must
+ * discard frames from the child's new peer and the child must discard frames
+ * from the parent's peer, including MSG_PEEK skipping of non-matching and
+ * malformed shared-endpoint frames. */
+static void test_kernel_filter_fork_peer_isolation(void) {
+  int sv[2], p2c[2], c2p[2];
+  struct sockaddr_in a, b, src;
+  struct pxy_socket *obj;
+  unsigned char frame[64], buf[32];
+  socklen_t srclen;
+  size_t flen;
+  int status;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&a, "192.0.2.50", 8500);
+  make_addr(&b, "192.0.2.51", 8501);
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+
+  CHECK(pipe(p2c) == 0 && pipe(c2p) == 0);
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30);
+    CHECK_CHILD(real_close(p2c[1]) == 0 && real_close(c2p[0]) == 0);
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0);
+    CHECK_CHILD(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == 0);
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+                obj->peer.sin_port == b.sin_port);
+    fork_child_send_byte(c2p[1], 'R');
+    /* The parent sends an A frame: the child's B peer must reject it. */
+    fork_child_wait_byte(p2c[0], 'A');
+    errno = 0;
+    CHECK_CHILD(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+    CHECK_CHILD(IS_EAGAIN);
+    fork_child_send_byte(c2p[1], 'a');
+    /* Now the child sends a B frame for the parent to reject. */
+    flen = make_response_frame(frame, &b, "child-b", 7, 0, 0);
+    send_test_record(sv[0], frame, flen);
+    fork_child_wait_byte(p2c[0], 'p');
+    /* Its own B frame is still accepted and delivered. */
+    flen = make_response_frame(frame, &b, "child-ok", 8, 0, 0);
+    send_test_record(sv[0], frame, flen);
+    CHECK_CHILD(recv(sv[1], buf, sizeof(buf), 0) == 8);
+    CHECK_CHILD(memcmp(buf, "child-ok", 8) == 0);
+    fork_child_send_byte(c2p[1], 'D');
+    _exit(42);
+  }
+  CHECK(real_close(p2c[0]) == 0 && real_close(c2p[1]) == 0);
+  fork_parent_wait_byte(c2p[0], 'R');
+  CHECK(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+        obj->connected == 1 && obj->peer.sin_port == a.sin_port);
+  flen = make_response_frame(frame, &a, "parent-a", 8, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  fork_parent_send_byte(p2c[1], 'A');
+  fork_parent_wait_byte(c2p[0], 'a');
+  /* The child has queued a B frame: the parent's A peer must reject it. */
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  fork_parent_send_byte(p2c[1], 'p');
+  fork_parent_wait_byte(c2p[0], 'D');
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  /* Shared software filtering with MSG_PEEK skips a non-matching source and
+   * a malformed record, leaving the valid peer frame queued. */
+  flen = make_response_frame(frame, &b, "drop-b", 6, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  memset(frame, 0, 7);
+  frame[6] = '?';
+  send_test_record(sv[0], frame, 7);
+  flen = make_response_frame(frame, &a, "peek-a", 6, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_PEEK) == 6);
+  CHECK(memcmp(buf, "peek-a", 6) == 0);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 6);
+  CHECK(memcmp(buf, "peek-a", 6) == 0 && src.sin_port == a.sin_port);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+
+  CHECK(real_close(p2c[1]) == 0 && real_close(c2p[0]) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* (b) connect(AF_UNSPEC) in the child clears only its own peer: the parent
+ * stays connected to A and must still reject arbitrary sources even though
+ * the shared filter was detached and the child now accepts any source. */
+static void test_kernel_filter_fork_child_disconnect(void) {
+  int sv[2], p2c[2], c2p[2];
+  struct sockaddr_in a, arbitrary, src;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  struct pxy_socket *obj;
+  unsigned char frame[64], buf[32];
+  socklen_t srclen;
+  size_t flen;
+  int status;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&a, "192.0.2.60", 8600);
+  make_addr(&arbitrary, "198.51.100.60", 9600);
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+
+  CHECK(pipe(p2c) == 0 && pipe(c2p) == 0);
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30);
+    CHECK_CHILD(real_close(p2c[1]) == 0 && real_close(c2p[0]) == 0);
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0);
+    CHECK_CHILD(connect(sv[1], (struct sockaddr *)&unspec,
+                        sizeof(unspec)) == 0);
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+                obj->connected == 0 &&
+                obj->state == PXY_SOCKET_DISCONNECTED);
+    fork_child_send_byte(c2p[1], 'R');
+    fork_child_wait_byte(p2c[0], 'p');
+    /* Disconnected in the child: any source is accepted there. */
+    flen = make_response_frame(frame, &arbitrary, "child-any", 9, 0, 0);
+    send_test_record(sv[0], frame, flen);
+    CHECK_CHILD(recv(sv[1], buf, sizeof(buf), 0) == 9);
+    CHECK_CHILD(memcmp(buf, "child-any", 9) == 0);
+    fork_child_send_byte(c2p[1], 'D');
+    _exit(42);
+  }
+  CHECK(real_close(p2c[0]) == 0 && real_close(c2p[1]) == 0);
+  fork_parent_wait_byte(c2p[0], 'R');
+  CHECK(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+        obj->connected == 1 && obj->peer.sin_port == a.sin_port);
+  /* The child's detach must not make the parent accept arbitrary sources. */
+  flen = make_response_frame(frame, &arbitrary, "parent-arb", 10, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  fork_parent_send_byte(p2c[1], 'p');
+  fork_parent_wait_byte(c2p[0], 'D');
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  /* The parent's own peer frame is still delivered. */
+  flen = make_response_frame(frame, &a, "parent-a", 8, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 8);
+  CHECK(memcmp(buf, "parent-a", 8) == 0 && src.sin_port == a.sin_port);
+
+  CHECK(real_close(p2c[1]) == 0 && real_close(c2p[0]) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* (c) A parent reconnect must not replace the shared kernel filter with one
+ * that drops the child's own peer frames; each process software-filters its
+ * own reconnect while the other keeps receiving from its peer. */
+static void test_kernel_filter_fork_parent_reconnect(void) {
+  int sv[2], p2c[2], c2p[2];
+  struct sockaddr_in a, b, c, src;
+  struct pxy_socket *obj;
+  struct pollfd pfd;
+  unsigned char frame[64], buf[32];
+  socklen_t srclen;
+  size_t flen;
+  int status;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&a, "192.0.2.70", 8700);
+  make_addr(&b, "192.0.2.71", 8701);
+  make_addr(&c, "192.0.2.72", 8702);
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+
+  CHECK(pipe(p2c) == 0 && pipe(c2p) == 0);
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30);
+    CHECK_CHILD(real_close(p2c[1]) == 0 && real_close(c2p[0]) == 0);
+    CHECK_CHILD(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == 0);
+    CHECK_CHILD(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+                obj->peer.sin_port == b.sin_port);
+    fork_child_send_byte(c2p[1], 'R');
+    fork_child_wait_byte(p2c[0], 'F');
+    /* The parent reconnected to C and queued a frame from the child's peer B:
+     * the child must still receive it with readable readiness. */
+    pfd.fd = sv[1];
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    CHECK_CHILD(poll(&pfd, 1, 2000) == 1);
+    CHECK_CHILD((pfd.revents & POLLIN) != 0);
+    CHECK_CHILD(recv(sv[1], buf, sizeof(buf), 0) == 9);
+    CHECK_CHILD(memcmp(buf, "child-own", 9) == 0);
+    fork_child_send_byte(c2p[1], 'D');
+    _exit(42);
+  }
+  CHECK(real_close(p2c[0]) == 0 && real_close(c2p[1]) == 0);
+  fork_parent_wait_byte(c2p[0], 'R');
+  CHECK(connect(sv[1], (struct sockaddr *)&c, sizeof(c)) == 0);
+  CHECK(obj->shared_filter == 1 && obj->kernel_filter == 0 &&
+        obj->connected == 1 && obj->peer.sin_port == c.sin_port);
+  flen = make_response_frame(frame, &b, "child-own", 9, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  fork_parent_send_byte(p2c[1], 'F');
+  fork_parent_wait_byte(c2p[0], 'D');
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  flen = make_response_frame(frame, &c, "parent-c", 8, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 8);
+  CHECK(memcmp(buf, "parent-c", 8) == 0 && src.sin_port == c.sin_port);
+
+  CHECK(real_close(p2c[1]) == 0 && real_close(c2p[0]) == 0);
   CHECK(close(sv[1]) == 0);
   CHECK(real_close(sv[0]) == 0);
 }
@@ -7363,6 +7635,9 @@ int main(int argc, char **argv) {
   test_kernel_filter_failure_rollback();
   test_logical_connected_filter_fallback();
   test_kernel_filter_fork_shared_endpoint();
+  test_kernel_filter_fork_peer_isolation();
+  test_kernel_filter_fork_child_disconnect();
+  test_kernel_filter_fork_parent_reconnect();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

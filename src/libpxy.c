@@ -159,12 +159,10 @@ struct pxy_socket {
   int kernel_filter;               /* connected-peer BPF attached to the Unix
                                     * endpoint; authoritative at admission,
                                     * so recv skips shim re-filtering */
-  int has_shared_peer;             /* fork child inherited a kernel filter
-                                    * for this shared endpoint peer */
-  struct sockaddr_in shared_peer;  /* parent's peer at fork; keep matching in
-                                    * child-installed filters so parent still
-                                    * receives on its object copy */
-  int shared_synthetic;
+  int shared_filter;               /* endpoint/filter open file description is
+                                    * shared across fork: the BPF filter is
+                                    * detached at fork, per-process installs
+                                    * are skipped and recv software-filters */
   struct pxy_socket_options options;
 };
 
@@ -248,6 +246,7 @@ static void pxy_udp_autobind_commit(struct pxy_socket *obj, int reservation,
                                     const struct sockaddr_in *recorded)
     PXY_INTERNAL_UNUSED;
 static void pxy_udp_autobind_discard(int reservation) PXY_INTERNAL_UNUSED;
+static int pxy_udp_detach_kernel_filter(int fd) PXY_INTERNAL_UNUSED;
 
 /* A covered socket is an IPv4 datagram socket with protocol 0 or UDP.
  * SOCK_NONBLOCK/SOCK_CLOEXEC are flags in the socket() type argument, not part
@@ -810,7 +809,27 @@ static int pxy_table_finish_close(int fd, uint32_t generation) {
   return 1;
 }
 
+static int pxy_socket_find_fd_locked(const struct pxy_socket *obj) {
+  for (size_t i = 0; i < table.nfds; i++) {
+    const struct pxy_fd_entry *slot = &table.fds[i];
+    if (slot->state == PXY_SLOT_COVERED && slot->fd == (int)i &&
+        slot->obj == obj)
+      return (int)i;
+  }
+  return -1;
+}
+
+/* Prepare marks every inherited socket as sharing its endpoint open file
+ * description across the fork. A BPF connected-peer filter lives on that
+ * shared open file description and cannot represent two independent COW peer
+ * states, so detach it once here, before either process can run, and let both
+ * copies fall back to per-process software filtering. Doing this in prepare
+ * (rather than only in the child) lets the parent observe the same detached
+ * state before fork() returns. If detach fails, shared_filter still forces
+ * software filtering and the next connect retries the detach. errno is
+ * preserved for the caller of fork(). */
 static void pxy_fork_prepare(void) {
+  int saved = errno;
   pthread_mutex_lock(&table.lock);
   /* A fork must never snapshot a CLOSING slot: the kernel close and slot
    * cleanup happen without the table lock, so wait for every in-flight
@@ -820,6 +839,17 @@ static void pxy_fork_prepare(void) {
     pthread_cond_wait(&table.close_cond, &table.lock);
   for (size_t i = 0; i < table.nobjects; i++)
     pthread_mutex_lock(&table.objects[i]->lock);
+  for (size_t i = 0; i < table.nobjects; i++) {
+    struct pxy_socket *obj = table.objects[i];
+    obj->shared_filter = 1;
+    if (obj->kernel_filter) {
+      int fd = pxy_socket_find_fd_locked(obj);
+      if (fd < 0 || pxy_udp_detach_kernel_filter(fd) == 0 ||
+          errno == ENODATA)
+        obj->kernel_filter = 0;
+    }
+  }
+  errno = saved;
 }
 
 static void pxy_fork_parent(void) {
@@ -853,6 +883,8 @@ static void pxy_fork_child(void) {
     slot->obj->refs++;
   }
   (void)pthread_mutex_init(&table.lock, NULL);
+  (void)pthread_cond_init(&table.close_cond, NULL);
+  table.active_closes = 0;
   pxy_internal_depth = 0;
   /* Compact the registry in place, freeing objects with no inherited
    * descriptor (for example ones kept alive only by a parent pin). */
@@ -863,18 +895,9 @@ static void pxy_fork_child(void) {
       pxy_socket_free(obj);
       continue;
     }
-    /* The endpoint and its socket filter are shared with the parent; keep
-     * the parent's committed peer admissible in child-installed filters. */
-    if (obj->kernel_filter && obj->connected) {
-      obj->shared_peer = obj->peer;
-      obj->shared_synthetic = obj->peer_synthetic;
-      obj->has_shared_peer = 1;
-    }
     table.objects[keep++] = obj;
   }
   table.nobjects = keep;
-  (void)pthread_cond_init(&table.close_cond, NULL);
-  table.active_closes = 0;
   pxy_internal_depth = 0;
 }
 
@@ -1381,7 +1404,9 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
     if (connected) {
       peer = obj->peer;
       peer_synthetic = obj->peer_synthetic;
-      kernel_filter = obj->kernel_filter;
+      /* Forked endpoints use per-process software filtering because the
+       * kernel filter was attached to the now-shared open file description. */
+      kernel_filter = obj->kernel_filter && !obj->shared_filter;
     }
     pthread_mutex_unlock(&obj->lock);
   }
@@ -2671,14 +2696,12 @@ static void pxy_udp_autobind_discard(int reservation) {
  * connect(AF_UNSPEC). */
 static int pxy_udp_install_kernel_filter(int fd,
                                          const struct sockaddr_in *peer,
-                                         int peer_synthetic,
-                                         const struct sockaddr_in *shared_peer,
-                                         int shared_synthetic) {
+                                         int peer_synthetic) {
   struct sock_filter insns[20];
   struct sock_fprog prog;
-  const struct sockaddr_in *peers[2] = {peer, shared_peer};
-  int synthetic[2] = {peer_synthetic, shared_synthetic};
-  unsigned int peers_count = shared_peer ? 2 : 1;
+  const struct sockaddr_in *peers[2] = {peer, NULL};
+  int synthetic[2] = {peer_synthetic, 0};
+  unsigned int peers_count = 1;
   unsigned int peer_start[2], accept_jumps[4], fail_jumps[2][2];
   unsigned int accept_count = 0, fail_count[2] = {0, 0};
   unsigned int n = 0, accept, drop, p, i;
@@ -2911,12 +2934,9 @@ static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
 static int pxy_udp_connect(struct pxy_socket *obj, int fd,
                            const struct sockaddr *addr, socklen_t len) {
   struct sockaddr_in peer;
-  struct sockaddr_in shared_peer = {0};
   struct sockaddr_in autobind_name;
   int autobind_fd = -1;
   int peer_synthetic;
-  int shared_synthetic = 0;
-  int has_shared = 0;
   int saved;
   if (!addr) {
     errno = EFAULT;
@@ -2931,7 +2951,8 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
     saved = errno;
     pthread_mutex_lock(&obj->lock);
     if (obj->kernel_filter) {
-      if (pxy_udp_detach_kernel_filter(fd) < 0) {
+      if (pxy_udp_detach_kernel_filter(fd) < 0 &&
+          !(obj->shared_filter && errno == ENODATA)) {
         saved = errno;
         pthread_mutex_unlock(&obj->lock);
         errno = saved;
@@ -2986,14 +3007,21 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
   if (pxy_udp_autobind_begin(obj, &autobind_fd, &autobind_name) < 0)
     return -1;
   pthread_mutex_lock(&obj->lock);
-  has_shared = obj->has_shared_peer;
-  if (has_shared) {
-    shared_peer = obj->shared_peer;
-    shared_synthetic = obj->shared_synthetic;
-  }
-  if (pxy_udp_install_kernel_filter(
-          fd, &peer, peer_synthetic, has_shared ? &shared_peer : NULL,
-          shared_synthetic) < 0) {
+  if (obj->shared_filter) {
+    /* The shared endpoint cannot hold a per-process BPF filter. Detach a
+     * filter left by a failed fork-time detach (ENODATA means another
+     * process already detached it) and otherwise install nothing. */
+    if (obj->kernel_filter) {
+      if (pxy_udp_detach_kernel_filter(fd) < 0 && errno != ENODATA) {
+        saved = errno;
+        pthread_mutex_unlock(&obj->lock);
+        pxy_udp_autobind_discard(autobind_fd);
+        errno = saved;
+        return -1;
+      }
+      obj->kernel_filter = 0;
+    }
+  } else if (pxy_udp_install_kernel_filter(fd, &peer, peer_synthetic) < 0) {
     saved = errno;
     pthread_mutex_unlock(&obj->lock);
     pxy_udp_autobind_discard(autobind_fd);
@@ -3004,7 +3032,7 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
   obj->peer_synthetic = peer_synthetic;
   obj->state = PXY_SOCKET_CONNECTED;
   obj->connected = 1;
-  obj->kernel_filter = 1;
+  obj->kernel_filter = obj->shared_filter ? 0 : 1;
   pthread_mutex_unlock(&obj->lock);
   if (autobind_fd >= 0)
     pxy_udp_autobind_commit(obj, autobind_fd, &autobind_name);
