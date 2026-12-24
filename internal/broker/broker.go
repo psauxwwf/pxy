@@ -47,13 +47,15 @@ const (
 
 // Server owns shared DNS mappings and broker state for one launcher process.
 type Server struct {
-	config config.Config
-	logger *slog.Logger
-	mu     sync.Mutex
-	names  map[string][4]byte
-	ips    map[[4]byte]string
-	local  map[[4]byte]bool
-	hosts  map[string][4]byte
+	config   config.Config
+	logger   *slog.Logger
+	printOut io.Writer
+	printMu  sync.Mutex
+	mu       sync.Mutex
+	names    map[string][4]byte
+	ips      map[[4]byte]string
+	local    map[[4]byte]bool
+	hosts    map[string][4]byte
 	// lookupIP optionally replaces the system resolver for this server.
 	lookupIP     func(context.Context, string, string) ([]net.IP, error)
 	token        string
@@ -84,7 +86,8 @@ func New(c config.Config, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{config: c, logger: logger, names: make(map[string][4]byte), ips: make(map[[4]byte]string),
+	s := &Server{config: c, logger: logger, printOut: os.Stderr,
+		names: make(map[string][4]byte), ips: make(map[[4]byte]string),
 		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte), token: randomToken(),
 		associations: make(map[uint64]*udpAssociation)}
 	if f, err := os.Open("/etc/hosts"); err == nil {
@@ -224,6 +227,38 @@ func (s *Server) proxyAddresses() string {
 	return strings.Join(proxies, ",")
 }
 
+func proxyPathAddresses(proxies []config.Proxy) string {
+	addresses := make([]string, 0, len(proxies))
+	for _, p := range proxies {
+		addresses = append(addresses, p.Address())
+	}
+	return strings.Join(addresses, ",")
+}
+
+// printProxyResult prints the selected proxy path and whether connecting
+// through it succeeded, in the same [pxy] style as the launcher's config line.
+// It never includes credentials or traffic contents.
+func (s *Server) printProxyResult(proxies []config.Proxy, err error) {
+	if s.config.Quiet {
+		return
+	}
+	out := s.printOut
+	if out == nil {
+		out = os.Stderr
+	}
+	s.printMu.Lock()
+	defer s.printMu.Unlock()
+	if err != nil {
+		fmt.Fprintf(out, "[pxy] proxy: %s failed: %v\n", proxyPathAddresses(proxies), err)
+		return
+	}
+	fmt.Fprintf(out, "[pxy] proxy: %s connected\n", proxyPathAddresses(proxies))
+}
+
+func (s *Server) logDialAttempt(attempt chain.Attempt) {
+	s.printProxyResult(attempt.Proxies, attempt.Err)
+}
+
 // Serve handles requests concurrently. Closing the listener or canceling ctx
 // stops acceptance and cancels active requests and outgoing dials.
 func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
@@ -356,7 +391,7 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 			break
 		}
 		var target net.Conn
-		target, err = chain.Dial(ctx, s.config, host, port)
+		target, err = chain.DialWithObserver(ctx, s.config, host, port, s.logDialAttempt)
 		if err == nil {
 			// File duplicates the connected socket. Closing both broker copies
 			// after sendmsg leaves the caller as the sole socket owner.

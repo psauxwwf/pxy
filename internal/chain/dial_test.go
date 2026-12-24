@@ -340,6 +340,39 @@ func TestDialDynamicRetriesLastHopHandshake(t *testing.T) {
 	}
 }
 
+func TestDialObserverReportsAttempts(t *testing.T) {
+	targetSrv := startTCPServer(t, handleEcho)
+	brokenSrv := startTCPServer(t, handleBrokenSocks5Handshake)
+	workingSrv := startTCPServer(t, handleForwardSocks5)
+	brokenHost, brokenPort := brokenSrv.hostPort()
+	workingHost, workingPort := workingSrv.hostPort()
+	broken := config.Proxy{Type: "socks5", Host: brokenHost, Port: brokenPort}
+	working := config.Proxy{Type: "socks5", Host: workingHost, Port: workingPort}
+	c := dialTestConfig(broken, working)
+	c.Mode = "dynamic"
+	c.ChainLen = 1
+	targetHost, targetPort := targetSrv.hostPort()
+
+	var attempts []Attempt
+	conn, err := DialWithObserver(context.Background(), c, targetHost, targetPort, func(attempt Attempt) {
+		attempts = append(attempts, attempt)
+	})
+	if err != nil {
+		t.Fatalf("DialWithObserver: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(attempts))
+	}
+	if len(attempts[0].Proxies) != 1 || attempts[0].Proxies[0] != broken || attempts[0].Err == nil {
+		t.Fatalf("first attempt = %+v, want failed broken proxy", attempts[0])
+	}
+	if len(attempts[1].Proxies) != 1 || attempts[1].Proxies[0] != working || attempts[1].Err != nil {
+		t.Fatalf("second attempt = %+v, want successful working proxy", attempts[1])
+	}
+}
+
 func TestDialStrictRespectsChainLen(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -349,6 +382,7 @@ func TestDialStrictRespectsChainLen(t *testing.T) {
 		{"length-1", 1, [3]int32{1, 0, 0}},
 		{"length-2", 2, [3]int32{1, 1, 0}},
 		{"length-3", 3, [3]int32{1, 1, 1}},
+		{"length-auto", 0, [3]int32{1, 1, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			targetSrv := startTCPServer(t, handleEcho)

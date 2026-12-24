@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -41,6 +42,43 @@ func TestRequestDiagnostics(t *testing.T) {
 			for _, want := range []string{"[pxy] request failed", "unsupported protocol version 2"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("request log %q missing %q", out, want)
+				}
+			}
+		})
+	}
+}
+
+func TestProxyResultPrint(t *testing.T) {
+	proxies := []config.Proxy{
+		{Type: "socks5", Host: "127.0.0.1", Port: 1080, User: "secret-user", Password: "secret-pass"},
+		{Type: "http", Host: "127.0.0.2", Port: 8080},
+	}
+	addresses := "127.0.0.1:1080,127.0.0.2:8080"
+	for _, tc := range []struct {
+		name  string
+		quiet bool
+		err   error
+		want  string
+	}{
+		{name: "connected", want: "[pxy] proxy: " + addresses + " connected\n"},
+		{name: "failed", err: errors.New("connection refused"), want: "[pxy] proxy: " + addresses + " failed: connection refused\n"},
+		{name: "quiet connected", quiet: true},
+		{name: "quiet failed", quiet: true, err: errors.New("connection refused")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := config.Defaults()
+			c.Proxies = proxies
+			c.Quiet = tc.quiet
+			s := New(c, nil)
+			var out bytes.Buffer
+			s.printOut = &out
+			s.printProxyResult(proxies, tc.err)
+			if got := out.String(); got != tc.want {
+				t.Fatalf("printProxyResult = %q, want %q", got, tc.want)
+			}
+			for _, secret := range []string{"secret-user", "secret-pass"} {
+				if strings.Contains(out.String(), secret) {
+					t.Fatalf("printProxyResult disclosed %q: %q", secret, out.String())
 				}
 			}
 		})

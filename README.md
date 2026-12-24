@@ -157,7 +157,7 @@ and `localhost`.
 ```yaml
 chain:
   mode: strict
-  length: 1
+  length: 0
 dns:
   proxy: true
   tcp: true
@@ -190,7 +190,7 @@ dnat:
 | Setting | Default / allowed values |
 | --- | --- |
 | `chain.mode` | `dynamic`; also `strict` or `random` |
-| `chain.length` | `1`; positive, at most the number of proxies; number of proxy hops in each chain attempt for all modes |
+| `chain.length` | `1` when omitted; `0` uses all configured proxies; otherwise positive and at most the number of proxies; number of proxy hops in each chain attempt for all modes |
 | `dns.proxy` | `false` |
 | `dns.tcp` | `true`; send proxied UDP port 53 datagrams as DNS-over-TCP through any chain; `false` keeps `UDP ASSOCIATE` for a single SOCKS5 proxy (chains without `UDP ASSOCIATE` still use DNS-over-TCP) |
 | `dns.remote_subnet` | `198.18.0.0/15`; IPv4 CIDR network, or legacy integer 0–255 meaning `N.0.0.0/8` |
@@ -228,12 +228,14 @@ The URL requires a numeric IPv4 host and explicit port, and must not include a
 path, query or fragment. Percent-encode special characters in username and
 password (for example, `@` as `%40` and `:` as `%3A`).
 
-`chain.length` limits the number of proxy hops in every chain attempt. Strict
-chains use the first `chain.length` proxies in configured order and require
-every selected hop. Dynamic chains use up to `chain.length` available proxies
-through the preceding hops, skip a failed hop, and replenish from the remaining
-list on retry. Random chains choose `chain.length` distinct proxies at random.
-A rejected final destination is never retried directly.
+`chain.length` limits the number of proxy hops in every chain attempt. A value
+of `0` automatically uses all configured proxies; when the field is omitted it
+defaults to `1`. Strict chains use the first `chain.length` proxies in
+configured order and require every selected hop. Dynamic chains use up to
+`chain.length` available proxies through the preceding hops, skip a failed hop,
+and replenish from the remaining list on retry. Random chains choose
+`chain.length` distinct proxies at random. A rejected final destination is
+never retried directly.
 
 Configuration precedence:
 
@@ -258,6 +260,11 @@ For the environment shortcut, set `PXY_DNS` to enable remote DNS.
 `PXY_QUIET_MODE=1` or `-q` suppresses broker diagnostics. Invalid
 configuration and explicitly missing files now fail early instead of silently
 falling back. `PXY_LIB` can override the shim's absolute path.
+
+Unless `quiet` is enabled, each proxy-chain connection attempt prints
+`[pxy] proxy: <host:port>[,<host:port>...] connected` or
+`[pxy] proxy: <host:port>[,<host:port>...] failed: <error>`. Failures also
+include the error. Credentials are never printed.
 
 ```sh
 PXY_SOCKS5_HOST=127.0.0.1 \

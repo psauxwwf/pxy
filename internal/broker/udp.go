@@ -322,6 +322,7 @@ func (a *udpAssociation) ensureRelay(ctx context.Context) (*chain.UDPRelay, *net
 	defer stop()
 	defer cancel()
 	relay, err := chain.UDPAssociate(handshakeCtx, c, client)
+	a.server.printProxyResult(c.Proxies[:1], err)
 	if err != nil {
 		relayUDP.Close()
 		return nil, nil, fmt.Errorf("proxy %s: %w", c.Proxies[0].Address(), err)

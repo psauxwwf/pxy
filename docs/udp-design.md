@@ -103,8 +103,9 @@ destinations remain direct UDP.
 
 All three chain modes (`strict`, `dynamic`, `random`) are accepted when the
 configuration has exactly one `socks5` proxy. With one proxy and
-`chain.length: 1` they resolve to the same single hop; the config parser
-rejects any `chain.length` larger than the proxy count.
+`chain.length: 1` they resolve to the same single hop; `chain.length: 0`
+automatically uses all configured proxies, and the config parser rejects any
+`chain.length` larger than the proxy count.
 
 Error visibility depends on the covered UDP scenario:
 
@@ -2406,7 +2407,7 @@ direct fallback.
 
 | Point | Errors detected | Visibility / notes |
 | --- | --- | --- |
-| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), non-IPv4 `host`, port outside 1–65535, invalid credentials; invalid `chain.mode`, non-positive `chain.length`, `chain.length` > proxy count; invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
+| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), non-IPv4 `host`, port outside 1–65535, invalid credentials; invalid `chain.mode`, negative `chain.length`, `chain.length` > proxy count (zero means all configured proxies); invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
 | UDP configuration compatibility (single SOCKS5 proxy) | `http`, `socks4`, `raw`, or multiple proxies are accepted by generic config validation; the UDP-only requirement is **not** rejected here. | Detected only when a proxied destination is validated/sent: non-zero-default `ConnectUDP`, synchronous `connect(IPv4)` validation, or broker-side first proxied datagram (current `ensureRelay` alone). |
 | Launcher broker startup / `PXY_SOCKET` | Broker child fails to start or never reports ready (`broker failed to start` / timeout); listener decode/setup errors. In the shim, `PXY_SOCKET` missing or path too long for `sun_path` makes `rpc()` return `ECONNREFUSED`; Unix control `socket()`/`fcntl()`/`connect()` errors keep their system errno (for example missing socket `ENOENT`, refused `ECONNREFUSED`). | Launcher failure is synchronous before exec. Shim RPC failure is synchronous in the covered `socket()`/validation call that performs the RPC; no native UDP fd is returned or used. |
 | Shim local `socket(AF_INET, SOCK_DGRAM, ...)` before activation | Native socket creation fails (`EMFILE`, `ENFILE`, `ENOMEM`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`, ...); later fd-swap/flag restoration failure rolls back by closing native/received fds. | Returned synchronously by covered `socket()` with no socket installed (Stage 3.4). |
@@ -3010,16 +3011,17 @@ resource-limit tests are Stage 11/14/15/16 and Stage 7.8 work.
 ## Stage 5.6: diagnostics in `quiet` and normal modes
 
 **Decision: `quiet: true` (also `-q`/`--quiet` or `PXY_QUIET_MODE=1`)
-suppresses all broker warnings/errors. In normal mode (`quiet` false) the broker
+suppresses all broker diagnostics. In normal mode (`quiet` false) the broker
 logs one `WARN` line through `Server.log`/`logDatagram` for each failed control
-request and each dropped datagram, and since Stage 6.8 one through
-`logControlLost` for each association lost with its control connection; it
-never logs successful traffic. Log lines
-contain the error category/message and the destination and proxy address where
-applicable, and never contain usernames, passwords, payload bytes or raw packet
-contents.** This is a diagnostics contract and a small logging adjustment; it
-does not change the protocol, frame format or error-signaling behavior of Stages
-4.6 and 5.1–5.5.
+request and each dropped datagram, one through `logControlLost` for each
+association lost with its control connection, and one plain `[pxy]` line through
+`printProxyResult` for every proxy-chain connection attempt reporting the selected
+proxy address(es) and whether it succeeded (`[pxy] proxy: <addr> connected` or
+`[pxy] proxy: <addr> failed: <error>`). Log lines contain the error category/message and the
+destination and proxy address where applicable, and never contain usernames,
+passwords, payload bytes or raw packet contents.** This is a diagnostics
+contract and a small logging adjustment; it does not change the protocol, frame
+format or error-signaling behavior of Stages 4.6 and 5.1–5.5.
 
 ### What is logged in each mode
 
@@ -3035,6 +3037,7 @@ Stage 17.6.
 
 | Event | Normal mode (`quiet: false`) | `quiet: true` |
 | --- | --- | --- |
+| Proxy-chain connection attempt (TCP/SOCKS CONNECT through `chain.DialWithObserver`, DNS-over-TCP, or UDP ASSOCIATE) | One plain `[pxy] proxy: <host:port>[,<host:port>...] connected` line on success, or one `[pxy] proxy: <host:port>[,<host:port>...] failed: <message>` line on failure. Dynamic/random retries print each attempted path separately. | No line. |
 | Control request error in `handle()` (unsupported protocol version, unknown opcode, `Lookup`/`Reverse` error, `Connect` destination/dial error, `ConnectUDP` destination/association/relay-setup error) | One `WARN` `[pxy] request failed` with `error=<message>`. Emitted before the reply and only for errors reported as a non-nil `error`; a partial/EOF request read, a destination rewritten to port 0 in `Connect`, and a reply-write failure are silent in the current scaffold. | No line. |
 | Datagram routing or send failure in `readApp()` (`destination()` error such as unknown synthetic DNS, target port 0 after rewrite, `sendDirect()`/`sendProxied()` encode, size, lazy relay/direct setup, `ensureRelay`/`UDP ASSOCIATE` or `WriteToUDP` error) | One `WARN` `[pxy] datagram failed` with `error`, `destination`, `route` and, for proxied routes, `proxy`. The datagram is dropped and the association stays open. | No line. |
 | Malformed application frame (`readApp()` validation: short record, non-zero reserved byte, unknown flags, explicit zero port, flags 0 without a default) | Dropped silently with no warning, as fixed in Stage 4.5/5.1. | Silent. |
@@ -3074,21 +3077,22 @@ Stage 17.6.
 
 ### Log policy and rate
 
-Normal mode logs **exactly one warning per failed request, failed datagram
-processing attempt or lost association**: each `readApp()` error branch logs
-once and continues, `handle()` logs once for a failed request and the control
-watcher once for a lost control connection (Stage 6.8). There are no success logs.
-Malformed frames produce no line by design. There is no deduplication, rate
-limiting or summarization: a failing application (or repeated retries of
-`ensureRelay()` on each proxied datagram) can produce one warning per datagram,
-so normal mode is deterministic but does not guarantee flood control. A future
-rate limit would need to preserve this one-line-per-failure contract or update
-this section explicitly.
+Normal mode logs **one warning per failed request, failed datagram processing
+attempt or lost association, plus one proxy result line per chain attempt**:
+each `readApp()` error branch logs once and continues, `handle()` logs once for
+a failed request and the control watcher once for a lost control connection
+(Stage 6.8). Successful direct routing is not logged, but every successful or
+failed proxied connection attempt logs its selected path and result. Malformed
+frames produce no line by design. There is no deduplication, rate limiting or
+summarization: a failing application (or repeated retries of `ensureRelay()` on
+each proxied datagram) can produce one warning per datagram, so normal mode is
+deterministic but does not guarantee flood control. A future rate limit would
+need to preserve this contract or update this section explicitly.
 
 ### Code alignment and verification
 
-`Server.log()`, `Server.logDatagram()` and (since Stage 6.8)
-`Server.logControlLost()` all honor `config.Quiet`;
+`Server.log()`, `Server.logDatagram()`, `Server.logControlLost()` and
+`Server.printProxyResult()` all honor `config.Quiet`;
 `readApp()` now attributes routing/direct/proxy datagram failures with
 destination, route and proxy fields instead of using the generic request
 logger, and `destination()`/`ensureRelay()` include the synthetic IP or proxy

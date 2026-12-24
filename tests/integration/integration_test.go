@@ -1031,6 +1031,56 @@ func TestMixedChain(t *testing.T) {
 	}
 }
 
+func TestProxyConnectionPrint(t *testing.T) {
+	backend := echo(t)
+	p := mockProxy(t, "socks5", backend, "proxy-user", "proxy-secret", false)
+	conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("socks5", p, "proxy-user proxy-secret")
+	out, err := invokeLoud(t, conf, "connect", "printed.invalid", "80")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{"[pxy] proxy: " + p.address + " connected"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("connection log %q missing %q", out, want)
+		}
+	}
+	for _, secret := range []string{"proxy-user", "proxy-secret"} {
+		if strings.Contains(string(out), secret) {
+			t.Fatalf("connection log leaked %q: %s", secret, out)
+		}
+	}
+	quietOut, err := invoke(t, conf, "connect", "printed-quiet.invalid", "80")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, quietOut)
+	}
+	if strings.Contains(string(quietOut), "[pxy] proxy:") {
+		t.Fatalf("quiet mode printed proxy diagnostics: %s", quietOut)
+	}
+
+	deadListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddress := deadListener.Addr().String()
+	deadListener.Close()
+	deadHost, deadPort, err := net.SplitHostPort(deadAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failConf := "chain: {mode: strict}\ndns: {proxy: true}\ntimeouts: {connect: 100ms}\nproxies:\n" +
+		"  - {type: socks5, host: " + deadHost + ", port: " + deadPort + "}\n"
+	failOut, err := invokeLoud(t, failConf, "connect", "failed.invalid", "80")
+	if err == nil {
+		t.Fatalf("connection through dead proxy unexpectedly succeeded: %s", failOut)
+	}
+	for _, want := range []string{"[pxy] proxy: " + deadAddress + " failed: ", "connection refused"} {
+		if !strings.Contains(string(failOut), want) {
+			t.Fatalf("failure log %q missing %q", failOut, want)
+		}
+	}
+}
+
 func TestStrictChainLength(t *testing.T) {
 	backend := echo(t)
 	p1 := mockProxy(t, "socks5", backend, "", "", false)
@@ -1046,6 +1096,21 @@ func TestStrictChainLength(t *testing.T) {
 	}
 	if n := p3.targetCount(); n != 0 {
 		t.Fatalf("third proxy received %d connections, want none with length 2", n)
+	}
+}
+
+func TestStrictChainAutoLength(t *testing.T) {
+	backend := echo(t)
+	p1 := mockProxy(t, "socks5", backend, "", "", false)
+	p2 := mockProxy(t, "http", backend, "", "", false)
+	p3 := mockProxy(t, "socks5", backend, "", "", false)
+	conf := "chain: {mode: strict, length: 0}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("socks5", p1, "") + proxyLine("http", p2, "") + proxyLine("socks5", p3, "")
+	if out, err := invoke(t, conf, "connect", "all.invalid", "80"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !p1.seen(p2.address) || !p2.seen(p3.address) || !p3.seen("all.invalid:80") {
+		t.Fatal("length 0 did not chain all proxies in order")
 	}
 }
 

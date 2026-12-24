@@ -414,13 +414,31 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	return &UDPRelay{Control: conn, Server: &net.UDPAddr{IP: ip, Port: relayPort}}, nil
 }
 
+// Attempt describes one proxy-chain dial attempt for diagnostics. Proxies is
+// the ordered path tried for this attempt and Err is nil on success.
+type Attempt struct {
+	Proxies []config.Proxy
+	Err     error
+}
+
 // Dial retries only failed proxy hops, never a rejected final destination.
-// ChainLen limits every attempt to that many hops: strict uses the first
-// ChainLen proxies in order, dynamic uses up to ChainLen available proxies and
-// replenishes from the remaining list after dropping a failed hop, and random
-// picks ChainLen distinct proxies. Each attempt gets a new socket, so a failed
-// tunnel cannot contaminate retries.
 func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn, error) {
+	return DialWithObserver(ctx, c, host, port, nil)
+}
+
+// DialWithObserver is Dial with an optional callback invoked after every
+// chain attempt, reporting the selected proxies and whether that attempt
+// succeeded. ChainLen limits every attempt to that many hops: strict uses the
+// first ChainLen proxies in order, dynamic uses up to ChainLen available
+// proxies and replenishes from the remaining list after dropping a failed hop,
+// and random picks ChainLen distinct proxies. A zero ChainLen means all
+// configured proxies. Each attempt gets a new socket, so a failed tunnel cannot
+// contaminate retries.
+func DialWithObserver(ctx context.Context, c config.Config, host string, port int, observe func(Attempt)) (net.Conn, error) {
+	chainLen := c.ChainLen
+	if chainLen == 0 {
+		chainLen = len(c.Proxies)
+	}
 	candidates := append([]config.Proxy(nil), c.Proxies...)
 	var lastErr error
 loop:
@@ -429,19 +447,19 @@ loop:
 		var pathIdx []int
 		switch c.Mode {
 		case "strict", "dynamic":
-			n := min(c.ChainLen, len(candidates))
+			n := min(chainLen, len(candidates))
 			path = candidates[:n]
 			pathIdx = make([]int, n)
 			for i := range pathIdx {
 				pathIdx[i] = i
 			}
 		case "random":
-			if len(candidates) < c.ChainLen {
+			if len(candidates) < chainLen {
 				break loop
 			}
 			order := rand.Perm(len(candidates))
-			path = make([]config.Proxy, c.ChainLen)
-			pathIdx = make([]int, c.ChainLen)
+			path = make([]config.Proxy, chainLen)
+			pathIdx = make([]int, chainLen)
 			for i := range path {
 				pathIdx[i] = order[i]
 				path[i] = candidates[order[i]]
@@ -450,6 +468,9 @@ loop:
 			return nil, fmt.Errorf("unknown chain mode %q", c.Mode)
 		}
 		conn, failed, err := attempt(ctx, c, path, host, port)
+		if observe != nil {
+			observe(Attempt{Proxies: append([]config.Proxy(nil), path...), Err: err})
+		}
 		if err == nil {
 			return conn, nil
 		}

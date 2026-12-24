@@ -257,7 +257,7 @@ type fileConfig struct {
 // defaultConfig defines the standard configuration emitted by --write-config.
 // Defaults below separately defines fallback values for omitted YAML fields.
 var defaultConfig = fileConfig{
-	Chain:    chainConfig{Mode: "strict", Length: 1},
+	Chain:    chainConfig{Mode: "strict", Length: 0},
 	DNS:      dnsConfig{Proxy: true, TCP: true, RemoteSubnet: remoteSubnetValue{prefix: defaultRemoteSubnet}},
 	Timeouts: timeoutConfig{Connect: 8 * time.Second, Read: 15 * time.Second},
 	Quiet:    false,
@@ -349,8 +349,8 @@ func Parse(r io.Reader) (Config, error) {
 	default:
 		return c, fmt.Errorf("chain.mode must be dynamic, strict or random")
 	}
-	if doc.Chain.Length < 1 {
-		return c, fmt.Errorf("chain.length must be positive")
+	if doc.Chain.Length < 0 {
+		return c, fmt.Errorf("chain.length must be non-negative")
 	}
 	if !doc.DNS.RemoteSubnet.prefix.IsValid() {
 		return c, fmt.Errorf("dns.remote_subnet must be an IPv4 CIDR network such as 198.18.0.0/15 or a legacy integer from 0 to 255")
@@ -388,7 +388,11 @@ func Parse(r io.Reader) (Config, error) {
 	if doc.Chain.Length > len(doc.Proxies) {
 		return c, fmt.Errorf("chain.length exceeds proxy count")
 	}
-	c.Mode, c.ChainLen = doc.Chain.Mode, doc.Chain.Length
+	chainLen := doc.Chain.Length
+	if chainLen == 0 {
+		chainLen = len(doc.Proxies)
+	}
+	c.Mode, c.ChainLen = doc.Chain.Mode, chainLen
 	c.ProxyDNS, c.DNSOverTCP = doc.DNS.Proxy, doc.DNS.TCP
 	c.RemoteSubnet = doc.DNS.RemoteSubnet.prefix
 	c.ConnectTimeout, c.ReadTimeout = doc.Timeouts.Connect, doc.Timeouts.Read

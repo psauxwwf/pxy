@@ -130,6 +130,24 @@ func TestInvalidProxyURLs(t *testing.T) {
 	}
 }
 
+func TestChainLengthZeroUsesAllProxies(t *testing.T) {
+	for _, mode := range []string{"strict", "dynamic", "random"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := Parse(strings.NewReader("chain: {mode: " + mode + ", length: 0}\n" +
+				"proxies:\n" +
+				"  - {type: socks5, host: 127.0.0.1, port: 1080}\n" +
+				"  - {type: http, host: 127.0.0.1, port: 8080}\n" +
+				"  - {type: socks5, host: 127.0.0.1, port: 1081}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Mode != mode || c.ChainLen != 3 {
+				t.Fatalf("chain = %s/%d, want %s/3", c.Mode, c.ChainLen, mode)
+			}
+		})
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	c, err := Parse(strings.NewReader(minimalYAML))
 	if err != nil {
@@ -253,8 +271,8 @@ func TestLocalNetAfterBrokerSerialization(t *testing.T) {
 
 func TestInvalidFields(t *testing.T) {
 	for _, text := range []string{
-		"unknown: true", "chain: {mode: other}", "chain: {length: 0}",
-		"chain: {length: -1}", "chain: {lenght: 1}", "chain: {mode: [strict]}",
+		"unknown: true", "chain: {mode: other}", "chain: {length: -1}",
+		"chain: {lenght: 1}", "chain: {mode: [strict]}",
 		"dns: {remote_subnet: 256}", "dns: {remote_subnet: -1}",
 		"dns: {remote_subnet: bad}", "dns: {remote_subnet: 198.18.0.0/33}",
 		"dns: {remote_subnet: '::1/128'}", "dns: {remote_subnet: 198.18.0.0}",
