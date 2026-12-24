@@ -144,8 +144,8 @@ func TestControlRequestReplyLayout(t *testing.T) {
 		if len(fds) != 0 {
 			t.Fatalf("Resolve reply carried %d descriptors, want 0", len(fds))
 		}
-		if !bytes.Equal(reply[4:8], []byte{224, 0, 0, 1}) {
-			t.Fatalf("resolved IPv4 = %v, want 224.0.0.1", reply[4:8])
+		if !bytes.Equal(reply[4:8], []byte{198, 18, 0, 1}) {
+			t.Fatalf("resolved IPv4 = %v, want 198.18.0.1", reply[4:8])
 		}
 		for i := 8; i < MessageSize; i++ {
 			if reply[i] != 0 {

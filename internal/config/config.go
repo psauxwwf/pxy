@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +23,10 @@ const Filename = "pxy.yaml"
 
 const maxConfigSize = 1 << 20 // 1 MiB, including YAML comments.
 
+// defaultRemoteSubnet is the standard synthetic fake-IP range. It uses the
+// IANA benchmarking range (RFC 2544), commonly used for fake-IP addressing.
+var defaultRemoteSubnet = netip.MustParsePrefix("198.18.0.0/15")
+
 // Proxy is one proxy hop in a chain.
 type Proxy struct {
 	Type     string `yaml:"type"`
@@ -32,6 +38,86 @@ type Proxy struct {
 
 // Address returns the proxy endpoint as host:port.
 func (p Proxy) Address() string { return net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) }
+
+type proxyFields Proxy
+
+// UnmarshalYAML accepts both the structured proxy mapping and a proxy URL
+// string such as socks5://user:password@192.0.2.10:1080.
+func (p *Proxy) UnmarshalYAML(node *yaml.Node) error {
+	seen := make(map[*yaml.Node]bool)
+	for node.Kind == yaml.AliasNode {
+		if node.Alias == nil || seen[node] {
+			return fmt.Errorf("invalid proxy YAML alias")
+		}
+		seen[node] = true
+		node = node.Alias
+	}
+	switch node.Kind {
+	case yaml.ScalarNode:
+		if node.Tag != "!!str" {
+			return fmt.Errorf("proxy at line %d must be a URL string or a mapping", node.Line)
+		}
+		proxy, err := parseProxyURL(node.Value)
+		if err != nil {
+			return fmt.Errorf("proxy at line %d: %w", node.Line, err)
+		}
+		*p = proxy
+		return nil
+	case yaml.MappingNode:
+		keys := make(map[string]bool, len(node.Content)/2)
+		for i := 0; i < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+				return fmt.Errorf("proxy key at line %d must be a string", key.Line)
+			}
+			switch key.Value {
+			case "type", "host", "port", "username", "password":
+			default:
+				return fmt.Errorf("unknown proxy field %q at line %d", key.Value, key.Line)
+			}
+			if keys[key.Value] {
+				return fmt.Errorf("duplicate proxy field %q at line %d", key.Value, key.Line)
+			}
+			keys[key.Value] = true
+		}
+		var fields proxyFields
+		if err := node.Decode(&fields); err != nil {
+			return err
+		}
+		*p = Proxy(fields)
+		return nil
+	default:
+		return fmt.Errorf("proxy at line %d must be a URL string or a mapping", node.Line)
+	}
+}
+
+func parseProxyURL(text string) (Proxy, error) {
+	u, err := url.Parse(text)
+	if err != nil {
+		return Proxy{}, fmt.Errorf("invalid proxy URL: %w", err)
+	}
+	if u.Scheme == "" || u.Opaque != "" || u.Host == "" || !strings.Contains(text, "://") {
+		return Proxy{}, fmt.Errorf("proxy URL must have the form scheme://[user:password@]host:port")
+	}
+	if u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return Proxy{}, fmt.Errorf("proxy URL must not contain a path, query or fragment")
+	}
+	if u.Port() == "" {
+		return Proxy{}, fmt.Errorf("proxy URL requires an explicit port")
+	}
+	p, err := port(u.Port())
+	if err != nil {
+		return Proxy{}, fmt.Errorf("proxy URL: %w", err)
+	}
+	proxy := Proxy{Type: strings.ToLower(u.Scheme), Host: u.Hostname(), Port: p}
+	if u.User != nil {
+		proxy.User = u.User.Username()
+		if password, ok := u.User.Password(); ok {
+			proxy.Password = password
+		}
+	}
+	return proxy, nil
+}
 
 // LocalNet is a direct-connection rule. Port zero matches every port.
 type LocalNet struct {
@@ -52,7 +138,8 @@ type Config struct {
 	Mode                        string
 	ChainLen                    int
 	Quiet, ProxyDNS             bool
-	RemoteSubnet                byte
+	DNSOverTCP                  bool
+	RemoteSubnet                netip.Prefix
 	ReadTimeout, ConnectTimeout time.Duration
 	Proxies                     []Proxy
 	LocalNets                   []LocalNet
@@ -65,9 +152,80 @@ type chainConfig struct {
 	Length int    `yaml:"length"`
 }
 
+// remoteSubnetValue is the YAML boundary for dns.remote_subnet. It accepts an
+// IPv4 CIDR network such as 198.18.0.0/15 and, for backward compatibility, an
+// integer 0..255 meaning the legacy /8 network N.0.0.0/8.
+type remoteSubnetValue struct {
+	prefix netip.Prefix
+}
+
+func legacyRemoteSubnet(octet int) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(octet)}), 8)
+}
+
+func parseRemoteSubnetText(text string) (netip.Prefix, bool) {
+	if text == "" {
+		return netip.Prefix{}, false
+	}
+	octet := true
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			octet = false
+			break
+		}
+	}
+	if octet {
+		if len(text) > 3 {
+			return netip.Prefix{}, false
+		}
+		n, err := strconv.Atoi(text)
+		if err != nil || n < 0 || n > 255 {
+			return netip.Prefix{}, false
+		}
+		return legacyRemoteSubnet(n), true
+	}
+	prefix, err := netip.ParsePrefix(text)
+	if err != nil || !prefix.Addr().Is4() {
+		return netip.Prefix{}, false
+	}
+	return prefix.Masked(), true
+}
+
+func (r *remoteSubnetValue) UnmarshalYAML(node *yaml.Node) error {
+	const message = "dns.remote_subnet must be an IPv4 CIDR network such as 198.18.0.0/15 or a legacy integer from 0 to 255"
+	if node.Kind != yaml.ScalarNode {
+		return errors.New(message)
+	}
+	if node.Tag == "!!int" {
+		var n int
+		if err := node.Decode(&n); err != nil || n < 0 || n > 255 {
+			return errors.New(message)
+		}
+		r.prefix = legacyRemoteSubnet(n)
+		return nil
+	}
+	if node.Tag == "!!str" {
+		prefix, ok := parseRemoteSubnetText(node.Value)
+		if !ok {
+			return errors.New(message)
+		}
+		r.prefix = prefix
+		return nil
+	}
+	return errors.New(message)
+}
+
+func (r remoteSubnetValue) MarshalYAML() (any, error) {
+	if !r.prefix.IsValid() {
+		return nil, errors.New("dns.remote_subnet is not configured")
+	}
+	return r.prefix.String(), nil
+}
+
 type dnsConfig struct {
-	Proxy        bool `yaml:"proxy"`
-	RemoteSubnet int  `yaml:"remote_subnet"`
+	Proxy        bool              `yaml:"proxy"`
+	TCP          bool              `yaml:"tcp"`
+	RemoteSubnet remoteSubnetValue `yaml:"remote_subnet"`
 }
 
 type timeoutConfig struct {
@@ -100,7 +258,7 @@ type fileConfig struct {
 // Defaults below separately defines fallback values for omitted YAML fields.
 var defaultConfig = fileConfig{
 	Chain:    chainConfig{Mode: "strict", Length: 1},
-	DNS:      dnsConfig{Proxy: true, RemoteSubnet: 224},
+	DNS:      dnsConfig{Proxy: true, TCP: false, RemoteSubnet: remoteSubnetValue{prefix: defaultRemoteSubnet}},
 	Timeouts: timeoutConfig{Connect: 8 * time.Second, Read: 15 * time.Second},
 	Quiet:    false,
 	Proxies:  []Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1080}},
@@ -118,7 +276,7 @@ var defaultConfig = fileConfig{
 // Defaults returns the normalized fallback configuration used when fields are
 // omitted from a YAML document.
 func Defaults() Config {
-	return Config{Mode: "dynamic", ChainLen: 1, RemoteSubnet: 224,
+	return Config{Mode: "dynamic", ChainLen: 1, RemoteSubnet: defaultRemoteSubnet,
 		ReadTimeout: 4 * time.Second, ConnectTimeout: 10 * time.Second}
 }
 
@@ -168,7 +326,7 @@ func Parse(r io.Reader) (Config, error) {
 	}
 	var doc fileConfig
 	doc.Chain.Mode, doc.Chain.Length = c.Mode, c.ChainLen
-	doc.DNS.RemoteSubnet = int(c.RemoteSubnet)
+	doc.DNS.RemoteSubnet = remoteSubnetValue{prefix: c.RemoteSubnet}
 	doc.Timeouts.Connect, doc.Timeouts.Read = c.ConnectTimeout, c.ReadTimeout
 
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
@@ -193,8 +351,8 @@ func Parse(r io.Reader) (Config, error) {
 	if doc.Chain.Length < 1 {
 		return c, fmt.Errorf("chain.length must be positive")
 	}
-	if doc.DNS.RemoteSubnet < 0 || doc.DNS.RemoteSubnet > 255 {
-		return c, fmt.Errorf("dns.remote_subnet must be between 0 and 255")
+	if !doc.DNS.RemoteSubnet.prefix.IsValid() {
+		return c, fmt.Errorf("dns.remote_subnet must be an IPv4 CIDR network such as 198.18.0.0/15 or a legacy integer from 0 to 255")
 	}
 	for _, timeout := range []struct {
 		name  string
@@ -230,7 +388,8 @@ func Parse(r io.Reader) (Config, error) {
 		return c, fmt.Errorf("chain.length exceeds proxy count")
 	}
 	c.Mode, c.ChainLen = doc.Chain.Mode, doc.Chain.Length
-	c.ProxyDNS, c.RemoteSubnet = doc.DNS.Proxy, byte(doc.DNS.RemoteSubnet)
+	c.ProxyDNS, c.DNSOverTCP = doc.DNS.Proxy, doc.DNS.TCP
+	c.RemoteSubnet = doc.DNS.RemoteSubnet.prefix
 	c.ConnectTimeout, c.ReadTimeout = doc.Timeouts.Connect, doc.Timeouts.Read
 	c.Quiet, c.Proxies = doc.Quiet, doc.Proxies
 	for i, rule := range doc.LocalNet {
@@ -367,6 +526,13 @@ func (c Config) LocalName(name string) bool {
 		}
 	}
 	return false
+}
+
+// IsSyntheticIPv4 reports whether ip lies in the configured synthetic DNS
+// subnet. With ProxyDNS enabled, an unmapped address in this subnet is an
+// unknown synthetic address rather than a literal destination.
+func (c Config) IsSyntheticIPv4(ip [4]byte) bool {
+	return c.RemoteSubnet.IsValid() && c.RemoteSubnet.Contains(netip.AddrFrom4(ip))
 }
 
 // LocalIP reports whether ip and port match a configured localnet rule.

@@ -229,17 +229,17 @@ func TestUDPDNATReverseKeepsSyntheticHostnameReply(t *testing.T) {
 	c := udpReverseSourceConfig(p.config)
 	c.DNATs = []config.DNAT{{
 		From: "203.0.113.7", FromPort: 443,
-		To: "198.0.0.1", ToPort: 5353,
+		To: "198.18.0.1", ToPort: 5353,
 	}}
 	s := New(c, nil)
 	s.hosts = make(map[string][4]byte)
 	_, app := udpProxyDNSNewAssociation(t, s)
-	// The first Lookup assigns synthetic 198.0.0.1, matching the DNAT To.
+	// The first Lookup assigns synthetic 198.18.0.1, matching the DNAT To.
 	lookupCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	knownIP, status, err := s.Lookup(lookupCtx, "known.example.invalid")
-	if err != nil || status != OK || knownIP != [4]byte{198, 0, 0, 1} {
-		t.Fatalf("known Lookup = %v, %d, %v; want 198.0.0.1, OK, nil", knownIP, status, err)
+	if err != nil || status != OK || knownIP != [4]byte{198, 18, 0, 1} {
+		t.Fatalf("known Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", knownIP, status, err)
 	}
 
 	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 5353, knownIP, []byte("hostname-query")))
@@ -248,5 +248,5 @@ func TestUDPDNATReverseKeepsSyntheticHostnameReply(t *testing.T) {
 	if _, err := p.relay.WriteToUDP(udpParseWireDomain("known.example.invalid", 5353, []byte("synthetic-reply")), relaySrc); err != nil {
 		t.Fatal(err)
 	}
-	udpDNATReverseExpectFrame(t, app, [4]byte{198, 0, 0, 1}, 5353, "synthetic-reply")
+	udpDNATReverseExpectFrame(t, app, [4]byte{198, 18, 0, 1}, 5353, "synthetic-reply")
 }

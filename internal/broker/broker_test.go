@@ -3,11 +3,16 @@ package broker
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 
 	"pxy/internal/config"
 )
+
+func testRemoteSubnet(s string) netip.Prefix {
+	return netip.MustParsePrefix(s)
+}
 
 func TestSharedDNSMap(t *testing.T) {
 	c := config.Defaults()
@@ -17,7 +22,7 @@ func TestSharedDNSMap(t *testing.T) {
 	for range 100 {
 		wg.Go(func() {
 			ip, status, err := s.Lookup(context.Background(), "FOO.invalid.")
-			if err != nil || status != OK || ip != [4]byte{224, 0, 0, 1} {
+			if err != nil || status != OK || ip != [4]byte{198, 18, 0, 1} {
 				t.Errorf("lookup: %v %d %v", ip, status, err)
 			}
 			host, port, direct, err := s.destination(ip, 443)
@@ -27,8 +32,12 @@ func TestSharedDNSMap(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if _, _, _, err := s.destination([4]byte{224, 0, 1, 1}, 443); err == nil {
-		t.Fatal("unknown synthetic IP accepted")
+	if _, _, _, err := s.destination([4]byte{198, 19, 255, 254}, 443); err == nil {
+		t.Fatal("unknown synthetic IP in the second half of /15 accepted")
+	}
+	host, port, direct, err := s.destination([4]byte{198, 20, 0, 1}, 443)
+	if err != nil || host != "198.20.0.1" || port != 443 || direct {
+		t.Fatalf("address outside /15 = (%q, %d, %t, %v), want literal proxy route", host, port, direct, err)
 	}
 }
 

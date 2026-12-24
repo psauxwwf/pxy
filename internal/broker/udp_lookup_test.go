@@ -26,7 +26,6 @@ func TestUDPLookupSyntheticIPv4ToSOCKS5Domain(t *testing.T) {
 			p := udpTestStartRelayProxy(t)
 			c := p.config
 			c.ProxyDNS = true
-			c.RemoteSubnet = 198
 			c.LocalNames = nil
 			// Even a matching localnet must not turn a mapped synthetic IP
 			// into a direct destination.
@@ -42,8 +41,8 @@ func TestUDPLookupSyntheticIPv4ToSOCKS5Domain(t *testing.T) {
 			lookupCtx, cancel := context.WithCancel(context.Background())
 			cancel()
 			ip, status, err := s.Lookup(lookupCtx, "BrOkEr.ExAmPlE.InVaLiD.")
-			if err != nil || status != OK || ip != [4]byte{198, 0, 0, 1} {
-				t.Fatalf("Lookup = %v, %d, %v; want 198.0.0.1, OK, nil", ip, status, err)
+			if err != nil || status != OK || ip != [4]byte{198, 18, 0, 1} {
+				t.Fatalf("Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", ip, status, err)
 			}
 			again, status, err := s.Lookup(lookupCtx, hostname)
 			if err != nil || status != OK || again != ip {

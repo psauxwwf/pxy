@@ -2,7 +2,8 @@
 
 Run dynamically linked TCP and UDP clients through SOCKS4a, SOCKS5, HTTP
 CONNECT or raw proxy chains without modifying the application. UDP datagrams
-are proxied through a single SOCKS5 `UDP ASSOCIATE` hop.
+are proxied through a single SOCKS5 `UDP ASSOCIATE` hop, with a DNS-over-TCP
+exception for port 53 through ordinary `CONNECT` chains.
 
 The launcher, configuration parser, proxy protocols, chain selection and DNS
 mapping are implemented in Go. Only libc interception and socket handoff remain
@@ -160,7 +161,8 @@ chain:
   length: 1
 dns:
   proxy: true
-  remote_subnet: 224
+  # tcp: true
+  remote_subnet: 198.18.0.0/15
 timeouts:
   connect: 8s
   read: 15s
@@ -172,6 +174,8 @@ proxies:
     port: 1080
     # username: user
     # password: "secret with spaces or # characters"
+  # Or as a proxy URL with optional percent-encoded credentials:
+  # - socks5://user:secret@192.0.2.10:1080
 
 localnet:
   - network: 127.0.0.0/8
@@ -189,11 +193,12 @@ dnat:
 | `chain.mode` | `dynamic`; also `strict` or `random` |
 | `chain.length` | `1`; positive, used by random chains |
 | `dns.proxy` | `false` |
-| `dns.remote_subnet` | `224`; integer from 0 to 255 |
+| `dns.tcp` | `false`; send proxied UDP port 53 datagrams as DNS-over-TCP even through a single SOCKS5 proxy (automatic for chains without `UDP ASSOCIATE`) |
+| `dns.remote_subnet` | `198.18.0.0/15`; IPv4 CIDR network, or legacy integer 0–255 meaning `N.0.0.0/8` |
 | `timeouts.connect` | `10s`; duration greater than zero, at most `1h` |
 | `timeouts.read` | `4s`; duration greater than zero, at most `1h` |
 | `quiet` | `false` |
-| `proxies` | Required non-empty list of `type`, `host`, `port`, optional `username`/`password` |
+| `proxies` | Required non-empty list; each entry is a `type`/`host`/`port` mapping (optional `username`/`password`) or a URL string such as `socks5://user:pass@192.0.2.10:1080` |
 | `localnet` | Empty; list of `network` (IPv4/CIDR or dotted netmask) and optional `port` |
 | `localname` | Empty; case-insensitive hostnames or quoted `"*.domain.com"` patterns |
 | `dnat` | Empty; list of `from`/`to` IPv4 addresses with optional `:port` |
@@ -211,6 +216,18 @@ port preserves the original port. Rewritten IPs still follow `localnet`.
 Proxy hosts must be numeric IPv4 addresses. SOCKS5 username/password and HTTP
 Basic authentication are supported. `raw` performs no handshake: the listener
 at that hop is responsible for forwarding to the next destination.
+
+A proxy entry may be written either as a structured mapping or as a URL string
+with scheme `socks5`, `socks4`, `http` or `raw`:
+
+```yaml
+proxies:
+  - socks5://user:password@192.0.2.10:1080
+```
+
+The URL requires a numeric IPv4 host and explicit port, and must not include a
+path, query or fragment. Percent-encode special characters in username and
+password (for example, `@` as `%40` and `:` as `%3A`).
 
 Dynamic chains skip failed proxy hops and restart with a new connection. Strict
 chains require every configured proxy. Random chains choose distinct proxies up
@@ -249,8 +266,10 @@ bin/pxy curl https://example.com
 
 ### DNS
 
-With `dns.proxy: true`, the broker assigns synthetic IPv4 addresses (default `224/8`)
-and sends the original hostname to the last proxy. DNS mappings are shared by
+With `dns.proxy: true`, the broker assigns synthetic IPv4 addresses from
+`dns.remote_subnet` (default `198.18.0.0/15`, the IANA Benchmarking range
+commonly used for fake-IP addressing) and sends the original hostname to the
+last proxy. A legacy integer `0`–`255` is accepted as `N.0.0.0/8`. DNS mappings are shared by
 all processes using that broker, including a child resolving a name before its
 parent connects. `/etc/hosts` entries and explicit `localname` exceptions are
 handled locally. Only `localname` addresses are automatically marked direct;
@@ -278,13 +297,20 @@ PXY_DNS_SERVER=8.8.8.8 bin/pxy --file my.yaml --resolve example.com
 ### UDP
 
 Outgoing IPv4 UDP (`AF_INET`, `SOCK_DGRAM`) from dynamically linked
-applications is proxied through a single SOCKS5 proxy using `UDP ASSOCIATE`.
-UDP needs no extra configuration: the single `socks5` entry from `proxies`
-above serves TCP and UDP alike, including its optional
-`username`/`password`. Configuration takes structured entries, not proxy
-URLs — a `socks5://host:port` string is a parse error. Any other proxy
-configuration for UDP (`http`, `socks4`, `raw`, or more than one hop) fails
+applications normally travels through a single SOCKS5 proxy using
+`UDP ASSOCIATE`. The single `socks5` entry from `proxies` above serves TCP and
+UDP alike, including its optional `username`/`password`. Both structured
+entries and proxy URL strings such as
+`socks5://user:password@127.0.0.1:1080` are accepted. Non-DNS UDP through any
+other proxy configuration (`http`, `socks4`, `raw`, or more than one hop) fails
 with an explicit error instead of a direct fallback.
+
+Proxied UDP to port 53 is a DNS-only exception: each application datagram is
+sent as DNS-over-TCP (2-byte big-endian length framing) over an ordinary TCP
+`CONNECT` through the chain, not as general UDP-over-TCP. Chains that cannot
+use `UDP ASSOCIATE` (`http`, `socks4`, `raw`, or multiple hops) automatically
+use this path for port 53; a single SOCKS5 proxy keeps normal `UDP ASSOCIATE`
+unless `dns.tcp: true` forces DNS-over-TCP.
 
 The minimal single-SOCKS5 configuration for TCP and UDP:
 
@@ -295,6 +321,17 @@ proxies:
     port: 1080
     # username: user
     # password: "secret with spaces or # characters"
+```
+
+To force DNS-over-TCP for port 53 through that same single SOCKS5 proxy:
+
+```yaml
+dns:
+  tcp: true
+proxies:
+  - type: socks5
+    host: 127.0.0.1
+    port: 1080
 ```
 
 UDP destinations follow the same routing rules as TCP (`localnet`,
@@ -313,9 +350,10 @@ bin/pxy -q -f pxy.yaml nc -u 1.1.1.1 53
 ```
 
 The implemented MVP covers outgoing IPv4 `SOCK_DGRAM` through that one
-`UDP ASSOCIATE` hop — connected and unconnected datagrams, including sockets
-that `bind()` a local port first and send later. IPv6 UDP, UDP over
-multi-hop or non-SOCKS5 chains, and bind-only receive sockets are outside it;
+`UDP ASSOCIATE` hop, plus the port-53 DNS-over-TCP exception — connected and
+unconnected datagrams, including sockets that `bind()` a local port first and
+send later. IPv6 UDP, non-DNS UDP over multi-hop or non-SOCKS5 chains, and
+bind-only receive sockets are outside it;
 [`docs/udp-design.md`](docs/udp-design.md) records the exact scope, exceptions
 and error behavior. This coverage is interception-based, not a sandbox: pxy
 proxies only the libc calls it hooks, so it does not guarantee isolation of
@@ -329,8 +367,9 @@ order: a synthetic address with a broker mapping is proxied as the original
 hostname; an address marked by `localname` routes direct before DNAT and
 `localnet`; at most one non-recursive DNAT rewrite is applied; `localnet` is
 matched against the rewritten address and port; everything else goes through
-the SOCKS5 relay. Direct and proxied destinations may alternate freely within
-one association.
+the SOCKS5 relay (or, for port 53, through the DNS-over-TCP exception
+described in **UDP** above). Direct and proxied destinations may alternate
+freely within one association.
 
 - **Local DNS.** With `dns.proxy: true`, names resolved through the broker map
   to synthetic IPv4 addresses, and the relay receives the original hostname as
@@ -350,6 +389,20 @@ one association.
   and is not recursive, so the rewritten address is what `localnet` matches. A
   destination that no rule sends direct is never bypassed: it goes through the
   relay, and relay failures are datagram losses, not direct fallbacks.
+- **DNS-over-TCP exception.** A proxied datagram whose effective destination
+  port is 53 is sent as one DNS-over-TCP exchange (2-byte big-endian length
+  prefix) over an ordinary TCP `CONNECT` through the chain. This applies
+  automatically when the chain cannot use `UDP ASSOCIATE` (`http`, `socks4`,
+  `raw`, or multiple hops), and can be forced for a single SOCKS5 proxy with
+  `dns.tcp: true`; direct port-53 destinations still use direct UDP. Each
+  query owns its TCP connection and is bounded by the configured timeouts;
+  failures are logged and drop that reply without closing the association,
+  while association teardown cancels any in-flight exchange. A literal IPv4
+  reply source goes through reverse DNAT, and a hostname destination keeps
+  its synthetic IPv4 source (there is no relay-reported source in this path).
+  Responses above the UDP payload limit (`65 507` bytes) are dropped and
+  logged. This is only a DNS exception, not general UDP-over-TCP: other ports
+  on chains without `UDP ASSOCIATE` still fail explicitly.
 - **Relay loss.** A lost SOCKS5 control connection is fatal to the
   association: the relay, the direct socket and the endpoint are closed, and
   nothing re-associates, retries or reroutes on that socket. Recovery means a
@@ -401,8 +454,9 @@ Internal re-execution uses `PXY_INTERNAL_BROKER` (socket path) or
 selectors are consumed and removed from the environment before running a mode
 or launching children; they are not user configuration options. The launcher
 also passes `PXY_INTERNAL_PROXY_DNS` (`0` or `1`) and
-`PXY_INTERNAL_REMOTE_SUBNET` (first octet) to the C shim for synthetic-DNS
-connected filtering; these are internal as well, not user configuration.
+`PXY_INTERNAL_REMOTE_SUBNET` (IPv4 CIDR, e.g. `198.18.0.0/15`) to the C shim
+for synthetic-DNS connected filtering; these are internal as well, not user
+configuration.
 
 ## Limitations and compatibility
 
@@ -477,11 +531,13 @@ Traced descendants can keep the tracer/log active after the initial target exits
   document. Raw sockets, direct syscalls, unhooked resolver APIs and IPv6
   connections are not proxied; IPv6 `connect` calls pass through unchanged.
 - **UDP MVP scope:** outgoing IPv4 `SOCK_DGRAM` datagrams through a single
-  SOCKS5 proxy; the per-call coverage, supported modes and error behavior are
-  enumerated in **UDP coverage and errors** below. `bind()` reserves a local
-  port and feeds `getsockname()`, but bind-only receive sockets — ones that
-  never send — get no relay and receive nothing. IPv6 UDP and non-SOCKS5
-  chains remain outside the MVP. See [`docs/udp-design.md`](docs/udp-design.md).
+  SOCKS5 proxy (`UDP ASSOCIATE`), plus the port-53 DNS-over-TCP exception over
+  ordinary `CONNECT` chains; the per-call coverage, supported modes and error
+  behavior are enumerated in **UDP coverage and errors** below. `bind()`
+  reserves a local port and feeds `getsockname()`, but bind-only receive
+  sockets — ones that never send — get no relay and receive nothing. IPv6 UDP
+  and non-DNS UDP over non-SOCKS5 chains remain outside the MVP. See
+  [`docs/udp-design.md`](docs/udp-design.md).
 - Statically linked applications and binaries bypassing libc networking do not
   become proxied. The Go launcher being static does not change this restriction.
 - Setuid/secure-execution programs may ignore
@@ -606,8 +662,8 @@ non-listening TCP port as a dead proxy:
 The live end-to-end stage creates a separate strict single-SOCKS5 YAML config
 with remote DNS enabled and checks all of the following through pxy:
 
-- `getaddrinfo("ident.me")` returns synthetic `224/8` addresses while direct
-  resolution returns real IPv4.
+- `getaddrinfo("ident.me")` returns synthetic `198.18.0.0/15` addresses while
+  direct resolution returns real IPv4.
 - `https://ident.me` works directly and through pxy, both returning valid
   non-empty external IPv4 addresses (they may be equal behind a shared NAT). A
   dead-proxy negative control with the same curl request must fail, proving
@@ -619,6 +675,10 @@ with remote DNS enabled and checks all of the following through pxy:
   and unconnected sockets. DNS responses must have matching IDs, no error code,
   and A records; hostname replies must report the real source IPv4 while
   `getpeername()` keeps the synthetic committed peer.
+- With `dns.tcp: true`, a connected hostname query and an unconnected literal
+  query to port 53 complete through ordinary CONNECT DNS-over-TCP; hostname
+  replies keep the synthetic source address and literal replies keep the
+  literal destination as source.
 
 The environment shortcut, curlrc and curl's own proxy settings are disabled so
 they cannot bypass the intended test path. Python 3 and curl are required; the

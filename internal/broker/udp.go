@@ -130,7 +130,7 @@ func (s *Server) newUDPAssociationWithSocketOps(parent context.Context, ip [4]by
 		if targetPort == 0 {
 			return nil, nil, errors.New("UDP destination has port zero")
 		}
-		if !direct {
+		if !direct && !s.dnsOverTCP(targetPort) {
 			if len(s.config.Proxies) != 1 || s.config.Proxies[0].Type != "socks5" {
 				return nil, nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
 			}
@@ -202,7 +202,7 @@ func (s *Server) newUDPAssociationWithSocketOps(parent context.Context, ip [4]by
 			appFile.Close()
 			return nil, nil, err
 		}
-		if !direct {
+		if !direct && !s.dnsOverTCP(targetPort) {
 			if _, _, err := a.ensureRelay(request); err != nil {
 				a.close()
 				appFile.Close()
@@ -417,6 +417,10 @@ func (a *udpAssociation) readApp() {
 			if err := a.sendDirect(host, targetPort, payload); err != nil {
 				a.server.logDatagram(err, host, targetPort, "direct")
 			}
+			continue
+		}
+		if a.server.dnsOverTCP(targetPort) {
+			a.startDNSOverTCP(host, targetPort, payload)
 			continue
 		}
 		if err := a.sendProxied(host, targetPort, payload); err != nil {

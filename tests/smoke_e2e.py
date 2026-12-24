@@ -2,9 +2,10 @@
 """Live end-to-end test through a real SOCKS5 proxy.
 
 Checks TCP/HTTPS, synthetic remote DNS, DNS-over-TCP --resolve and UDP
-(connected/unconnected, literal address and remote hostname) through the
-configured proxy.  The offline localnet/localname/DNAT checks run separately
-via `task e2e-local`, which `task e2e` invokes first.
+(connected/unconnected, literal address and remote hostname, plus forced
+DNS-over-TCP for port 53) through the configured proxy.  The offline
+localnet/localname/DNAT checks run separately via `task e2e-local`, which
+`task e2e` invokes first.
 """
 
 import ipaddress
@@ -16,6 +17,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+SYNTHETIC_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def is_synthetic(address):
+    return ipaddress.IPv4Address(address) in SYNTHETIC_NETWORK
 
 
 DNS_LOOKUP_CLIENT = """
@@ -152,10 +160,14 @@ def yaml_string(value):
     return json.dumps(value, ensure_ascii=True)
 
 
-def live_config(host, port, user, password):
+def live_config(host, port, user, password, dns_tcp=False):
+    dns = "dns: {proxy: true, remote_subnet: 198.18.0.0/15"
+    if dns_tcp:
+        dns += ", tcp: true"
+    dns += "}"
     lines = [
         "chain: {mode: strict}",
-        "dns: {proxy: true, remote_subnet: 224}",
+        dns,
         "timeouts: {connect: 10s, read: 15s}",
         "proxies:",
         "  - type: socks5",
@@ -176,7 +188,7 @@ def dead_config(host, port):
         "\n".join(
             [
                 "chain: {mode: strict}",
-                "dns: {proxy: true, remote_subnet: 224}",
+                "dns: {proxy: true, remote_subnet: 198.18.0.0/15}",
                 "timeouts: {connect: 1s, read: 2s}",
                 "proxies:",
                 "  - type: socks5",
@@ -216,9 +228,25 @@ def main():
             encoding="utf-8",
         )
 
+        dns_tcp_config = Path(temp) / "dns-tcp.yaml"
+        dns_tcp_config.write_text(
+            live_config(
+                proxy_host, proxy_port, proxy_user, proxy_password, dns_tcp=True
+            ),
+            encoding="utf-8",
+        )
+
         def through_pxy(args, timeout, label):
             return checked(
                 proxy_prefix + [str(config)] + args,
+                proxy_env,
+                timeout,
+                label,
+            )
+
+        def through_dns_tcp(args, timeout, label):
+            return checked(
+                proxy_prefix + [str(dns_tcp_config)] + args,
                 proxy_env,
                 timeout,
                 label,
@@ -248,10 +276,10 @@ def main():
         )
         for address in direct_addrs + proxied_addrs:
             ipaddress.IPv4Address(address)
-        if any(address.startswith("224.") for address in direct_addrs):
+        if any(is_synthetic(address) for address in direct_addrs):
             raise RuntimeError(f"direct DNS returned synthetic address: {direct_addrs}")
         if not proxied_addrs or not all(
-            address.startswith("224.") for address in proxied_addrs
+            is_synthetic(address) for address in proxied_addrs
         ):
             raise RuntimeError(
                 f"proxied DNS did not return synthetic addresses: {proxied_addrs}"
@@ -334,7 +362,7 @@ def main():
             raise RuntimeError("pxy --resolve returned no IPv4 addresses")
         for address in resolved_ips:
             ipaddress.IPv4Address(address)
-            if address.startswith("224."):
+            if is_synthetic(address):
                 raise RuntimeError(
                     f"pxy --resolve returned synthetic address {address}"
                 )
@@ -435,13 +463,13 @@ def main():
                     )
             else:
                 if not resolved or not all(
-                    address.startswith("224.") for address in resolved
+                    is_synthetic(address) for address in resolved
                 ):
                     raise RuntimeError(
-                        f"{label}: resolved {resolved}, want synthetic 224/8"
+                        f"{label}: resolved {resolved}, want synthetic 198.18.0.0/15"
                     )
                 ipaddress.IPv4Address(source_ip)
-                if source_ip.startswith("224."):
+                if is_synthetic(source_ip):
                     raise RuntimeError(
                         f"{label}: reply source is still synthetic: {source_ip}"
                     )
@@ -468,7 +496,91 @@ def main():
                 flush=True,
             )
 
-    print("PASS: live e2e test completed (TCP/HTTPS, remote DNS, --resolve and UDP).")
+        # Forced DNS-over-TCP through the single SOCKS5 proxy: port 53
+        # datagrams use ordinary TCP CONNECT tunnels with 2-byte length
+        # framing rather than UDP ASSOCIATE.
+        dns_tcp_cases = [
+            (
+                "DNS-over-TCP connected hostname via synthetic DNS",
+                "connected",
+                "ns1.cloudflare.com",
+                "53",
+                "cloudflare.com",
+                False,
+            ),
+            (
+                "DNS-over-TCP unconnected literal IP",
+                "unconnected",
+                "1.1.1.1",
+                "53",
+                "example.com",
+                True,
+            ),
+        ]
+        for label, mode, host, port, query_name, literal in dns_tcp_cases:
+            output = through_dns_tcp(
+                [
+                    sys.executable,
+                    "-c",
+                    UDP_DNS_CLIENT,
+                    mode,
+                    host,
+                    port,
+                    query_name,
+                ],
+                40,
+                label,
+            )
+            try:
+                result = json.loads(output)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"{label}: invalid client JSON {output!r}: {exc}")
+            resolved = result["resolved"]
+            source_ip, source_port = result["source"]
+            peer = result["peer"]
+            answers = result["answers"]
+            if literal:
+                if resolved != [host]:
+                    raise RuntimeError(f"{label}: resolved {resolved}, want [{host}]")
+                if source_ip != host or source_port != int(port):
+                    raise RuntimeError(
+                        f"{label}: reply source {source_ip}:{source_port}, want {host}:{port}"
+                    )
+            else:
+                if not resolved or not all(
+                    is_synthetic(address) for address in resolved
+                ):
+                    raise RuntimeError(
+                        f"{label}: resolved {resolved}, want synthetic 198.18.0.0/15"
+                    )
+                if source_ip != resolved[0] or source_port != int(port):
+                    raise RuntimeError(
+                        f"{label}: reply source {source_ip}:{source_port}, "
+                        f"want synthetic {resolved[0]}:{port}"
+                    )
+            if mode == "connected":
+                if peer is None or peer != [resolved[0], int(port)]:
+                    raise RuntimeError(
+                        f"{label}: getpeername {peer}, want [{resolved[0]}, {port}]"
+                    )
+            elif peer is not None:
+                raise RuntimeError(
+                    f"{label}: unconnected socket unexpectedly has peer {peer}"
+                )
+            if not answers:
+                raise RuntimeError(f"{label}: DNS response had no A records")
+            for address in answers:
+                ipaddress.IPv4Address(address)
+            print(
+                f"PASS: {label} ({source_ip}:{source_port}, "
+                f"{len(answers)} A record(s))",
+                flush=True,
+            )
+
+    print(
+        "PASS: live e2e test completed "
+        "(TCP/HTTPS, remote DNS, --resolve, UDP and DNS-over-TCP)."
+    )
 
 
 if __name__ == "__main__":

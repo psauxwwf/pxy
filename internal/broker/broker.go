@@ -149,11 +149,28 @@ func (s *Server) Lookup(ctx context.Context, name string) ([4]byte, uint32, erro
 	if ip, ok := s.names[name]; ok {
 		return ip, OK, nil
 	}
-	n := len(s.names) + 1
-	if n > 0xffffff {
+	prefix := s.config.RemoteSubnet
+	if !prefix.IsValid() {
+		return [4]byte{}, Failed, errors.New("invalid synthetic DNS subnet")
+	}
+	prefix = prefix.Masked()
+	hostBits := uint(32 - prefix.Bits())
+	total := uint64(1) << hostBits
+	capacity := total - 1
+	if total == 1 { // /32: the network address is the only address
+		capacity = 1
+	}
+	n := uint64(len(s.names)) + 1
+	if n > capacity {
 		return [4]byte{}, Failed, errors.New("DNS mapping exhausted")
 	}
-	ip := [4]byte{s.config.RemoteSubnet, byte(n >> 16), byte(n >> 8), byte(n)}
+	offset := n
+	if total == 1 {
+		offset = 0
+	}
+	base := prefix.Addr().As4()
+	value := binary.BigEndian.Uint32(base[:]) + uint32(offset)
+	ip := [4]byte{byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value)}
 	s.names[name], s.ips[ip] = ip, name
 	return ip, OK, nil
 }
@@ -166,7 +183,7 @@ func (s *Server) destination(ip [4]byte, port int) (host string, newPort int, di
 	if mapped {
 		return name, port, false, nil
 	}
-	if s.config.ProxyDNS && ip[0] == s.config.RemoteSubnet {
+	if s.config.ProxyDNS && s.config.IsSyntheticIPv4(ip) {
 		return "", port, false, fmt.Errorf("unknown synthetic DNS address %s", net.IP(ip[:]))
 	}
 	host = net.IP(ip[:]).String()

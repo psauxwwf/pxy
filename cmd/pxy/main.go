@@ -16,7 +16,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -205,7 +204,7 @@ func launch(c config.Config, args []string, debug bool) error {
 		proxyDNS = "1"
 	}
 	os.Setenv(internalProxyDNSEnv, proxyDNS)
-	os.Setenv(internalRemoteSubnetEnv, strconv.Itoa(int(c.RemoteSubnet)))
+	os.Setenv(internalRemoteSubnetEnv, c.RemoteSubnet.String())
 	// Keep the broker alive across exec and fork without putting Go in the
 	// application. CLOEXEC remains set on every other launcher descriptor.
 	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, lifeW.Fd(), syscall.F_SETFD, 0)

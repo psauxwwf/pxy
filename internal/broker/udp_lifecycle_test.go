@@ -257,7 +257,13 @@ func TestUDPRelayEarlySetupFailureLeavesNoSockets(t *testing.T) {
 			}
 			s := New(c, nil)
 			before := udpLifecycleSockets(t)
-			a, file, err := s.newUDPAssociation(parent, [4]byte{8, 8, 8, 8}, 53, request)
+			initialPort := 53
+			if scenario == "unsupported-proxy" {
+				// Port 53 on a CONNECT-only chain is the DNS-over-TCP
+				// exception; a non-53 destination still needs UDP ASSOCIATE.
+				initialPort = 5353
+			}
+			a, file, err := s.newUDPAssociation(parent, [4]byte{8, 8, 8, 8}, initialPort, request)
 			if err == nil || a != nil || file != nil {
 				if file != nil {
 					file.Close()

@@ -69,6 +69,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// syntheticIPv4 reports whether ip is in the default 198.18.0.0/15 synthetic
+// DNS range.
+func syntheticIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
 func cleanEnv() []string {
 	var env []string
 	for _, entry := range os.Environ() {
@@ -200,6 +207,20 @@ type proxy struct {
 	// (Stage 16.1) forwards `.invalid` domain datagrams to it as a UDP
 	// address. Empty disables the convention.
 	backend string
+
+	// tcpRewrites maps exact CONNECT/SOCKS4 target strings to the upstream
+	// address the mock actually dials. Tests use it when a DNAT destination
+	// must keep its original port (for example a literal IP on port 53).
+	tcpRewrites map[string]string
+}
+
+func (p *proxy) rewriteTCP(target, replacement string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tcpRewrites == nil {
+		p.tcpRewrites = make(map[string]string)
+	}
+	p.tcpRewrites[target] = replacement
 }
 
 // The Stage 15.4 mock failure modes. They only affect the SOCKS5 kind; every
@@ -657,8 +678,11 @@ func mockProxyMode(t *testing.T, kind, backend, user, password string, reject bo
 		}
 		p.mu.Lock()
 		p.targets = append(p.targets, target)
-		p.mu.Unlock()
 		address := target
+		if rewritten := p.tcpRewrites[address]; rewritten != "" {
+			address = rewritten
+		}
+		p.mu.Unlock()
 		if strings.Contains(address, ".invalid:") {
 			address = backend
 		}
@@ -2025,7 +2049,7 @@ func TestUDPProxyRelayHostname(t *testing.T) {
 	// destination, not the synthetic IPv4 the broker's resolver handed to
 	// the application. UDP sends carry IPv4 addresses only, so the client
 	// first resolves echo.invalid through the intercepted getaddrinfo (the
-	// client asserts the answer is a synthetic 224/4 address), sends to
+	// client asserts the answer is a synthetic 198.18.0.0/15 address), sends to
 	// that synthetic address, and the broker reverse-maps it into a
 	// domain-ATYP relay datagram. The mock never resolves names: it records
 	// the observed hostname and forwards `.invalid` names to its UDP echo
@@ -2063,7 +2087,7 @@ func TestUDPProxyRelayHostname(t *testing.T) {
 	// The 16.1 observation: the datagram relayed toward the destination
 	// carries the original hostname as its inner destination, and the only
 	// other recorded datagram is the echo reply from the real address. No
-	// synthetic 224/4 address ever appears as an inner destination.
+	// synthetic 198.18.0.0/15 address ever appears as an inner destination.
 	datagrams := p.waitRelayDatagrams(t, 2)
 	if len(datagrams) != 2 {
 		t.Fatalf("relay recorded %d datagrams, want exactly 2", len(datagrams))
@@ -2087,7 +2111,7 @@ func TestUDPProxyRelayHostname(t *testing.T) {
 	}
 	for _, rec := range datagrams {
 		if host, _, err := net.SplitHostPort(rec.dst); err == nil {
-			if ip := net.ParseIP(host); ip != nil && ip.To4() != nil && ip.To4()[0] == 224 {
+			if syntheticIPv4(net.ParseIP(host)) {
 				t.Fatalf("relay observed synthetic IPv4 destination %q instead of the hostname", rec.dst)
 			}
 		}
@@ -2156,15 +2180,15 @@ func TestUDPProxyDNSConnectedHostname(t *testing.T) {
 }
 
 func TestUDPProxyDNSConnectedNonDefaultSubnet(t *testing.T) {
-	// A nonzero dns.remote_subnet reaches both the broker's synthetic resolver
-	// and the shim's load-time selector snapshot. The client asserts the
-	// expected synthetic prefix from PXY_TEST_SYNTHETIC_PREFIX while the
-	// default remains 224.
+	// A non-default dns.remote_subnet CIDR reaches both the broker's synthetic
+	// resolver and the shim's load-time selector snapshot. The client asserts
+	// the expected synthetic prefix from PXY_TEST_SYNTHETIC_PREFIX while the
+	// default remains 198.18.0.0/15.
 	echo := localUDPEcho(t)
 	p := mockProxy(t, "socks5", "127.0.0.1:"+echo.port, "", "", false)
-	conf := "dns: {proxy: true, remote_subnet: 225}\nproxies:\n" + proxyLine("socks5", p, "")
+	conf := "dns: {proxy: true, remote_subnet: 203.0.113.0/24}\nproxies:\n" + proxyLine("socks5", p, "")
 	if out, err := invoke(t, conf, "udp-connected-hostname", "echo.invalid", echo.port,
-		"PXY_TEST_SYNTHETIC_PREFIX=225."); err != nil {
+		"PXY_TEST_SYNTHETIC_PREFIX=203.0.113."); err != nil {
 		t.Fatalf("UDP connected hostname non-default subnet client: %v\n%s", err, out)
 	}
 	want := []string{"connected-send", "connected-write", "connected-source"}
@@ -2219,11 +2243,11 @@ func TestUDPProxyDNSDisabledRealIPv4Relay(t *testing.T) {
 	// getaddrinfo is answered Direct by the broker and falls through to the
 	// system resolver, so the datagram targets the real locally resolved
 	// loopback address — the client asserts the answer is never a synthetic
-	// 224/4 one. With no localnet or localname rule for it, the locally
+	// 198.18.0.0/15 one. With no localnet or localname rule for it, the locally
 	// resolved IPv4 still routes through the relay, and the relay must
 	// observe the literal IPv4 (ATYP=1) as the inner destination: claiming
 	// the local resolution as remote DNS would instead show the hostname
-	// (16.1) or a synthetic 224/4 address. The /etc/hosts snapshot
+	// (16.1) or a synthetic 198.18.0.0/15 address. The /etc/hosts snapshot
 	// counterpart of this pin cannot be exercised portably in an
 	// integration run (the broker reads the real /etc/hosts at startup) and
 	// stays covered at unit level (TestUDPProxyHostsSnapshotStaysIPv4).
@@ -2267,15 +2291,113 @@ func TestUDPProxyDNSDisabledRealIPv4Relay(t *testing.T) {
 	}
 	// Every inner destination the relay saw is the literal locally resolved
 	// IPv4: no hostname (that would present local resolution as remote DNS)
-	// and no synthetic 224/4 address.
+	// and no synthetic 198.18.0.0/15 address.
 	for _, rec := range datagrams {
 		host, _, err := net.SplitHostPort(rec.dst)
 		if err != nil {
 			t.Fatalf("relay recorded inner destination %q: %v", rec.dst, err)
 		}
-		if ip := net.ParseIP(host); ip == nil || ip.To4() == nil || ip.To4()[0] == 224 {
+		if ip := net.ParseIP(host); ip == nil || ip.To4() == nil || syntheticIPv4(ip) {
 			t.Fatalf("relay recorded inner destination %q, want the literal IPv4 %q", rec.dst, literal)
 		}
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPDNSOverTCPChains(t *testing.T) {
+	// Port 53 on chains without SOCKS5 UDP ASSOCIATE travels as framed
+	// DNS-over-TCP through ordinary CONNECT requests. The mock TCP echo
+	// returns the framed query unchanged, so the client completing one UDP
+	// round proves both length framing directions, while the mock observes
+	// only CONNECT requests and no UDP relay.
+	for _, kind := range []string{"http", "socks4"} {
+		t.Run(kind, func(t *testing.T) {
+			backend := echo(t)
+			p := mockProxy(t, kind, backend, "", "", false)
+			conf := "dns: {proxy: true}\nproxies:\n" + proxyLine(kind, p, "")
+			if out, err := invoke(t, conf, "udp-dns-tcp-hostname", "dns.invalid", "53"); err != nil {
+				t.Fatalf("DNS-over-TCP %s client: %v\n%s", kind, err, out)
+			}
+			if !p.seen("dns.invalid:53") {
+				t.Fatalf("mock %s did not receive CONNECT target dns.invalid:53", kind)
+			}
+			if n := p.targetCount(); n != 1 {
+				t.Fatalf("mock %s served %d CONNECT requests, want 1", kind, n)
+			}
+			if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+				t.Fatalf("mock %s relayed %d UDP datagrams, want none for DNS-over-TCP", kind, len(datagrams))
+			}
+			p.waitRelays(t, 0)
+		})
+	}
+
+	t.Run("multi-hop", func(t *testing.T) {
+		backend := echo(t)
+		first := mockProxy(t, "http", "", "", "", false)
+		second := mockProxy(t, "socks5", backend, "", "", false)
+		conf := "dns: {proxy: true}\nproxies:\n" +
+			proxyLine("http", first, "") + proxyLine("socks5", second, "")
+		if out, err := invoke(t, conf, "udp-dns-tcp-hostname", "dns.invalid", "53"); err != nil {
+			t.Fatalf("DNS-over-TCP multi-hop client: %v\n%s", err, out)
+		}
+		if !first.seen(second.address) {
+			t.Fatalf("first hop did not tunnel to second hop %s", second.address)
+		}
+		if !second.seen("dns.invalid:53") {
+			t.Fatal("second hop did not receive CONNECT target dns.invalid:53")
+		}
+		requests := second.waitSocks5Requests(t, 1)
+		if len(requests) != 1 || requests[0].cmd != 1 || requests[0].dest != "dns.invalid:53" {
+			t.Fatalf("second hop SOCKS5 requests = %+v, want one CONNECT to dns.invalid:53", requests)
+		}
+		if datagrams := second.relayDatagrams(); len(datagrams) != 0 {
+			t.Fatalf("second hop relayed %d UDP datagrams, want none for DNS-over-TCP", len(datagrams))
+		}
+		second.waitRelays(t, 0)
+	})
+
+	t.Run("single-socks5-forced", func(t *testing.T) {
+		backend := echo(t)
+		p := mockProxy(t, "socks5", backend, "", "", false)
+		conf := "dns: {proxy: true, tcp: true}\nproxies:\n" + proxyLine("socks5", p, "")
+		if out, err := invoke(t, conf, "udp-dns-tcp-hostname", "dns.invalid", "53"); err != nil {
+			t.Fatalf("forced DNS-over-TCP SOCKS5 client: %v\n%s", err, out)
+		}
+		requests := p.waitSocks5Requests(t, 1)
+		if len(requests) != 1 || requests[0].cmd != 1 || requests[0].dest != "dns.invalid:53" ||
+			requests[0].method != 0 || requests[0].offered {
+			t.Fatalf("SOCKS5 requests = %+v, want one plain CONNECT to dns.invalid:53", requests)
+		}
+		if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+			t.Fatalf("forced DNS-over-TCP relayed %d UDP datagrams, want none", len(datagrams))
+		}
+		p.waitRelays(t, 0)
+	})
+}
+
+func TestUDPDNSOverTCPLiteralReverseDNAT(t *testing.T) {
+	// A literal destination on port 53 uses DNS-over-TCP on a CONNECT-only
+	// chain. DNAT keeps the DNS port but rewrites the target address to
+	// 127.0.0.1:53; the mock redirects that exact CONNECT target to a local
+	// TCP echo. Reverse DNAT must restore the pre-DNAT literal source address
+	// and port in the application-visible reply frame.
+	backend := echo(t)
+	p := mockProxy(t, "http", "", "", "", false)
+	p.rewriteTCP("127.0.0.1:53", backend)
+	conf := "dns: {proxy: true}\n" +
+		"dnat: [{from: '203.0.113.7:53', to: '127.0.0.1:53'}]\n" +
+		"proxies:\n" + proxyLine("http", p, "")
+	if out, err := invoke(t, conf, "udp-dns-tcp-literal", "203.0.113.7", "53"); err != nil {
+		t.Fatalf("DNS-over-TCP reverse DNAT client: %v\n%s", err, out)
+	}
+	if !p.seen("127.0.0.1:53") {
+		t.Fatal("mock HTTP proxy did not receive DNAT target 127.0.0.1:53")
+	}
+	if n := p.targetCount(); n != 1 {
+		t.Fatalf("mock served %d CONNECT requests, want 1", n)
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d UDP datagrams, want none for DNS-over-TCP", len(datagrams))
 	}
 	p.waitRelays(t, 0)
 }
@@ -2568,7 +2690,7 @@ func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {
 	// logs the routing failure with the unknown-synthetic reason. With
 	// dns.proxy: false the subnet alone rejects nothing: the same kind of
 	// address is an ordinary literal IPv4 that crosses the relay
-	// (remote_subnet pinned to 127 so the mock's forwarding stays on
+	// (remote_subnet pinned to 127.0.0.0/8 so the mock's forwarding stays on
 	// loopback).
 	t.Run("proxy-dns", func(t *testing.T) {
 		echo := localUDPEcho(t)
@@ -2591,8 +2713,8 @@ func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {
 		}
 		for _, want := range []string{
 			"[pxy] datagram failed",
-			"unknown synthetic DNS address 224.0.0.100",
-			"destination=224.0.0.100:" + echo.port,
+			"unknown synthetic DNS address 198.18.0.100",
+			"destination=198.18.0.100:" + echo.port,
 			"route=routing",
 		} {
 			if !strings.Contains(string(out), want) {
@@ -2637,7 +2759,7 @@ func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {
 				len(inbound), loopback, "after-synthetic")
 		}
 		for _, rec := range datagrams {
-			if rec.dst == net.JoinHostPort("224.0.0.100", echo.port) {
+			if rec.dst == net.JoinHostPort("198.18.0.100", echo.port) {
 				t.Fatalf("relay observed the unknown synthetic destination %q", rec.dst)
 			}
 		}
@@ -2646,7 +2768,7 @@ func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {
 	t.Run("dns-disabled", func(t *testing.T) {
 		echo := localUDPEcho(t)
 		p := mockProxy(t, "socks5", "", "", "", false)
-		conf := "dns: {proxy: false, remote_subnet: 127}\nproxies:\n" + proxyLine("socks5", p, "")
+		conf := "dns: {proxy: false, remote_subnet: 127.0.0.0/8}\nproxies:\n" + proxyLine("socks5", p, "")
 		// udp-noecho sends one datagram to the literal address and spends
 		// its bounded receive window on EAGAIN: nothing answers at
 		// 127.0.0.100, and an unknown-synthetic rejection would keep the

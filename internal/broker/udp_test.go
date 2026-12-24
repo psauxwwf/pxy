@@ -1184,7 +1184,6 @@ func TestUDPAppFrameProxiedEmptyAndMaxPayload(t *testing.T) {
 	p := udpTestStartRelayProxy(t)
 	c := p.config
 	c.ProxyDNS = true
-	c.RemoteSubnet = 198
 	c.LocalNames = nil
 	c.LocalNets = nil
 	s := New(c, nil)

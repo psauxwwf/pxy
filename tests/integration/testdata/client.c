@@ -3834,6 +3834,24 @@ static void udp_unconnected_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* The default synthetic DNS range is 198.18.0.0/15. */
+static int is_default_synthetic(const char *numeric) {
+	return strncmp(numeric, "198.18.", 7) == 0 ||
+	       strncmp(numeric, "198.19.", 7) == 0;
+}
+
+/* Check the resolved synthetic prefix. Tests using a non-default
+ * dns.remote_subnet set the expected prefix in the environment; the default
+ * remains the standard 198.18.0.0/15 synthetic subnet. */
+static void check_synthetic_prefix(const char *numeric) {
+	const char *prefix = getenv("PXY_TEST_SYNTHETIC_PREFIX");
+	if (prefix == NULL) {
+		CHECK(is_default_synthetic(numeric));
+		return;
+	}
+	CHECK(strncmp(numeric, prefix, strlen(prefix)) == 0);
+}
+
 /* Stage 16.1: a UDP datagram addressed to a hostname. UDP sends carry IPv4
  * addresses only, so resolution must happen first: getaddrinfo is intercepted
  * and, with dns.proxy: true, the broker answers a synthetic IPv4 while
@@ -3857,9 +3875,9 @@ static void udp_hostname(const char *host, const char *port) {
 	dest = *(struct sockaddr_in *)res->ai_addr;
 	freeaddrinfo(res);
 	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
-	/* dns.proxy: true must answer the shim with a synthetic 224/4 address,
-	 * not a locally resolved one. */
-	CHECK(strncmp(numeric, "224.", 4) == 0);
+	/* dns.proxy: true must answer the shim with a synthetic address from
+	 * the configured default subnet, not a locally resolved one. */
+	check_synthetic_prefix(numeric);
 	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
 
 	fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -3880,14 +3898,75 @@ static void udp_hostname(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
-/* Check the resolved synthetic /8 prefix. Tests using a non-default
- * dns.remote_subnet set the expected prefix in the environment; the default
- * remains the standard 224/8 synthetic subnet. */
-static void check_synthetic_prefix(const char *numeric) {
-	const char *prefix = getenv("PXY_TEST_SYNTHETIC_PREFIX");
-	if (prefix == NULL)
-		prefix = "224.";
-	CHECK(strncmp(numeric, prefix, strlen(prefix)) == 0);
+/* DNS-over-TCP through an ordinary CONNECT chain: the application still uses
+ * a UDP socket addressed to the synthetic IPv4 for a hostname on port 53, but
+ * the broker tunnels one framed DNS message over TCP. With no relay-reported
+ * source, the reply keeps the synthetic hostname address as its source while
+ * preserving the destination port. */
+static void udp_dns_tcp_hostname(const char *host, const char *port) {
+	struct addrinfo hints = {0}, *res = NULL;
+	struct sockaddr_in dest, src;
+	char numeric[INET_ADDRSTRLEN];
+	char buf[64];
+	const char *payload = "dns-over-tcp-hostname";
+	size_t len = strlen(payload);
+	socklen_t srclen;
+	ssize_t n;
+	int fd;
+
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	CHECK(getaddrinfo(host, port, &hints, &res) == 0);
+	CHECK(res != NULL && res->ai_addrlen == sizeof(dest));
+	dest = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
+	check_synthetic_prefix(numeric);
+	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, payload, len, 0, (struct sockaddr *)&dest,
+	             sizeof(dest)) == (ssize_t)len);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == (ssize_t)len && memcmp(buf, payload, len) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest.sin_port);
+	CHECK(src.sin_addr.s_addr == dest.sin_addr.s_addr);
+	CHECK(close(fd) == 0);
+}
+
+/* DNS-over-TCP to a literal IPv4 on port 53 after DNAT in the broker: the
+ * reply must report the pre-DNAT literal destination as its source because
+ * reverse DNAT maps the rewritten response source back before delivery. */
+static void udp_dns_tcp_literal(const char *host, const char *port) {
+	struct sockaddr_in dest, src;
+	char buf[64];
+	const char *payload = "dns-over-tcp-literal";
+	size_t len = strlen(payload);
+	socklen_t srclen;
+	ssize_t n;
+	int fd;
+
+	dest = udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, payload, len, 0, (struct sockaddr *)&dest,
+	             sizeof(dest)) == (ssize_t)len);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == (ssize_t)len && memcmp(buf, payload, len) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest.sin_port);
+	CHECK(src.sin_addr.s_addr == dest.sin_addr.s_addr);
+	CHECK(close(fd) == 0);
 }
 
 /* Stage 2.7/16.1: a connected socket whose committed peer is the synthetic
@@ -3980,8 +4059,8 @@ static void udp_localres(const char *host, const char *port) {
 	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
 	/* Neither dns.proxy: false nor localname claims remote DNS: the answer
 	 * is the real locally resolved loopback address, never a synthetic
-	 * 224/4 one. */
-	CHECK(strncmp(numeric, "224.", 4) != 0);
+	 * address from the default 198.18.0.0/15 subnet. */
+	CHECK(!is_default_synthetic(numeric));
 	CHECK(dest.sin_addr.s_addr == inet_addr("127.0.0.1"));
 	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
 
@@ -4012,7 +4091,7 @@ static void udp_localres(const char *host, const char *port) {
  * ECONNRESET instead of the expected reply. */
 static void udp_unknown_synthetic(const char *host, const char *port) {
 	struct sockaddr_in unknown =
-	    udp_addr("224.0.0.100", (unsigned short)strtoul(port, NULL, 10));
+	    udp_addr("198.18.0.100", (unsigned short)strtoul(port, NULL, 10));
 	struct addrinfo hints = {0}, *res = NULL;
 	struct sockaddr_in dest, src;
 	char numeric[INET_ADDRSTRLEN];
@@ -4033,8 +4112,8 @@ static void udp_unknown_synthetic(const char *host, const char *port) {
 	dest = *(struct sockaddr_in *)res->ai_addr;
 	freeaddrinfo(res);
 	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
-	/* dns.proxy: true must answer the shim with a synthetic 224/4 address. */
-	CHECK(strncmp(numeric, "224.", 4) == 0);
+	/* dns.proxy: true must answer the shim with a synthetic address. */
+	check_synthetic_prefix(numeric);
 	CHECK(sendto(fd, "after-synthetic", 15, 0, (struct sockaddr *)&dest,
 	             sizeof(dest)) == 15);
 	memset(&src, 0xAA, sizeof(src));
@@ -4080,7 +4159,7 @@ int main(int argc, char **argv) {
 		CHECK(getnameinfo((struct sockaddr *)&addr, sizeof(addr), name, sizeof(name), NULL, 0, 0) == 0);
 		CHECK(strcmp(name, host) == 0);
 		CHECK(getnameinfo((struct sockaddr *)&addr, sizeof(addr), numeric, sizeof(numeric), NULL, 0, NI_NUMERICHOST) == 0);
-		CHECK(strncmp(numeric, "224.", 4) == 0);
+		CHECK(is_default_synthetic(numeric));
 		struct hostent *he = gethostbyname(host);
 		CHECK(he && he->h_length == 4 && memcmp(he->h_addr_list[0], &addr.sin_addr, 4) == 0);
 		he = gethostbyaddr(&addr.sin_addr, 4, AF_INET);
@@ -4202,6 +4281,10 @@ int main(int argc, char **argv) {
 		udp_unconnected_ops(host, port);
 	} else if (!strcmp(mode, "udp-hostname")) {
 		udp_hostname(host, port);
+	} else if (!strcmp(mode, "udp-dns-tcp-hostname")) {
+		udp_dns_tcp_hostname(host, port);
+	} else if (!strcmp(mode, "udp-dns-tcp-literal")) {
+		udp_dns_tcp_literal(host, port);
 	} else if (!strcmp(mode, "udp-connected-hostname")) {
 		udp_connected_hostname(host, port);
 	} else if (!strcmp(mode, "udp-localres")) {

@@ -30,7 +30,7 @@ func TestWriteDefault(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(c, example) {
 		t.Fatalf("root example differs from standard values: %v", err)
 	}
-	if c.Mode != "strict" || !c.ProxyDNS || c.RemoteSubnet != 224 ||
+	if c.Mode != "strict" || !c.ProxyDNS || c.DNSOverTCP || c.RemoteSubnet.String() != "198.18.0.0/15" ||
 		c.ConnectTimeout.String() != "8s" || c.ReadTimeout.String() != "15s" ||
 		len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" ||
 		c.Proxies[0].Address() != "127.0.0.1:1080" ||

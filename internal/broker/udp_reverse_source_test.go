@@ -12,7 +12,6 @@ import (
 
 func udpReverseSourceConfig(c config.Config) config.Config {
 	c.ProxyDNS = true
-	c.RemoteSubnet = 198
 	c.LocalNames = nil
 	c.LocalNets = nil
 	return c
@@ -29,16 +28,16 @@ func TestUDPResponseIPMapping(t *testing.T) {
 	lookupCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	knownIP, status, err := s.Lookup(lookupCtx, "known.example.invalid")
-	if err != nil || status != OK || knownIP != [4]byte{198, 0, 0, 1} {
-		t.Fatalf("known Lookup = %v, %d, %v; want 198.0.0.1, OK, nil", knownIP, status, err)
+	if err != nil || status != OK || knownIP != [4]byte{198, 18, 0, 1} {
+		t.Fatalf("known Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", knownIP, status, err)
 	}
 	otherIP, status, err := s.Lookup(lookupCtx, "other.example.invalid")
-	if err != nil || status != OK || otherIP != [4]byte{198, 0, 0, 2} {
-		t.Fatalf("other Lookup = %v, %d, %v; want 198.0.0.2, OK, nil", otherIP, status, err)
+	if err != nil || status != OK || otherIP != [4]byte{198, 18, 0, 2} {
+		t.Fatalf("other Lookup = %v, %d, %v; want 198.18.0.2, OK, nil", otherIP, status, err)
 	}
 	numericHostIP, status, err := s.Lookup(lookupCtx, "203.0.113.9")
-	if err != nil || status != OK || numericHostIP != [4]byte{198, 0, 0, 3} {
-		t.Fatalf("numeric-name Lookup = %v, %d, %v; want 198.0.0.3, OK, nil", numericHostIP, status, err)
+	if err != nil || status != OK || numericHostIP != [4]byte{198, 18, 0, 3} {
+		t.Fatalf("numeric-name Lookup = %v, %d, %v; want 198.18.0.3, OK, nil", numericHostIP, status, err)
 	}
 
 	cases := []struct {
@@ -86,12 +85,12 @@ func TestReadRelayResponseSourceMapping(t *testing.T) {
 	lookupCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	knownIP, status, err := s.Lookup(lookupCtx, "known.example.invalid")
-	if err != nil || status != OK || knownIP != [4]byte{198, 0, 0, 1} {
-		t.Fatalf("known Lookup = %v, %d, %v; want 198.0.0.1, OK, nil", knownIP, status, err)
+	if err != nil || status != OK || knownIP != [4]byte{198, 18, 0, 1} {
+		t.Fatalf("known Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", knownIP, status, err)
 	}
 	otherIP, status, err := s.Lookup(lookupCtx, "other.example.invalid")
-	if err != nil || status != OK || otherIP != [4]byte{198, 0, 0, 2} {
-		t.Fatalf("other Lookup = %v, %d, %v; want 198.0.0.2, OK, nil", otherIP, status, err)
+	if err != nil || status != OK || otherIP != [4]byte{198, 18, 0, 2} {
+		t.Fatalf("other Lookup = %v, %d, %v; want 198.18.0.2, OK, nil", otherIP, status, err)
 	}
 
 	_, app := udpProxyDNSNewAssociation(t, s)

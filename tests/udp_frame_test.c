@@ -6328,11 +6328,11 @@ static void test_synthetic_dns_connected_filter(void) {
   size_t flen;
 
   CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
-  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "198.18.0.0/15", 1) == 0);
   pxy_udp_synthetic_dns_refresh();
   CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
   obj = install_covered_endpoint(sv[1]);
-  make_addr(&synth, "224.1.2.3", 4000);
+  make_addr(&synth, "198.19.1.2", 4000);
   make_addr(&real, "127.0.0.1", 4000);
   make_addr(&wrong_port, "127.0.0.1", 4001);
   CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
@@ -6414,7 +6414,7 @@ static void test_synthetic_dns_snapshot_survives_unset(void) {
   size_t flen;
 
   CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
-  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "198.18.0.0/15", 1) == 0);
   pxy_udp_synthetic_dns_refresh();
   CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
   CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
@@ -6422,7 +6422,7 @@ static void test_synthetic_dns_snapshot_survives_unset(void) {
 
   CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
   obj = install_covered_endpoint(sv[1]);
-  make_addr(&synth, "224.4.5.6", 4100);
+  make_addr(&synth, "198.18.4.5", 4100);
   make_addr(&real, "127.0.0.1", 4100);
   CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
   CHECK(obj->peer_synthetic == 1);
@@ -6437,11 +6437,54 @@ static void test_synthetic_dns_snapshot_survives_unset(void) {
   pxy_udp_synthetic_dns_refresh();
 }
 
-/* A nonzero remote_subnet selector is honored: a 225/8 peer is synthetic and
- * accepts a port-only reply, while a 224/8 peer stays a literal peer. */
+/* A non-default CIDR selector is honored: a peer inside 203.0.113.0/24 is
+ * synthetic and accepts a port-only reply, while a peer in the adjacent /24
+ * stays a literal peer. */
 static void test_synthetic_dns_nondefault_subnet(void) {
   int sv[2];
   struct sockaddr_in synth, other_subnet, real;
+  struct pxy_socket *obj;
+  unsigned char frame[64], buf[32];
+  size_t flen;
+
+  CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "203.0.113.0/24", 1) == 0);
+  pxy_udp_synthetic_dns_refresh();
+  CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
+  CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&synth, "203.0.113.42", 4200);
+  make_addr(&other_subnet, "203.0.114.42", 4200);
+  make_addr(&real, "127.0.0.1", 4200);
+
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 1);
+  flen = make_response_frame(frame, &real, "cidr", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 4);
+  CHECK(memcmp(buf, "cidr", 4) == 0);
+
+  CHECK(connect(sv[1], (struct sockaddr *)&other_subnet,
+                sizeof(other_subnet)) == 0);
+  CHECK(obj->peer_synthetic == 0);
+  flen = make_response_frame(frame, &real, "drop-wrong-ip", 13, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &other_subnet, "exact", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 5);
+  CHECK(memcmp(buf, "exact", 5) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  pxy_udp_synthetic_dns_refresh();
+}
+
+/* A legacy single-octet selector is still accepted as N.0.0.0/8. */
+static void test_synthetic_dns_legacy_octet_selector(void) {
+  int sv[2];
+  struct sockaddr_in synth, outside, real;
   struct pxy_socket *obj;
   unsigned char frame[64], buf[32];
   size_t flen;
@@ -6454,26 +6497,19 @@ static void test_synthetic_dns_nondefault_subnet(void) {
 
   CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
   obj = install_covered_endpoint(sv[1]);
-  make_addr(&synth, "225.1.2.3", 4200);
-  make_addr(&other_subnet, "224.1.2.3", 4200);
-  make_addr(&real, "127.0.0.1", 4200);
+  make_addr(&synth, "225.1.2.3", 4300);
+  make_addr(&outside, "198.18.1.2", 4300);
+  make_addr(&real, "127.0.0.1", 4300);
 
   CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
   CHECK(obj->peer_synthetic == 1);
-  flen = make_response_frame(frame, &real, "225", 3, 0, 0);
+  flen = make_response_frame(frame, &real, "legacy", 6, 0, 0);
   send_test_record(sv[0], frame, flen);
-  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 3);
-  CHECK(memcmp(buf, "225", 3) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 6);
+  CHECK(memcmp(buf, "legacy", 6) == 0);
 
-  CHECK(connect(sv[1], (struct sockaddr *)&other_subnet,
-                sizeof(other_subnet)) == 0);
+  CHECK(connect(sv[1], (struct sockaddr *)&outside, sizeof(outside)) == 0);
   CHECK(obj->peer_synthetic == 0);
-  flen = make_response_frame(frame, &real, "drop-wrong-ip", 13, 0, 0);
-  send_test_record(sv[0], frame, flen);
-  flen = make_response_frame(frame, &other_subnet, "exact", 5, 0, 0);
-  send_test_record(sv[0], frame, flen);
-  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 5);
-  CHECK(memcmp(buf, "exact", 5) == 0);
 
   CHECK(close(sv[1]) == 0);
   CHECK(real_close(sv[0]) == 0);
@@ -6618,11 +6654,11 @@ static void test_kernel_synthetic_port_only_filter(void) {
   size_t flen;
 
   CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
-  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "198.18.0.0/15", 1) == 0);
   pxy_udp_synthetic_dns_refresh();
   CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
   obj = install_covered_endpoint(sv[1]);
-  make_addr(&synth, "224.1.2.3", 4000);
+  make_addr(&synth, "198.19.1.2", 4000);
   make_addr(&real, "127.0.0.1", 4000);
   make_addr(&wrong_port, "127.0.0.1", 4001);
   CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
@@ -6924,6 +6960,7 @@ int main(int argc, char **argv) {
   test_synthetic_dns_connected_filter();
   test_synthetic_dns_snapshot_survives_unset();
   test_synthetic_dns_nondefault_subnet();
+  test_synthetic_dns_legacy_octet_selector();
   test_kernel_connected_filter_admission_and_queue();
   test_kernel_synthetic_port_only_filter();
   test_kernel_filter_failure_rollback();

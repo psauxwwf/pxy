@@ -21,8 +21,8 @@ func TestInternalModeEnvironmentConsumed(t *testing.T) {
 		{"unknown completion", "", "invalid", "", "", nil, "invalid internal completion request"},
 		{"generation arguments", "", "zsh", "", "", []string{"curl"}, "invalid internal completion request"},
 		{"broker arguments", "broker.sock", "", "", "", []string{"curl"}, "does not accept arguments"},
-		{"udp selectors combined", "broker.sock", "", "1", "16", []string{"curl"}, "does not accept arguments"},
-		{"udp selectors only", "", "", "1", "16", []string{"--no-such-flag"}, "unknown flag"},
+		{"udp selectors combined", "broker.sock", "", "1", "198.18.0.0/15", []string{"curl"}, "does not accept arguments"},
+		{"udp selectors only", "", "", "1", "198.18.0.0/15", []string{"--no-such-flag"}, "unknown flag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(internalBrokerEnv, tc.broker)

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ chain:
   length: 2
 dns:
   proxy: true
-  remote_subnet: 198
+  remote_subnet: 198.18.0.0/15
 quiet: true
 timeouts:
   connect: 1234ms
@@ -48,7 +49,8 @@ proxies:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Mode != "strict" || !c.ProxyDNS || !c.Quiet || c.RemoteSubnet != 198 ||
+	if c.Mode != "strict" || !c.ProxyDNS || !c.Quiet ||
+		c.RemoteSubnet != netip.MustParsePrefix("198.18.0.0/15") ||
 		c.ConnectTimeout != 1234*time.Millisecond || c.ReadTimeout != 4567*time.Millisecond ||
 		len(c.Proxies) != 4 || c.Proxies[0].Password != "p# : word" {
 		t.Fatalf("unexpected config: %+v", c)
@@ -68,6 +70,66 @@ proxies:
 	}
 }
 
+func TestProxyURLs(t *testing.T) {
+	c, err := Parse(strings.NewReader(`
+proxies:
+  - socks5://user:pass@192.0.2.10:1080
+  - http://192.0.2.20:3128
+  - socks4://user@192.0.2.30:9050
+  - raw://192.0.2.40:9000
+  - "socks5://p%40ss%3Aword:name%20with%20space@192.0.2.50:1081"
+  - type: socks5
+    host: 192.0.2.60
+    port: 1082
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Proxy{
+		{Type: "socks5", Host: "192.0.2.10", Port: 1080, User: "user", Password: "pass"},
+		{Type: "http", Host: "192.0.2.20", Port: 3128},
+		{Type: "socks4", Host: "192.0.2.30", Port: 9050, User: "user"},
+		{Type: "raw", Host: "192.0.2.40", Port: 9000},
+		{Type: "socks5", Host: "192.0.2.50", Port: 1081, User: "p@ss:word", Password: "name with space"},
+		{Type: "socks5", Host: "192.0.2.60", Port: 1082},
+	}
+	if len(c.Proxies) != len(want) {
+		t.Fatalf("got %d proxies, want %d: %+v", len(c.Proxies), len(want), c.Proxies)
+	}
+	for i := range want {
+		if c.Proxies[i] != want[i] {
+			t.Fatalf("proxies[%d] = %+v, want %+v", i, c.Proxies[i], want[i])
+		}
+	}
+}
+
+func TestInvalidProxyURLs(t *testing.T) {
+	for _, proxy := range []string{
+		`"socks5://user:pass@192.0.2.10"`,
+		`"socks5://user:pass@localhost:1080"`,
+		`"socks5://user:pass@192.0.2.10:0"`,
+		`"socks5://user:pass@192.0.2.10:70000"`,
+		`"socks5://user:pass@192.0.2.10:abc"`,
+		`"socks5://user:pass@192.0.2.10:1080/path"`,
+		`"socks5://user:pass@192.0.2.10:1080?q=1"`,
+		`"socks5://user:pass@192.0.2.10:1080#frag"`,
+		`"socks5:user:pass@192.0.2.10:1080"`,
+		`"socks5://:pass@192.0.2.10:1080"`,
+		`"socks5://user:pass@192.0.2.10:1080/"`,
+		`"unknown://192.0.2.10:1080"`,
+		`"192.0.2.10:1080"`,
+		`"socks5://user:pass@192.0.2.10%3A1080"`,
+		`"socks5://user:pa%00ss@192.0.2.10:1080"`,
+		`123`,
+	} {
+		t.Run(proxy, func(t *testing.T) {
+			if _, err := Parse(strings.NewReader("proxies:\n  - " + proxy + "\n")); err == nil {
+				t.Fatal("accepted invalid proxy URL")
+			}
+		})
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	c, err := Parse(strings.NewReader(minimalYAML))
 	if err != nil {
@@ -77,6 +139,79 @@ func TestDefaults(t *testing.T) {
 	if c.Mode != d.Mode || c.ChainLen != d.ChainLen || c.RemoteSubnet != d.RemoteSubnet ||
 		c.ReadTimeout != d.ReadTimeout || c.ConnectTimeout != d.ConnectTimeout || c.ProxyDNS || c.Quiet {
 		t.Fatalf("defaults were not preserved: %+v", c)
+	}
+	if c.RemoteSubnet != netip.MustParsePrefix("198.18.0.0/15") {
+		t.Fatalf("default remote subnet = %v, want 198.18.0.0/15", c.RemoteSubnet)
+	}
+}
+
+func TestRemoteSubnet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"default", "", "198.18.0.0/15"},
+		{"standard CIDR", "dns: {remote_subnet: 198.18.0.0/15}", "198.18.0.0/15"},
+		{"host bits masked", "dns: {remote_subnet: 198.19.255.255/15}", "198.18.0.0/15"},
+		{"custom CIDR", "dns: {remote_subnet: 203.0.113.0/24}", "203.0.113.0/24"},
+		{"legacy octet", "dns: {remote_subnet: 224}", "224.0.0.0/8"},
+		{"legacy octet zero", "dns: {remote_subnet: 0}", "0.0.0.0/8"},
+		{"legacy quoted octet", "dns: {remote_subnet: '224'}", "224.0.0.0/8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Parse(strings.NewReader(tc.yaml + "\n" + minimalYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.RemoteSubnet.String() != tc.want {
+				t.Fatalf("remote subnet = %q, want %q", c.RemoteSubnet, tc.want)
+			}
+		})
+	}
+	legacy, err := Parse(strings.NewReader("dns: {remote_subnet: 224}\n" + minimalYAML))
+	if err != nil || !legacy.IsSyntheticIPv4([4]byte{224, 1, 2, 3}) ||
+		legacy.IsSyntheticIPv4([4]byte{225, 1, 2, 3}) {
+		t.Fatalf("legacy subnet membership: %v, %v", legacy.RemoteSubnet, err)
+	}
+}
+
+func TestDNSOverTCP(t *testing.T) {
+	defaults, err := Parse(strings.NewReader(minimalYAML))
+	if err != nil || defaults.DNSOverTCP {
+		t.Fatalf("default DNS-over-TCP = %t, %v; want false", defaults.DNSOverTCP, err)
+	}
+	c, err := Parse(strings.NewReader("dns: {proxy: true, tcp: true}\n" + minimalYAML))
+	if err != nil || !c.DNSOverTCP || !c.ProxyDNS {
+		t.Fatalf("dns.tcp config = %+v, %v; want proxy and tcp enabled", c, err)
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var brokerConfig Config
+	if err := json.Unmarshal(data, &brokerConfig); err != nil || !brokerConfig.DNSOverTCP {
+		t.Fatalf("DNS-over-TCP lost during broker serialization: %+v, %v", brokerConfig, err)
+	}
+}
+
+func TestRemoteSubnetAfterBrokerSerialization(t *testing.T) {
+	c, err := Parse(strings.NewReader("dns: {remote_subnet: 203.0.113.0/24}\n" + minimalYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var brokerConfig Config
+	if err := json.Unmarshal(data, &brokerConfig); err != nil {
+		t.Fatal(err)
+	}
+	if brokerConfig.RemoteSubnet != c.RemoteSubnet ||
+		!brokerConfig.IsSyntheticIPv4([4]byte{203, 0, 113, 42}) ||
+		brokerConfig.IsSyntheticIPv4([4]byte{203, 0, 114, 42}) {
+		t.Fatalf("remote subnet lost during broker serialization: %v", brokerConfig.RemoteSubnet)
 	}
 }
 
@@ -113,6 +248,9 @@ func TestInvalidFields(t *testing.T) {
 		"unknown: true", "chain: {mode: other}", "chain: {length: 0}",
 		"chain: {length: -1}", "chain: {lenght: 1}", "chain: {mode: [strict]}",
 		"dns: {remote_subnet: 256}", "dns: {remote_subnet: -1}",
+		"dns: {remote_subnet: bad}", "dns: {remote_subnet: 198.18.0.0/33}",
+		"dns: {remote_subnet: '::1/128'}", "dns: {remote_subnet: 198.18.0.0}",
+		"dns: {remote_subnet: [198.18.0.0/15]}",
 		"dns: {proxy: not-a-bool}", "dns: {proxxy: true}",
 		"timeouts: {read: -1s}", "timeouts: {read: 0s}",
 		"timeouts: {connect: 2h}", "timeouts: {connect: 1234}",

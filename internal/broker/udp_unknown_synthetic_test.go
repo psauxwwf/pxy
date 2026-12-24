@@ -36,7 +36,7 @@ func TestDestinationUnknownSyntheticIPv4(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := config.Defaults()
-			c.ProxyDNS, c.RemoteSubnet = tt.proxyDNS, 127
+			c.ProxyDNS, c.RemoteSubnet = tt.proxyDNS, testRemoteSubnet("127.0.0.0/8")
 			c.LocalNets = nil
 			if tt.localnet {
 				c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 0), Mask: net.IPv4(255, 0, 0, 0)}}
@@ -65,7 +65,7 @@ func TestUDPUnknownSyntheticDefaultRejected(t *testing.T) {
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	port := target.LocalAddr().(*net.UDPAddr).Port
 	c := p.config
-	c.ProxyDNS, c.RemoteSubnet = true, 127
+	c.ProxyDNS, c.RemoteSubnet = true, testRemoteSubnet("127.0.0.0/8")
 	c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 0), Mask: net.IPv4(255, 0, 0, 0)}}
 	s := New(c, nil)
 	t.Cleanup(protocolTestStopServer(s))
@@ -116,7 +116,7 @@ func TestUDPUnknownSyntheticDatagramRouting(t *testing.T) {
 			target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 			port := target.LocalAddr().(*net.UDPAddr).Port
 			c := p.config
-			c.ProxyDNS, c.RemoteSubnet, c.Quiet = tt.proxyDNS, 127, tt.quiet
+			c.ProxyDNS, c.RemoteSubnet, c.Quiet = tt.proxyDNS, testRemoteSubnet("127.0.0.0/8"), tt.quiet
 			c.LocalNets = nil
 			if tt.direct {
 				c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 0), Mask: net.IPv4(255, 0, 0, 0)}}

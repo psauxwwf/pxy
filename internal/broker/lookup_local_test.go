@@ -118,15 +118,15 @@ func TestLookupHostsSnapshotRouting(t *testing.T) {
 
 func TestLookupLocalNameSyntheticCollision(t *testing.T) {
 	c := config.Defaults()
-	c.ProxyDNS, c.RemoteSubnet = true, 224
+	c.ProxyDNS = true
 	c.LocalNames = []string{"local.example"}
 	s := New(c, nil)
 	s.hosts = map[string][4]byte{}
 	s.lookupIP = func(context.Context, string, string) ([]net.IP, error) {
-		return []net.IP{net.IPv4(224, 0, 0, 1), net.IPv4(224, 0, 0, 2)}, nil
+		return []net.IP{net.IPv4(198, 18, 0, 1), net.IPv4(198, 18, 0, 2)}, nil
 	}
 	mapped, status, err := s.Lookup(context.Background(), "proxy.example")
-	if err != nil || status != OK || mapped != [4]byte{224, 0, 0, 1} {
+	if err != nil || status != OK || mapped != [4]byte{198, 18, 0, 1} {
 		t.Fatalf("synthetic Lookup = %v, %d, %v", mapped, status, err)
 	}
 	if _, status, err = s.Lookup(context.Background(), "local.example"); err != nil || status != OK {
@@ -136,7 +136,7 @@ func TestLookupLocalNameSyntheticCollision(t *testing.T) {
 	if err != nil || host != "proxy.example" || port != 53 || direct {
 		t.Fatalf("mapped collision destination = %q, %d, %t, %v", host, port, direct, err)
 	}
-	if _, _, direct, err := s.destination([4]byte{224, 0, 0, 2}, 53); err == nil || direct {
+	if _, _, direct, err := s.destination([4]byte{198, 18, 0, 2}, 53); err == nil || direct {
 		t.Fatalf("unmapped synthetic collision: direct = %t, error = %v", direct, err)
 	}
 }

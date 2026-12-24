@@ -59,7 +59,6 @@ func TestUDPProxyKnownHostnameDomain(t *testing.T) {
 	p := udpTestStartRelayProxy(t)
 	c := p.config
 	c.ProxyDNS = true
-	c.RemoteSubnet = 198
 	c.LocalNames = nil
 	c.LocalNets = nil
 	s := New(c, nil)
@@ -69,8 +68,8 @@ func TestUDPProxyKnownHostnameDomain(t *testing.T) {
 	lookupCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	ip, status, err := s.Lookup(lookupCtx, "PrOxY.ExAmPlE.InVaLiD.")
-	if err != nil || status != OK || ip != [4]byte{198, 0, 0, 1} {
-		t.Fatalf("Lookup = %v, %d, %v; want 198.0.0.1, OK, nil", ip, status, err)
+	if err != nil || status != OK || ip != [4]byte{198, 18, 0, 1} {
+		t.Fatalf("Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", ip, status, err)
 	}
 	host, gotPort, direct, err := s.destination(ip, port)
 	if err != nil || host != hostname || gotPort != port || direct {

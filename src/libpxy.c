@@ -2695,33 +2695,105 @@ static int pxy_udp_detach_kernel_filter(int fd) {
  * library loads rather than on every connect(). Applications may clear or
  * unset their environment before connecting, so re-reading getenv() later
  * would lose the classification. Missing or invalid selectors keep the exact
- * IPv4+port filter. The parsed state is a single atomic int: -2 until the
- * constructor (or lazy fallback) runs, -1 when disabled/invalid, otherwise the
- * enabled synthetic /8 prefix (0..255). Storing one value keeps reads lock-free,
- * thread-safe and fork-safe. */
-#define PXY_SYNTHETIC_DNS_UNINITIALIZED (-2)
-static _Atomic int pxy_synthetic_dns_state =
+ * IPv4+port filter. The parsed state is a single atomic 64-bit value:
+ * UINT64_MAX until the constructor (or lazy fallback) runs, 0 when
+ * disabled/invalid, otherwise a valid bit, the masked network address and the
+ * IPv4 prefix length. Storing one value keeps reads lock-free, thread-safe and
+ * fork-safe. */
+#define PXY_SYNTHETIC_DNS_UNINITIALIZED UINT64_MAX
+#define PXY_SYNTHETIC_DNS_VALID (UINT64_C(1) << 63)
+static _Atomic uint64_t pxy_synthetic_dns_state =
     ATOMIC_VAR_INIT(PXY_SYNTHETIC_DNS_UNINITIALIZED);
 
-static int pxy_udp_parse_synthetic_dns(void) {
+static uint32_t pxy_udp_ipv4_mask(unsigned int bits) {
+  if (bits == 0)
+    return 0;
+  if (bits >= 32)
+    return 0xffffffffu;
+  return (uint32_t)(0xffffffffu << (32u - bits));
+}
+
+static uint64_t pxy_udp_synthetic_dns_encode(uint32_t network,
+                                             unsigned int bits) {
+  return PXY_SYNTHETIC_DNS_VALID |
+         ((uint64_t)(network & pxy_udp_ipv4_mask(bits)) << 8) | (uint64_t)bits;
+}
+
+static int pxy_udp_parse_ipv4(const char *s, size_t len, uint32_t *out) {
+  uint32_t value = 0;
+  size_t pos = 0;
+  for (int octet = 0; octet < 4; octet++) {
+    if (octet > 0) {
+      if (pos >= len || s[pos] != '.')
+        return 0;
+      pos++;
+    }
+    unsigned int part = 0;
+    int digits = 0;
+    while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+      if (++digits > 3)
+        return 0;
+      part = part * 10u + (unsigned int)(s[pos] - '0');
+      if (part > 255u)
+        return 0;
+      pos++;
+    }
+    if (digits == 0)
+      return 0;
+    value = (value << 8) | part;
+  }
+  if (pos != len)
+    return 0;
+  *out = value;
+  return 1;
+}
+
+static uint64_t pxy_udp_parse_synthetic_dns(void) {
   const char *proxy = getenv("PXY_INTERNAL_PROXY_DNS");
   const char *subnet = getenv("PXY_INTERNAL_REMOTE_SUBNET");
-  unsigned int value = 224;
+  uint32_t network = (198u << 24) | (18u << 16);
+  unsigned int bits = 15;
   if (!proxy || proxy[0] != '1' || proxy[1] != '\0')
-    return -1;
+    return 0;
   if (subnet && subnet[0] != '\0') {
-    unsigned int n = 0;
-    int digits = 0;
-    for (const char *p = subnet; *p; p++) {
-      if (*p < '0' || *p > '9' || ++digits > 3)
-        return -1;
-      n = n * 10u + (unsigned int)(*p - '0');
+    const char *slash = strchr(subnet, '/');
+    if (slash) {
+      size_t addr_len = (size_t)(slash - subnet);
+      uint32_t parsed = 0;
+      const char *p = slash + 1;
+      unsigned int prefix = 0;
+      int digits = 0;
+      if (!pxy_udp_parse_ipv4(subnet, addr_len, &parsed))
+        return 0;
+      while (*p) {
+        if (*p < '0' || *p > '9' || ++digits > 2)
+          return 0;
+        prefix = prefix * 10u + (unsigned int)(*p - '0');
+        if (prefix > 32u)
+          return 0;
+        p++;
+      }
+      if (digits == 0)
+        return 0;
+      network = parsed;
+      bits = prefix;
+    } else {
+      unsigned int value = 0;
+      int digits = 0;
+      for (const char *p = subnet; *p; p++) {
+        if (*p < '0' || *p > '9' || ++digits > 3)
+          return 0;
+        value = value * 10u + (unsigned int)(*p - '0');
+        if (value > 255u)
+          return 0;
+      }
+      if (digits == 0)
+        return 0;
+      network = value << 24;
+      bits = 8;
     }
-    if (n > 255)
-      return -1;
-    value = n;
   }
-  return (int)value;
+  return pxy_udp_synthetic_dns_encode(network, bits);
 }
 
 /* Refresh the snapshot from the internal environment selectors. The library
@@ -2739,16 +2811,20 @@ __attribute__((constructor)) static void pxy_udp_synthetic_dns_init(void) {
 #endif
 
 static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
-  int state =
+  uint64_t state =
       atomic_load_explicit(&pxy_synthetic_dns_state, memory_order_acquire);
   if (state == PXY_SYNTHETIC_DNS_UNINITIALIZED) {
     /* Fallback when no constructor ran (e.g. unusual loader environments). */
     pxy_udp_synthetic_dns_refresh();
     state = atomic_load_explicit(&pxy_synthetic_dns_state, memory_order_acquire);
   }
-  if (state < 0)
+  if ((state & PXY_SYNTHETIC_DNS_VALID) == 0)
     return 0;
-  return (ntohl(peer->sin_addr.s_addr) >> 24) == (unsigned int)state;
+  uint32_t network = (uint32_t)((state >> 8) & 0xffffffffu);
+  unsigned int bits = (unsigned int)(state & 0xffu);
+  uint32_t mask = pxy_udp_ipv4_mask(bits);
+  uint32_t addr = ntohl(peer->sin_addr.s_addr);
+  return (addr & mask) == (network & mask);
 }
 
 /* Local connect() state transition for an early-activated covered UDP socket
