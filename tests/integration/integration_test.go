@@ -1828,8 +1828,11 @@ func TestUDPBindAutomatic(t *testing.T) {
 
 func TestUDPBindOnly(t *testing.T) {
 	// Stage 2.6 negative: a bind-only socket reserves its local port but
-	// creates no relay and sends no UDP ASSOCIATE; its bounded receive
-	// times out client-side instead of delivering or blocking forever.
+	// creates no relay and sends no UDP ASSOCIATE. A raw-syscall peer in
+	// the client sends a datagram toward the bound endpoint (the required
+	// negative shape from design 2.6): the kernel delivers it to the
+	// hidden reservation socket, the bounded receive still times out, and
+	// the association observes zero SOCKS5 activity.
 	p := mockProxy(t, "socks5", "", "", "", false)
 	if out, err := invoke(t, proxyUDPConf(p), "udp-bind-only", "127.0.0.1", "1"); err != nil {
 		t.Fatalf("UDP bind-only client: %v\n%s", err, out)

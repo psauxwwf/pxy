@@ -1342,8 +1342,11 @@ static void udp_bind_auto(const char *host, const char *port) {
 }
 
 /* A bind-only socket (2.6): the local reservation succeeds but no relay or
- * UDP ASSOCIATE exists, so nothing can ever arrive; a receive bounded by
- * SO_RCVTIMEO times out EAGAIN instead of blocking forever. */
+ * UDP ASSOCIATE exists. A raw-syscall peer (not intercepted, like any direct
+ * syscall) sends a datagram toward the bound endpoint — the design 2.6
+ * required negative shape — and the kernel hands it to the hidden
+ * reservation socket, never to the Unix endpoint or a relay: the bounded
+ * receive still times out and the Go test observes zero SOCKS5 requests. */
 static void udp_bind_only(void) {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	CHECK(fd >= 0);
@@ -1359,6 +1362,18 @@ static void udp_bind_only(void) {
 	CHECK(getsockname(fd, (struct sockaddr *)&got, &len) == 0);
 	CHECK(got.sin_family == AF_INET && got.sin_port != 0 &&
 	      got.sin_addr.s_addr == local.sin_addr.s_addr);
+
+	/* Same-host peer toward the bound endpoint via raw syscalls: the
+	 * datagram demonstrably reaches the kernel-delivered bound port,
+	 * where only the hidden reservation socket can receive it. The recv
+	 * below must still time out and the Go test must observe zero SOCKS5
+	 * requests; a covered peer socket would create its own association,
+	 * so this one bypasses the shim like an external sender would. */
+	int peer = (int)syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+	CHECK(peer >= 0);
+	CHECK(syscall(SYS_sendto, peer, "bind-only-probe", 15, 0,
+		      (struct sockaddr *)&got, sizeof(got)) == 15);
+	CHECK(syscall(SYS_close, peer) == 0);
 
 	CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
 	errno = 0;
