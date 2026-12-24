@@ -494,7 +494,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
 
 ### 15. Интеграционный стенд и клиент
 
-- [ ] 15.1. В `tests/integration/integration_test.go` добавить UDP echo на
+- [x] 15.1. В `tests/integration/integration_test.go` добавить UDP echo на
   loopback с управляемым завершением и записью полученных сообщений.
 - [ ] 15.2. Расширить mock SOCKS5 обработкой TCP `UDP ASSOCIATE`, выбором
   UDP relay и корректным завершением relay при закрытии control.

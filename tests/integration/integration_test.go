@@ -705,9 +705,29 @@ func TestUDPSockopts(t *testing.T) {
 	}
 }
 
+// udpRecord is one datagram a loopback echo server received: its payload and
+// the source address it arrived from.
+type udpRecord struct {
+	from    *net.UDPAddr
+	payload []byte
+}
+
+// udpEchoServer is a loopback UDP echo server with managed shutdown and
+// recording: every received datagram is recorded with its source address for
+// assertions, Close stops the server and waits for the read goroutine to exit,
+// and any number of Close calls (including the registered t.Cleanup one after
+// an explicit close) are harmless.
 type udpEchoServer struct {
-	port     string
-	received chan string
+	port string
+	conn *net.UDPConn
+
+	closeOnce sync.Once
+	done      chan struct{} // closed when the read goroutine has exited
+
+	mu      sync.Mutex
+	recs    []udpRecord // every datagram received so far
+	next    int         // prefix of records consumed by waitUDPPayloads
+	changed chan struct{}
 }
 
 func localUDPEcho(t *testing.T) *udpEchoServer {
@@ -717,24 +737,85 @@ func localUDPEcho(t *testing.T) *udpEchoServer {
 		t.Fatal(err)
 	}
 	s := &udpEchoServer{
-		port:     strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port),
-		received: make(chan string, 64),
+		port:    strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port),
+		conn:    conn,
+		done:    make(chan struct{}),
+		changed: make(chan struct{}, 1),
 	}
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, addr, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			s.received <- string(buf[:n])
-			_, _ = conn.WriteToUDP(buf[:n], addr)
-		}
-	}()
-	t.Cleanup(func() { conn.Close() })
+	go s.serve()
+	t.Cleanup(s.Close)
 	return s
 }
 
+// serve echoes every datagram back to its sender and records it, until Close
+// closes the socket: the pending ReadFromUDP then fails and the goroutine
+// exits even when no datagram ever arrived.
+func (s *udpEchoServer) serve() {
+	defer close(s.done)
+	buf := make([]byte, 65536)
+	for {
+		n, addr, err := s.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		s.record(addr, buf[:n])
+		_, _ = s.conn.WriteToUDP(buf[:n], addr)
+	}
+}
+
+// record stores one received datagram and wakes any waiter. Recording never
+// blocks the read loop: the store is a mutex-protected slice, so a full or
+// unconsumed buffer cannot stall echoing, and the wake-up is a non-blocking
+// send on a one-slot channel.
+func (s *udpEchoServer) record(from *net.UDPAddr, payload []byte) {
+	rec := udpRecord{from: from, payload: append([]byte(nil), payload...)}
+	s.mu.Lock()
+	s.recs = append(s.recs, rec)
+	s.mu.Unlock()
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
+}
+
+// Close stops the echo server and waits for its read goroutine, so nothing
+// outlives the test. Repeated calls are no-ops after the first.
+func (s *udpEchoServer) Close() {
+	s.closeOnce.Do(func() { _ = s.conn.Close() })
+	<-s.done
+}
+
+// records returns a snapshot of every datagram recorded so far.
+func (s *udpEchoServer) records() []udpRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.recs)
+}
+
+// waitUDPRecords waits until the server has recorded at least n datagrams or
+// a timeout elapses, then returns the snapshot. Waiters must not run
+// concurrently on one server.
+func waitUDPRecords(t *testing.T, s *udpEchoServer, n int) []udpRecord {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		records := s.records()
+		if len(records) >= n {
+			return records
+		}
+		select {
+		case <-s.changed:
+		case <-timer.C:
+			t.Fatalf("local UDP echo timed out; got %d of %d datagrams", len(records), n)
+		}
+	}
+}
+
+// waitUDPPayloads waits until the server has received one datagram for each
+// wanted payload, in any order. Payloads consumed by one call are not matched
+// again by a later call on the same server, but every datagram stays available
+// in records for assertions.
 func waitUDPPayloads(t *testing.T, s *udpEchoServer, want []string) {
 	t.Helper()
 	remaining := make(map[string]int)
@@ -744,18 +825,58 @@ func waitUDPPayloads(t *testing.T, s *udpEchoServer, want []string) {
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	for len(remaining) > 0 {
-		select {
-		case got := <-s.received:
+		s.mu.Lock()
+		for s.next < len(s.recs) && len(remaining) > 0 {
+			got := string(s.recs[s.next].payload)
+			s.next++
 			if remaining[got] > 0 {
 				remaining[got]--
 				if remaining[got] == 0 {
 					delete(remaining, got)
 				}
 			}
+		}
+		s.mu.Unlock()
+		if len(remaining) == 0 {
+			return
+		}
+		select {
+		case <-s.changed:
 		case <-timer.C:
 			t.Fatalf("local UDP echo timed out; missing payloads: %v", remaining)
 		}
 	}
+}
+
+func TestUDPEchoShutdown(t *testing.T) {
+	// Stage 15.1: the recording echo's shutdown is managed. A datagram sent
+	// straight at the loopback socket is recorded with its source, an
+	// explicit Close waits for the read goroutine and keeps the records
+	// readable afterwards, a second Close (like the registered t.Cleanup
+	// one) is a no-op, and an idle server — no datagram ever arriving —
+	// still shuts down promptly instead of leaking the read goroutine.
+	echo := localUDPEcho(t)
+	conn, err := net.Dial("udp", "127.0.0.1:"+echo.port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("shutdown-probe")); err != nil {
+		t.Fatal(err)
+	}
+	records := waitUDPRecords(t, echo, 1)
+	if string(records[0].payload) != "shutdown-probe" ||
+		records[0].from == nil || !records[0].from.IP.IsLoopback() {
+		t.Fatalf("unexpected record: %+v", records[0])
+	}
+	echo.Close()
+	echo.Close()
+	if got := echo.records(); len(got) != 1 || string(got[0].payload) != "shutdown-probe" {
+		t.Fatalf("records after close: %+v", got)
+	}
+	idle := localUDPEcho(t)
+	idle.Close()
+	idle.Close()
 }
 
 func TestUDPSendAndSendto(t *testing.T) {
@@ -830,6 +951,27 @@ func TestUDPRecvAndRecvfrom(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "OK") {
 		t.Fatalf("UDP recv client did not complete: %s", out)
+	}
+	// The datagram path is proven on the echo side too: the recording echo
+	// retained every payload the client sent, in send order (the client
+	// blocks on each echo reply before the next send), each from a loopback
+	// relay port.
+	want := []string{
+		"full-addr", "null-both", "null-addr", "null-len", "short-buffer",
+		"abcdefghij", "", "peekme", "unconn-recv", "connected-recv",
+		"connected-from", "",
+	}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
 	}
 }
 
