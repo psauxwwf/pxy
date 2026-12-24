@@ -1597,6 +1597,37 @@ static void udp_msg_ops(const char *host, const char *port) {
 	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
 	CHECK(rm.msg_flags == 0);
 
+	/* MSG_PEEK via recvmsg returns the datagram and its source without
+	 * consuming it; the next receive returns the same data (11.7). */
+	struct iovec peek_iov = {"peek-msg", 8};
+	memset(&m, 0, sizeof(m));
+	m.msg_name = &echo;
+	m.msg_namelen = sizeof(echo);
+	m.msg_iov = &peek_iov;
+	m.msg_iovlen = 1;
+	CHECK(sendmsg(unconn, &m, 0) == 8);
+	memset(buf, 0, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	rm.msg_flags = 0x1234;
+	n = recvmsg(unconn, &rm, MSG_PEEK);
+	CHECK(n == 8 && memcmp(buf, "peek-msg", 8) == 0);
+	CHECK(rm.msg_flags == 0);
+	CHECK(rm.msg_namelen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_port == echo.sin_port);
+	memset(buf, 0, sizeof(buf));
+	memset(&rm, 0, sizeof(rm));
+	rm.msg_name = &src;
+	rm.msg_namelen = sizeof(src);
+	rm.msg_iov = &rio1;
+	rm.msg_iovlen = 1;
+	n = recvmsg(unconn, &rm, 0);
+	CHECK(n == 8 && memcmp(buf, "peek-msg", 8) == 0);
+	CHECK(src.sin_port == echo.sin_port);
+
 	/* msg_name NULL leaves msg_namelen untouched; a short name buffer
 	 * copies only its capacity and still reports sizeof(struct sockaddr_in). */
 	struct iovec noname_iov = {"noname", 6};

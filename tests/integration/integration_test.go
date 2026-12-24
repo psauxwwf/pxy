@@ -1943,6 +1943,86 @@ func TestUDPSendmsgAndRecvmsg(t *testing.T) {
 	waitUDPPayloads(t, alt, []string{"sendmsg-override"})
 }
 
+func TestUDPProxyRelaySendmsgRecvmsg(t *testing.T) {
+	// Stage 15.7: the udp-msg mode drives covered sendmsg/recvmsg across the
+	// full UDP ASSOCIATE relay: multi-iovec gather with empty elements into
+	// one datagram, scatter receives reporting the relay-mapped source and
+	// its namelen, short-buffer and MSG_TRUNC receives, MSG_DONTWAIT EAGAIN
+	// on the drained socket, MSG_PEEK leaving the frame queued, empty
+	// datagrams from all-empty and zero iovecs, and a connected socket whose
+	// msg_name override reaches the alternate echo while the committed peer
+	// stays the primary. The mock observes one association per socket and
+	// every relayed datagram, and the echo records the payloads in send
+	// order.
+	echo := localUDPEcho(t)
+	alt := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-msg", "127.0.0.1", echo.port,
+		"PXY_TEST_UDP_ALT=127.0.0.1:"+alt.port); err != nil {
+		t.Fatalf("UDP sendmsg/recvmsg relay client: %v\n%s", err, out)
+	}
+	want := []string{
+		"gather-msg", "abcdefghij", "abcdefghij", "", "", "peek-msg",
+		"noname", "shortname", "conn-default", "still-primary",
+	}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	waitUDPPayloads(t, alt, []string{"sendmsg-override"})
+	// One association per covered socket: the mock observed both UDP
+	// ASSOCIATE requests and every relayed datagram. The client blocks on
+	// every echo reply before its next send and finishes the unconnected
+	// socket before connecting the second one, so the relayed payloads keep
+	// the send order toward each destination.
+	requests := p.waitSocks5Requests(t, 2)
+	if len(requests) != 2 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 2 associations", len(requests))
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+			t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+		}
+	}
+	datagrams := p.waitRelayDatagrams(t, 2*(len(want)+1))
+	echoOut, echoIn := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	altOut, altIn := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", alt.port))
+	if len(echoOut) != len(want) || len(echoIn) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the echo, want %d each",
+			len(echoOut), len(echoIn), len(want))
+	}
+	if len(altOut) != 1 || len(altIn) != 1 {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the alternate echo, want 1 each",
+			len(altOut), len(altIn))
+	}
+	for i, rec := range echoOut {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	for i, rec := range echoIn {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	if string(altOut[0].payload) != "sendmsg-override" || string(altIn[0].payload) != "sendmsg-override" {
+		t.Fatalf("relay exchanged %q/%q with the alternate echo, want sendmsg-override",
+			altOut[0].payload, altIn[0].payload)
+	}
+	p.waitRelays(t, 0)
+}
+
 func TestUDPReadWriteReadvWritev(t *testing.T) {
 	echo := localUDPEcho(t)
 	conf := "localnet: [{network: 127.0.0.1/32}]\n" +
