@@ -765,6 +765,14 @@ func TestSOCKS5UDPDatagramIPv4(t *testing.T) {
 			payload:  []byte("hello"),
 		},
 		{
+			name:     "loopback-port-443-abc-payload",
+			host:     "127.0.0.1",
+			port:     443,
+			wantAddr: [4]byte{127, 0, 0, 1},
+			wantPort: [2]byte{0x01, 0xbb},
+			payload:  []byte("abc"),
+		},
+		{
 			name:     "broadcast-address-port-0x1234-zero-bytes-payload",
 			host:     "255.255.255.255",
 			port:     0x1234,
@@ -1542,6 +1550,113 @@ func TestParseSOCKS5UDPCorruptedAndTruncated(t *testing.T) {
 			if ok || host != "" || port != 0 || payload != nil {
 				t.Fatalf("parseSOCKS5UDP(%x) = %q, %d, %v, %v; want zero values, false",
 					tc.wire, host, port, payload, ok)
+			}
+		})
+	}
+}
+
+// TestSOCKS5UDPDatagramRoundTrip ties both codec directions together: the
+// datagram produced by socks5UDPDatagram() for every supported address type
+// and payload size class decodes through parseSOCKS5UDP() back to the same
+// host, port and payload. Maximum-payload cases sit exactly at the 65507-byte
+// wire limit per address type (Stage 9.3) and must round-trip unchanged.
+func TestSOCKS5UDPDatagramRoundTrip(t *testing.T) {
+	longName := strings.Repeat("r", 255)
+	cases := []struct {
+		name        string
+		host        string
+		port        int
+		payload     []byte
+		wantWireLen int
+	}{
+		{
+			name:        "ipv4-empty-nil",
+			host:        "192.0.2.10",
+			port:        53,
+			payload:     nil,
+			wantWireLen: 10,
+		},
+		{
+			name:        "ipv4-empty-non-nil",
+			host:        "127.0.0.1",
+			port:        443,
+			payload:     []byte{},
+			wantWireLen: 10,
+		},
+		{
+			name:        "ipv4-ascii-payload",
+			host:        "127.0.0.1",
+			port:        443,
+			payload:     []byte("abc"),
+			wantWireLen: 13,
+		},
+		{
+			name:        "ipv4-binary-max-port",
+			host:        "10.20.30.40",
+			port:        65535,
+			payload:     []byte{0, 0xff, 0x80, 0, 1},
+			wantWireLen: 15,
+		},
+		{
+			name:        "ipv4-max-payload",
+			host:        "203.0.113.7",
+			port:        0x1234,
+			payload:     udpLimitPayload(udpMaxPayload - 10),
+			wantWireLen: udpMaxPayload,
+		},
+		{
+			name:        "domain-empty-nil",
+			host:        "example.invalid",
+			port:        53,
+			payload:     nil,
+			wantWireLen: 7 + len("example.invalid"),
+		},
+		{
+			name:        "domain-utf8",
+			host:        "münchen.example",
+			port:        0x0102,
+			payload:     []byte("x"),
+			wantWireLen: 7 + len("münchen.example") + 1,
+		},
+		{
+			name:        "domain-min-name-max-payload",
+			host:        "a",
+			port:        5353,
+			payload:     udpLimitPayload(udpMaxPayload - (7 + 1)),
+			wantWireLen: udpMaxPayload,
+		},
+		{
+			name:        "domain-max-name-max-payload",
+			host:        longName,
+			port:        65535,
+			payload:     udpLimitPayload(udpMaxPayload - (7 + 255)),
+			wantWireLen: udpMaxPayload,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payloadBefore := append([]byte(nil), tc.payload...)
+			if tc.wantWireLen > udpMaxPayload {
+				t.Fatalf("test wire length = %d, exceeds %d", tc.wantWireLen, udpMaxPayload)
+			}
+
+			wire := socks5UDPDatagram(tc.host, tc.port, tc.payload)
+			if len(wire) != tc.wantWireLen {
+				t.Fatalf("datagram length = %d, want %d", len(wire), tc.wantWireLen)
+			}
+
+			gotHost, gotPort, gotPayload, ok := parseSOCKS5UDP(wire)
+			if !ok {
+				t.Fatalf("parseSOCKS5UDP rejected the %d-byte encoded datagram", len(wire))
+			}
+			if gotHost != tc.host || gotPort != tc.port {
+				t.Fatalf("round trip = %q:%d, want %q:%d", gotHost, gotPort, tc.host, tc.port)
+			}
+			if !bytes.Equal(gotPayload, tc.payload) {
+				t.Fatalf("round trip payload = %d bytes, want %d bytes equal to the input", len(gotPayload), len(tc.payload))
+			}
+			if !bytes.Equal(tc.payload, payloadBefore) {
+				t.Fatalf("input payload mutated: got %d bytes, want %d", len(tc.payload), len(payloadBefore))
 			}
 		})
 	}

@@ -481,7 +481,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
   порт, неизвестный `ATYP` и усечённый адрес relay.
 - [x] 14.3. Проверить `0.0.0.0`, hostname и IPv6 relay в соответствии с
   принятым контрактом, а также timeout и отмену context.
-- [ ] 14.4. Создать `internal/broker/udp_test.go` и table-driven тесты
+- [x] 14.4. Создать `internal/broker/udp_test.go` и table-driven тесты
   кодирования и разбора IPv4, hostname, пустого и предельного payload.
 - [ ] 14.5. Проверить ошибки parser: короткий заголовок, неверные reserved,
   `FRAG`, `ATYP`, длину hostname и отсутствующий порт.
