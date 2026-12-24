@@ -60,14 +60,13 @@ task e2e                             # full e2e: local rules + TCP/HTTPS + DNS +
 task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
-`task package` and `task release` create an archive with a top-level `pxy/`
-directory containing `/usr/local/bin/pxy`. Extract it into `/` with
-`--strip-components=1`, then run `pxy setup` once to select and install the
-matching embedded shim:
+`task package` and `task release` create an archive containing the `pxy` binary
+and the commented example `pxy.yaml` at its root. Extract and install the binary,
+then run `pxy setup` once to select and install the matching embedded shim:
 
 ```sh
-sudo tar -xzf bin/pxy_linux_amd64.tar.gz -C / --strip-components=1 \
-  --no-same-owner --no-overwrite-dir
+tar -xzf bin/pxy_linux_amd64.tar.gz
+sudo install -m 755 pxy /usr/local/bin/pxy
 sudo pxy setup
 ```
 
