@@ -194,6 +194,12 @@ type proxy struct {
 	failedAuths []bool
 	drop        chan struct{}
 	dropOnce    sync.Once
+
+	// backend is the stand-in for destinations the mock cannot resolve. The
+	// TCP path dials it for every `.invalid` CONNECT target; the UDP relay
+	// (Stage 16.1) forwards `.invalid` domain datagrams to it as a UDP
+	// address. Empty disables the convention.
+	backend string
 }
 
 // The Stage 15.4 mock failure modes. They only affect the SOCKS5 kind; every
@@ -233,7 +239,9 @@ type socks5Request struct {
 // datagram was forwarded or where an inbound reply came from, its
 // decapsulated payload and the direction. Outbound datagrams travel from the
 // client toward the destination, inbound ones are destination replies
-// encapsulated back to the client.
+// encapsulated back to the client. For domain destinations (Stage 16.1) the
+// recorded address keeps the observed hostname instead of the backend address
+// the datagram was actually forwarded to.
 type relayDatagram struct {
 	relay    int
 	outbound bool
@@ -427,7 +435,7 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 // mode only affects the socks5 kind and is independent of reject.
 func mockProxyMode(t *testing.T, kind, backend, user, password string, reject bool, mode string) *proxy {
 	t.Helper()
-	p := &proxy{mode: mode}
+	p := &proxy{mode: mode, backend: backend}
 	if mode == mockFailDrop {
 		p.drop = make(chan struct{})
 	}
@@ -664,14 +672,19 @@ func (p *proxy) udpAssociate(c net.Conn, refuse bool) {
 // serveUDPRelay exchanges datagrams for one UDP ASSOCIATE until the relay
 // socket is closed by the control-connection teardown. Datagrams from the
 // client endpoint, learned from the first datagram like an RFC 1928 server,
-// are decapsulated and forwarded to their IPv4 destination from the relay
-// socket; datagrams from any other endpoint are destination replies and are
+// are decapsulated and forwarded to their destination from the relay socket;
+// datagrams from any other endpoint are destination replies and are
 // encapsulated back to the client from the same relay socket, so their source
-// matches the endpoint the client was told to use. Every forwarded datagram
-// and every encapsulated reply is recorded in the observation store with the
-// relay port, the inner peer address and the payload (Stage 15.3). In
-// mockFailDrop mode control is the association's TCP control connection and
-// the first forwarded datagram triggers its abrupt close (Stage 15.4).
+// matches the endpoint the client was told to use. IPv4 destinations are
+// forwarded to their literal address; domain destinations (Stage 16.1, the
+// broker preserves the application's hostname under dns.proxy: true) are
+// forwarded only through the `.invalid` backend convention, because the mock
+// never resolves domain names. Every forwarded datagram and every encapsulated
+// reply is recorded in the observation store with the relay port, the inner
+// peer address (the hostname itself for domain destinations) and the payload
+// (Stage 15.3). In mockFailDrop mode control is the association's TCP control
+// connection and the first forwarded datagram triggers its abrupt close
+// (Stage 15.4).
 func (p *proxy) serveUDPRelay(relay *net.UDPConn, control net.Conn) {
 	defer p.relays.Done()
 	defer p.openRelay.Add(-1)
@@ -692,8 +705,17 @@ func (p *proxy) serveUDPRelay(relay *net.UDPConn, control net.Conn) {
 			p.udpRelayReply(relay, port, client, src, buf[:n])
 			continue
 		}
-		dst, payload, ok := udpRelayRequest(buf[:n])
-		if !ok {
+		var dst *net.UDPAddr // forwarding address
+		var observed string  // inner destination as recorded
+		var payload []byte
+		if addr, data, ok := udpRelayRequest(buf[:n]); ok {
+			dst, payload, observed = addr, data, addr.String()
+		} else if domain, dport, data, ok := udpRelayDomain(buf[:n]); ok {
+			if dst = p.udpBackendAddr(domain); dst == nil {
+				continue // the mock never resolves names outside the convention
+			}
+			payload, observed = data, net.JoinHostPort(domain, strconv.Itoa(dport))
+		} else {
 			continue // malformed datagram: dropped, the relay stays up
 		}
 		if _, err := relay.WriteToUDP(payload, dst); err != nil {
@@ -705,7 +727,7 @@ func (p *proxy) serveUDPRelay(relay *net.UDPConn, control net.Conn) {
 		p.datagrams = append(p.datagrams, relayDatagram{
 			relay:    port,
 			outbound: true,
-			dst:      dst.String(),
+			dst:      observed,
 			payload:  append([]byte(nil), payload...),
 		})
 		p.mu.Unlock()
@@ -727,14 +749,48 @@ func (p *proxy) serveUDPRelay(relay *net.UDPConn, control net.Conn) {
 }
 
 // udpRelayRequest parses the RFC 1928 UDP request header of a client datagram
-// (Stage 9): RSV and FRAG must be zero and only IPv4 destinations are relayed,
-// because the mock never resolves domain names. It returns the destination and
-// the unchanged payload.
+// (Stage 9): RSV and FRAG must be zero and only IPv4 destinations are relayed
+// by this parser, because the mock never resolves domain names. It returns the
+// destination and the unchanged payload.
 func udpRelayRequest(b []byte) (*net.UDPAddr, []byte, bool) {
 	if len(b) < 10 || b[0] != 0 || b[1] != 0 || b[2] != 0 || b[3] != 1 {
 		return nil, nil, false
 	}
 	return &net.UDPAddr{IP: net.IP(b[4:8]), Port: int(binary.BigEndian.Uint16(b[8:10]))}, b[10:], true
+}
+
+// udpRelayDomain parses the ATYP=3 (domain) variant of the RFC 1928 UDP
+// request header (Stage 9): RSV and FRAG must be zero and the name must be
+// non-empty. It returns the bare hostname, its port and the unchanged
+// payload. The relay observes the hostname the broker preserved (Stage 16.1)
+// but never resolves it: forwarding goes through udpBackendAddr.
+func udpRelayDomain(b []byte) (domain string, port int, payload []byte, ok bool) {
+	if len(b) < 8 || b[0] != 0 || b[1] != 0 || b[2] != 0 || b[3] != 3 {
+		return "", 0, nil, false
+	}
+	length := int(b[4])
+	if length == 0 || len(b) < 7+length {
+		return "", 0, nil, false
+	}
+	return string(b[5 : 5+length]),
+		int(binary.BigEndian.Uint16(b[5+length : 7+length])), b[7+length:], true
+}
+
+// udpBackendAddr maps a relayed domain destination to the mock's backend UDP
+// address when the name follows the `.invalid` convention — the UDP
+// counterpart of the TCP rule that dials the backend for `.invalid` targets.
+// Like the TCP path, the mock never resolves names; it substitutes its
+// backend for names the convention covers and drops every other name. It
+// returns nil when the backend is not a usable UDP address.
+func (p *proxy) udpBackendAddr(domain string) *net.UDPAddr {
+	if p.backend == "" || !strings.HasSuffix(domain, ".invalid") {
+		return nil
+	}
+	addr, err := net.ResolveUDPAddr("udp4", p.backend)
+	if err != nil {
+		return nil
+	}
+	return addr
 }
 
 // udpRelayReply encapsulates one destination reply as a SOCKS5 UDP datagram
@@ -1513,6 +1569,82 @@ func TestUDPProxyRelayConnected(t *testing.T) {
 	for i, rec := range inbound {
 		if string(rec.payload) != want[i] {
 			t.Fatalf("relay returned reply %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayHostname(t *testing.T) {
+	// Stage 16.1: with dns.proxy: true a UDP datagram addressed to a
+	// hostname crosses the relay with the original hostname as its inner
+	// destination, not the synthetic IPv4 the broker's resolver handed to
+	// the application. UDP sends carry IPv4 addresses only, so the client
+	// first resolves echo.invalid through the intercepted getaddrinfo (the
+	// client asserts the answer is a synthetic 224/4 address), sends to
+	// that synthetic address, and the broker reverse-maps it into a
+	// domain-ATYP relay datagram. The mock never resolves names: it records
+	// the observed hostname and forwards `.invalid` names to its UDP echo
+	// backend, whose reply is encapsulated with the real source back to the
+	// client (9.7).
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "127.0.0.1:"+echo.port, "", "", false)
+	conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-hostname", "echo.invalid", echo.port); err != nil {
+		t.Fatalf("UDP hostname relay client: %v\n%s", err, out)
+	}
+	// The echo recorded the datagram from a loopback relay source, so the
+	// mock forwarded it under the `.invalid` convention and the echo's reply
+	// reached the client through the relay.
+	records := waitUDPRecords(t, echo, 1)
+	if len(records) != 1 {
+		t.Fatalf("echo server recorded %d datagrams, want 1", len(records))
+	}
+	if string(records[0].payload) != "hostname-datagram" {
+		t.Fatalf("echo received payload %q, want %q", records[0].payload, "hostname-datagram")
+	}
+	if records[0].from == nil || !records[0].from.IP.IsLoopback() || records[0].from.Port == 0 {
+		t.Fatalf("echo received datagram from unexpected source %v", records[0].from)
+	}
+	// Exactly one UDP ASSOCIATE for the client's single socket.
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+	}
+	if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	} else if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+	// The 16.1 observation: the datagram relayed toward the destination
+	// carries the original hostname as its inner destination, and the only
+	// other recorded datagram is the echo reply from the real address. No
+	// synthetic 224/4 address ever appears as an inner destination.
+	datagrams := p.waitRelayDatagrams(t, 2)
+	if len(datagrams) != 2 {
+		t.Fatalf("relay recorded %d datagrams, want exactly 2", len(datagrams))
+	}
+	hostname := net.JoinHostPort("echo.invalid", echo.port)
+	outbound, inbound := relayedToward(datagrams, hostname)
+	if len(outbound) != 1 || len(inbound) != 0 {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward %q, want 1 and 0",
+			len(outbound), len(inbound), hostname)
+	}
+	if string(outbound[0].payload) != "hostname-datagram" {
+		t.Fatalf("relay forwarded payload %q, want %q", outbound[0].payload, "hostname-datagram")
+	}
+	domain := net.JoinHostPort("127.0.0.1", echo.port)
+	_, reply := relayedToward(datagrams, domain)
+	if len(reply) != 1 || reply[0].outbound {
+		t.Fatalf("relay recorded %d datagrams from the echo at %q, want 1 inbound", len(reply), domain)
+	}
+	if string(reply[0].payload) != "hostname-datagram" {
+		t.Fatalf("relay returned reply payload %q, want %q", reply[0].payload, "hostname-datagram")
+	}
+	for _, rec := range datagrams {
+		if host, _, err := net.SplitHostPort(rec.dst); err == nil {
+			if ip := net.ParseIP(host); ip != nil && ip.To4() != nil && ip.To4()[0] == 224 {
+				t.Fatalf("relay observed synthetic IPv4 destination %q instead of the hostname", rec.dst)
+			}
 		}
 	}
 	p.waitRelays(t, 0)

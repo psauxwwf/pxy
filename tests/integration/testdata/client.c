@@ -3110,6 +3110,52 @@ static void udp_unconnected_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 16.1: a UDP datagram addressed to a hostname. UDP sends carry IPv4
+ * addresses only, so resolution must happen first: getaddrinfo is intercepted
+ * and, with dns.proxy: true, the broker answers a synthetic IPv4 while
+ * keeping the hostname on record. sendto targets that synthetic address, the
+ * broker reverse-maps it and hands the relay a domain-ATYP datagram, and the
+ * echoed reply reports the echo's real address (9.7) — never the synthetic
+ * one. */
+static void udp_hostname(const char *host, const char *port) {
+	struct addrinfo hints = {0}, *res = NULL;
+	struct sockaddr_in dest, src;
+	char numeric[INET_ADDRSTRLEN];
+	char buf[64];
+	socklen_t srclen;
+	ssize_t n;
+	int fd;
+
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	CHECK(getaddrinfo(host, port, &hints, &res) == 0);
+	CHECK(res != NULL && res->ai_addrlen == sizeof(dest));
+	dest = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
+	/* dns.proxy: true must answer the shim with a synthetic 224/4 address,
+	 * not a locally resolved one. */
+	CHECK(strncmp(numeric, "224.", 4) == 0);
+	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, "hostname-datagram", 17, 0, (struct sockaddr *)&dest,
+	             sizeof(dest)) == 17);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 17 && memcmp(buf, "hostname-datagram", 17) == 0);
+	/* The reply source is the echo's real address (9.7): the same port the
+	 * synthetic destination carried, but the real loopback IP. */
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest.sin_port);
+	CHECK(src.sin_addr.s_addr == inet_addr("127.0.0.1"));
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -3242,6 +3288,8 @@ int main(int argc, char **argv) {
 		udp_connected_ops(host, port);
 	} else if (!strcmp(mode, "udp-unconnected")) {
 		udp_unconnected_ops(host, port);
+	} else if (!strcmp(mode, "udp-hostname")) {
+		udp_hostname(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {
