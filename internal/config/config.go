@@ -39,6 +39,38 @@ type Proxy struct {
 // Address returns the proxy endpoint as host:port.
 func (p Proxy) Address() string { return net.JoinHostPort(p.Host, strconv.Itoa(p.Port)) }
 
+// validProxyHost accepts a numeric IPv4 address or a DNS hostname. IPv6 proxy
+// endpoints are not supported yet because connections use tcp4.
+func validProxyHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.To4() != nil
+	}
+	if strings.ContainsAny(host, " \t\r\n\x00/\\:") {
+		return false
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '-' || c == '_' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
 type proxyFields Proxy
 
 // UnmarshalYAML accepts both the structured proxy mapping and a proxy URL
@@ -372,8 +404,8 @@ func Parse(r io.Reader) (Config, error) {
 		default:
 			return c, fmt.Errorf("proxies[%d].type must be http, socks4, socks5 or raw", i)
 		}
-		if net.ParseIP(p.Host).To4() == nil {
-			return c, fmt.Errorf("proxies[%d].host must be numeric IPv4", i)
+		if !validProxyHost(p.Host) {
+			return c, fmt.Errorf("proxies[%d].host must be an IPv4 address or hostname", i)
 		}
 		if p.Port < 1 || p.Port > 65535 {
 			return c, fmt.Errorf("proxies[%d].port must be between 1 and 65535", i)
@@ -467,8 +499,8 @@ func Load(explicit, prefix string) (Config, string, error) {
 		if host == "" {
 			host = "127.0.0.1"
 		}
-		if net.ParseIP(host).To4() == nil {
-			return c, "", fmt.Errorf("PXY_SOCKS5_HOST must be numeric IPv4")
+		if !validProxyHost(host) {
+			return c, "", fmt.Errorf("PXY_SOCKS5_HOST must be an IPv4 address or hostname")
 		}
 		c.Proxies = []Proxy{{Type: "socks5", Host: host, Port: p}}
 		_, c.ProxyDNS = os.LookupEnv("PXY_DNS")

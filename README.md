@@ -212,8 +212,10 @@ special characters.
 source port take precedence over address-only rules; omitting the destination
 port preserves the original port. Rewritten IPs still follow `localnet`.
 
-Proxy hosts must be numeric IPv4 addresses. SOCKS5 username/password and HTTP
-Basic authentication are supported. `raw` performs no handshake: the listener
+Proxy hosts may be numeric IPv4 addresses or DNS hostnames. Hostnames are
+resolved locally when dialing the proxy endpoint (or by the previous proxy when
+the hostname names a later chain hop). SOCKS5 username/password and HTTP Basic
+authentication are supported. `raw` performs no handshake: the listener
 at that hop is responsible for forwarding to the next destination.
 
 A proxy entry may be written either as a structured mapping or as a URL string
@@ -224,9 +226,9 @@ proxies:
   - socks5://user:password@192.0.2.10:1080
 ```
 
-The URL requires a numeric IPv4 host and explicit port, and must not include a
-path, query or fragment. Percent-encode special characters in username and
-password (for example, `@` as `%40` and `:` as `%3A`).
+The URL requires a numeric IPv4 host or DNS hostname and an explicit port, and
+must not include a path, query or fragment. Percent-encode special characters
+in username and password (for example, `@` as `%40` and `:` as `%3A`).
 
 `chain.length` limits the number of proxy hops in every chain attempt. A value
 of `0` automatically uses all configured proxies; when the field is omitted it
@@ -261,9 +263,9 @@ For the environment shortcut, set `PXY_DNS` to enable remote DNS.
 configuration and explicitly missing files now fail early instead of silently
 falling back. `PXY_LIB` can override the shim's absolute path.
 
-Unless `quiet` is enabled, each proxy-chain connection attempt prints
-`[pxy] proxy: <host:port>[,<host:port>...] connected` or
-`[pxy] proxy: <host:port>[,<host:port>...] failed: <error>`. Failures also
+Unless `quiet` is enabled, every proxy-chain hop prints
+`[pxy] proxy: <host:port> connected` as soon as it is established, or
+`[pxy] proxy: <host:port> failed: <error>` when that hop fails. Failures also
 include the error. Credentials are never printed.
 
 ```sh

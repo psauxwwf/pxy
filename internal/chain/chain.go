@@ -294,8 +294,9 @@ func udpAssociateRequest(client *net.UDPAddr) ([]byte, error) {
 //   - ATYP=3 domain name: rejected explicitly instead of resolving it locally,
 //     so a relay reply can never trigger an unexpected DNS query.
 //
-// proxyHost must itself be a numeric IPv4 address (as required by config
-// validation); it is parsed with net.ParseIP and never resolved.
+// proxyHost must be a numeric IPv4 address; callers resolve a configured
+// hostname through the established TCP connection before calling this helper.
+// It is parsed with net.ParseIP and never resolved here.
 func udpRelayAddress(atyp byte, host, proxyHost string) (net.IP, error) {
 	fallback := func() (net.IP, error) {
 		ip := net.ParseIP(proxyHost).To4()
@@ -345,9 +346,11 @@ func associateError(ctx context.Context, err error) error {
 // UDPAssociate opens a SOCKS5 UDP ASSOCIATE session. Only one SOCKS5 proxy hop
 // can be used: standard UDP ASSOCIATE has no way to traverse HTTP, SOCKS4 or
 // additional TCP-tunnelled proxy hops. The relay address follows the no-DNS
-// policy in udpRelayAddress. A context canceled before or during the dial and
-// handshake is reported as the context error itself; the handshake deadline is
-// governed by c.ReadTimeout and the dial by c.ConnectTimeout.
+// policy in udpRelayAddress; a wildcard relay reply falls back to the proxy's
+// resolved IPv4 address from the TCP connection. A context canceled before or
+// during the dial and handshake is reported as the context error itself; the
+// handshake deadline is governed by c.ReadTimeout and the dial by
+// c.ConnectTimeout.
 func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*UDPRelay, error) {
 	if len(c.Proxies) != 1 || c.Proxies[0].Type != "socks5" {
 		return nil, errors.New("UDP proxying requires a single SOCKS5 proxy")
@@ -399,7 +402,11 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	if relayPort == 0 {
 		return nil, fmt.Errorf("SOCKS5 UDP relay has port zero")
 	}
-	ip, err := udpRelayAddress(reply[3], host, p.Host)
+	proxyHost := p.Host
+	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && addr.IP.To4() != nil {
+		proxyHost = addr.IP.To4().String()
+	}
+	ip, err := udpRelayAddress(reply[3], host, proxyHost)
 	if err != nil {
 		return nil, err
 	}
@@ -414,11 +421,11 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 	return &UDPRelay{Control: conn, Server: &net.UDPAddr{IP: ip, Port: relayPort}}, nil
 }
 
-// Attempt describes one proxy-chain dial attempt for diagnostics. Proxies is
-// the ordered path tried for this attempt and Err is nil on success.
-type Attempt struct {
-	Proxies []config.Proxy
-	Err     error
+// Hop describes one proxy-chain hop for diagnostics. Err is nil when the hop
+// connected successfully and non-nil when that hop failed.
+type Hop struct {
+	Proxy config.Proxy
+	Err   error
 }
 
 // Dial retries only failed proxy hops, never a rejected final destination.
@@ -426,15 +433,14 @@ func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn
 	return DialWithObserver(ctx, c, host, port, nil)
 }
 
-// DialWithObserver is Dial with an optional callback invoked after every
-// chain attempt, reporting the selected proxies and whether that attempt
-// succeeded. ChainLen limits every attempt to that many hops: strict uses the
-// first ChainLen proxies in order, dynamic uses up to ChainLen available
-// proxies and replenishes from the remaining list after dropping a failed hop,
-// and random picks ChainLen distinct proxies. A zero ChainLen means all
-// configured proxies. Each attempt gets a new socket, so a failed tunnel cannot
-// contaminate retries.
-func DialWithObserver(ctx context.Context, c config.Config, host string, port int, observe func(Attempt)) (net.Conn, error) {
+// DialWithObserver is Dial with an optional callback invoked as each proxy hop
+// is established, reporting that proxy and whether the hop succeeded. ChainLen
+// limits every attempt to that many hops: strict uses the first ChainLen
+// proxies in order, dynamic uses up to ChainLen available proxies and
+// replenishes from the remaining list after dropping a failed hop, and random
+// picks ChainLen distinct proxies. A zero ChainLen means all configured proxies.
+// Each attempt gets a new socket, so a failed tunnel cannot contaminate retries.
+func DialWithObserver(ctx context.Context, c config.Config, host string, port int, observe func(Hop)) (net.Conn, error) {
 	chainLen := c.ChainLen
 	if chainLen == 0 {
 		chainLen = len(c.Proxies)
@@ -467,10 +473,7 @@ loop:
 		default:
 			return nil, fmt.Errorf("unknown chain mode %q", c.Mode)
 		}
-		conn, failed, err := attempt(ctx, c, path, host, port)
-		if observe != nil {
-			observe(Attempt{Proxies: append([]config.Proxy(nil), path...), Err: err})
-		}
+		conn, failed, err := attempt(ctx, c, path, host, port, observe)
 		if err == nil {
 			return conn, nil
 		}
@@ -487,13 +490,16 @@ loop:
 	return nil, fmt.Errorf("chain unavailable: %w", lastErr)
 }
 
-func attempt(ctx context.Context, c config.Config, path []config.Proxy, host string, port int) (net.Conn, int, error) {
+func attempt(ctx context.Context, c config.Config, path []config.Proxy, host string, port int, observe func(Hop)) (net.Conn, int, error) {
 	if len(path) == 0 {
 		return nil, -1, errors.New("empty proxy chain")
 	}
 	dialer := net.Dialer{Timeout: c.ConnectTimeout, KeepAlive: -1}
 	conn, err := dialer.DialContext(ctx, "tcp4", path[0].Address())
 	if err != nil {
+		if observe != nil {
+			observe(Hop{Proxy: path[0], Err: err})
+		}
 		return nil, 0, err
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -511,6 +517,9 @@ func attempt(ctx context.Context, c config.Config, path []config.Proxy, host str
 			nextHost, nextPort = path[i+1].Host, path[i+1].Port
 		}
 		if err := Tunnel(conn, p, nextHost, nextPort, c.ReadTimeout); err != nil {
+			if observe != nil {
+				observe(Hop{Proxy: p, Err: err})
+			}
 			// A target failure is attributable to the next hop, or to the
 			// final destination for the last hop. Any other failure belongs to
 			// the current proxy's own handshake or connection.
@@ -523,6 +532,9 @@ func attempt(ctx context.Context, c config.Config, path []config.Proxy, host str
 				}
 			}
 			return nil, failed, fmt.Errorf("%s: %w", p.Address(), err)
+		}
+		if observe != nil {
+			observe(Hop{Proxy: p})
 		}
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {

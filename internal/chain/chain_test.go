@@ -630,6 +630,18 @@ func TestUDPAssociateWildcardRelayFallsBackToProxyHost(t *testing.T) {
 	}
 }
 
+func TestUDPAssociateWildcardRelayUsesResolvedProxyHost(t *testing.T) {
+	reply := []byte{5, 0, 0, 1, 0, 0, 0, 0, 0x9c, 0x40}
+	relay, err := udpAssociateWithReply(t, "localhost", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay.Control.Close()
+	if !relay.Server.IP.Equal(net.IPv4(127, 0, 0, 1)) || relay.Server.Port != 40000 {
+		t.Fatalf("unexpected relay address %v", relay.Server)
+	}
+}
+
 func TestUDPAssociateRejectsDomainRelayWithoutDNS(t *testing.T) {
 	for _, name := range []string{"localhost", "relay.example", "0.0.0.0", "::"} {
 		reply := append([]byte{5, 0, 0, 3, byte(len(name))}, name...)

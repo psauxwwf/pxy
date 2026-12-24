@@ -49,30 +49,26 @@ func TestRequestDiagnostics(t *testing.T) {
 }
 
 func TestProxyResultPrint(t *testing.T) {
-	proxies := []config.Proxy{
-		{Type: "socks5", Host: "127.0.0.1", Port: 1080, User: "secret-user", Password: "secret-pass"},
-		{Type: "http", Host: "127.0.0.2", Port: 8080},
-	}
-	addresses := "127.0.0.1:1080,127.0.0.2:8080"
+	proxy := config.Proxy{Type: "socks5", Host: "127.0.0.1", Port: 1080, User: "secret-user", Password: "secret-pass"}
 	for _, tc := range []struct {
 		name  string
 		quiet bool
 		err   error
 		want  string
 	}{
-		{name: "connected", want: "[pxy] proxy: " + addresses + " connected\n"},
-		{name: "failed", err: errors.New("connection refused"), want: "[pxy] proxy: " + addresses + " failed: connection refused\n"},
+		{name: "connected", want: "[pxy] proxy: 127.0.0.1:1080 connected\n"},
+		{name: "failed", err: errors.New("connection refused"), want: "[pxy] proxy: 127.0.0.1:1080 failed: connection refused\n"},
 		{name: "quiet connected", quiet: true},
 		{name: "quiet failed", quiet: true, err: errors.New("connection refused")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := config.Defaults()
-			c.Proxies = proxies
+			c.Proxies = []config.Proxy{proxy}
 			c.Quiet = tc.quiet
 			s := New(c, nil)
 			var out bytes.Buffer
 			s.printOut = &out
-			s.printProxyResult(proxies, tc.err)
+			s.printProxyResult(proxy, tc.err)
 			if got := out.String(); got != tc.want {
 				t.Fatalf("printProxyResult = %q, want %q", got, tc.want)
 			}

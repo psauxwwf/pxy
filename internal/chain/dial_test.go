@@ -353,23 +353,23 @@ func TestDialObserverReportsAttempts(t *testing.T) {
 	c.ChainLen = 1
 	targetHost, targetPort := targetSrv.hostPort()
 
-	var attempts []Attempt
-	conn, err := DialWithObserver(context.Background(), c, targetHost, targetPort, func(attempt Attempt) {
-		attempts = append(attempts, attempt)
+	var hops []Hop
+	conn, err := DialWithObserver(context.Background(), c, targetHost, targetPort, func(hop Hop) {
+		hops = append(hops, hop)
 	})
 	if err != nil {
 		t.Fatalf("DialWithObserver: %v", err)
 	}
 	defer conn.Close()
 	assertConnEcho(t, conn)
-	if len(attempts) != 2 {
-		t.Fatalf("attempts = %d, want 2", len(attempts))
+	if len(hops) != 2 {
+		t.Fatalf("hops = %d, want 2", len(hops))
 	}
-	if len(attempts[0].Proxies) != 1 || attempts[0].Proxies[0] != broken || attempts[0].Err == nil {
-		t.Fatalf("first attempt = %+v, want failed broken proxy", attempts[0])
+	if hops[0].Proxy != broken || hops[0].Err == nil {
+		t.Fatalf("first hop = %+v, want failed broken proxy", hops[0])
 	}
-	if len(attempts[1].Proxies) != 1 || attempts[1].Proxies[0] != working || attempts[1].Err != nil {
-		t.Fatalf("second attempt = %+v, want successful working proxy", attempts[1])
+	if hops[1].Proxy != working || hops[1].Err != nil {
+		t.Fatalf("second hop = %+v, want successful working proxy", hops[1])
 	}
 }
 

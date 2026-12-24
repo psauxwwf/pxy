@@ -227,18 +227,10 @@ func (s *Server) proxyAddresses() string {
 	return strings.Join(proxies, ",")
 }
 
-func proxyPathAddresses(proxies []config.Proxy) string {
-	addresses := make([]string, 0, len(proxies))
-	for _, p := range proxies {
-		addresses = append(addresses, p.Address())
-	}
-	return strings.Join(addresses, ",")
-}
-
-// printProxyResult prints the selected proxy path and whether connecting
-// through it succeeded, in the same [pxy] style as the launcher's config line.
-// It never includes credentials or traffic contents.
-func (s *Server) printProxyResult(proxies []config.Proxy, err error) {
+// printProxyResult prints one proxy hop and whether connecting through it
+// succeeded, in the same [pxy] style as the launcher's config line. It never
+// includes credentials or traffic contents.
+func (s *Server) printProxyResult(proxy config.Proxy, err error) {
 	if s.config.Quiet {
 		return
 	}
@@ -249,14 +241,14 @@ func (s *Server) printProxyResult(proxies []config.Proxy, err error) {
 	s.printMu.Lock()
 	defer s.printMu.Unlock()
 	if err != nil {
-		fmt.Fprintf(out, "[pxy] proxy: %s failed: %v\n", proxyPathAddresses(proxies), err)
+		fmt.Fprintf(out, "[pxy] proxy: %s failed: %v\n", proxy.Address(), err)
 		return
 	}
-	fmt.Fprintf(out, "[pxy] proxy: %s connected\n", proxyPathAddresses(proxies))
+	fmt.Fprintf(out, "[pxy] proxy: %s connected\n", proxy.Address())
 }
 
-func (s *Server) logDialAttempt(attempt chain.Attempt) {
-	s.printProxyResult(attempt.Proxies, attempt.Err)
+func (s *Server) logDialHop(hop chain.Hop) {
+	s.printProxyResult(hop.Proxy, hop.Err)
 }
 
 // Serve handles requests concurrently. Closing the listener or canceling ctx
@@ -391,7 +383,7 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 			break
 		}
 		var target net.Conn
-		target, err = chain.DialWithObserver(ctx, s.config, host, port, s.logDialAttempt)
+		target, err = chain.DialWithObserver(ctx, s.config, host, port, s.logDialHop)
 		if err == nil {
 			// File duplicates the connected socket. Closing both broker copies
 			// after sendmsg leaves the caller as the sole socket owner.

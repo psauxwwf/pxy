@@ -79,12 +79,12 @@ proxy. Chains without a single SOCKS5 proxy still use DNS-over-TCP for port 53
 automatically. `dns.remote_subnet` remains configurable (default
 `198.18.0.0/15`; legacy integers `0`–`255` still mean `N.0.0.0/8`).
 
-`internal/config/config.go` already accepts this format: `Proxy.Type` allows
-`socks5`, `Host` must be numeric IPv4, and `Port` must be 1–65535. The same
-entry (including optional `username`/`password`) is used for the TCP control
-connection and the UDP relay. The `PXY_SOCKS5_HOST`/`PXY_SOCKS5_PORT` shortcut
-also produces the same single SOCKS5 proxy. A `socks5://...` URL is not a
-configuration format and is not accepted.
+`internal/config/config.go` accepts this format: `Proxy.Type` allows `socks5`,
+`Host` may be a numeric IPv4 address or DNS hostname, and `Port` must be
+1–65535. The same entry (including optional `username`/`password`) is used for
+the TCP control connection and the UDP relay. The
+`PXY_SOCKS5_HOST`/`PXY_SOCKS5_PORT` shortcut also produces the same single
+SOCKS5 proxy. A `socks5://...` URL is also accepted by the YAML parser.
 
 ## Unsupported proxy types and chains
 
@@ -2407,7 +2407,7 @@ direct fallback.
 
 | Point | Errors detected | Visibility / notes |
 | --- | --- | --- |
-| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), non-IPv4 `host`, port outside 1–65535, invalid credentials; invalid `chain.mode`, negative `chain.length`, `chain.length` > proxy count (zero means all configured proxies); invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
+| Launcher configuration load (`config.Load`/`Parse`), before broker startup and child exec | Missing explicit `PXY_CONF_FILE`/`--file` path; read/YAML/schema errors (including nulls, unknown fields, >1 MiB, trailing docs); no proxies; invalid `proxies[i].type` (`http`/`socks4`/`socks5`/`raw` only), invalid `host` (neither IPv4 nor hostname), port outside 1–65535, invalid credentials; invalid `chain.mode`, negative `chain.length`, `chain.length` > proxy count (zero means all configured proxies); invalid timeouts (≤0 or >1h); invalid `dns.remote_subnet`; invalid `localnet`/`localname`/`dnat`; invalid `PXY_SOCKS5_PORT`/`PXY_SOCKS5_HOST`. | Fatal launcher error before the broker is started or the application is exec'd. |
 | UDP configuration compatibility (single SOCKS5 proxy) | `http`, `socks4`, `raw`, or multiple proxies are accepted by generic config validation; the UDP-only requirement is **not** rejected here. | Detected only when a proxied destination is validated/sent: non-zero-default `ConnectUDP`, synchronous `connect(IPv4)` validation, or broker-side first proxied datagram (current `ensureRelay` alone). |
 | Launcher broker startup / `PXY_SOCKET` | Broker child fails to start or never reports ready (`broker failed to start` / timeout); listener decode/setup errors. In the shim, `PXY_SOCKET` missing or path too long for `sun_path` makes `rpc()` return `ECONNREFUSED`; Unix control `socket()`/`fcntl()`/`connect()` errors keep their system errno (for example missing socket `ENOENT`, refused `ECONNREFUSED`). | Launcher failure is synchronous before exec. Shim RPC failure is synchronous in the covered `socket()`/validation call that performs the RPC; no native UDP fd is returned or used. |
 | Shim local `socket(AF_INET, SOCK_DGRAM, ...)` before activation | Native socket creation fails (`EMFILE`, `ENFILE`, `ENOMEM`, `EAFNOSUPPORT`, `EPROTONOSUPPORT`, ...); later fd-swap/flag restoration failure rolls back by closing native/received fds. | Returned synchronously by covered `socket()` with no socket installed (Stage 3.4). |
@@ -2448,9 +2448,10 @@ default) or a logged/dropped first proxied send in the early-activation path:
   reply `VER != 5`, non-zero `REP` (denied), non-zero `RSV`
   (`SOCKS5 UDP ASSOCIATE denied`).
 - Bad relay address response: invalid `ATYP`, truncated IPv4/IPv6/domain
-  address or port, empty/`0.0.0.0`/`::` address (substituted with configured
-  proxy host), relay port `0`, or a relay host that is not IPv4 (hostname or
-  IPv6 is rejected explicitly; no DNS lookup is performed).
+  address or port, empty/`0.0.0.0`/`::` address (substituted with the IPv4
+  address of the connected proxy, including a resolved hostname), relay port
+  `0`, or a relay host that is not IPv4 (hostname or IPv6 is rejected
+  explicitly; no DNS lookup is performed).
 - Clearing the temporary deadline fails; on any failure the control TCP
   connection is closed and the temporary context hook is stopped. On success
   the TCP control connection stays open and is returned with `UDPRelay`.
@@ -3015,8 +3016,8 @@ suppresses all broker diagnostics. In normal mode (`quiet` false) the broker
 logs one `WARN` line through `Server.log`/`logDatagram` for each failed control
 request and each dropped datagram, one through `logControlLost` for each
 association lost with its control connection, and one plain `[pxy]` line through
-`printProxyResult` for every proxy-chain connection attempt reporting the selected
-proxy address(es) and whether it succeeded (`[pxy] proxy: <addr> connected` or
+`printProxyResult` for every proxy-chain hop as it is established, reporting that
+proxy address and whether it succeeded (`[pxy] proxy: <addr> connected` or
 `[pxy] proxy: <addr> failed: <error>`). Log lines contain the error category/message and the
 destination and proxy address where applicable, and never contain usernames,
 passwords, payload bytes or raw packet contents.** This is a diagnostics
@@ -3037,7 +3038,7 @@ Stage 17.6.
 
 | Event | Normal mode (`quiet: false`) | `quiet: true` |
 | --- | --- | --- |
-| Proxy-chain connection attempt (TCP/SOCKS CONNECT through `chain.DialWithObserver`, DNS-over-TCP, or UDP ASSOCIATE) | One plain `[pxy] proxy: <host:port>[,<host:port>...] connected` line on success, or one `[pxy] proxy: <host:port>[,<host:port>...] failed: <message>` line on failure. Dynamic/random retries print each attempted path separately. | No line. |
+| Proxy-chain hop (TCP/SOCKS CONNECT through `chain.DialWithObserver`, DNS-over-TCP, or UDP ASSOCIATE) | One plain `[pxy] proxy: <host:port> connected` line as each hop is established, or one `[pxy] proxy: <host:port> failed: <message>` line when that hop fails. Dynamic/random retries print each attempted hop separately. | No line. |
 | Control request error in `handle()` (unsupported protocol version, unknown opcode, `Lookup`/`Reverse` error, `Connect` destination/dial error, `ConnectUDP` destination/association/relay-setup error) | One `WARN` `[pxy] request failed` with `error=<message>`. Emitted before the reply and only for errors reported as a non-nil `error`; a partial/EOF request read, a destination rewritten to port 0 in `Connect`, and a reply-write failure are silent in the current scaffold. | No line. |
 | Datagram routing or send failure in `readApp()` (`destination()` error such as unknown synthetic DNS, target port 0 after rewrite, `sendDirect()`/`sendProxied()` encode, size, lazy relay/direct setup, `ensureRelay`/`UDP ASSOCIATE` or `WriteToUDP` error) | One `WARN` `[pxy] datagram failed` with `error`, `destination`, `route` and, for proxied routes, `proxy`. The datagram is dropped and the association stays open. | No line. |
 | Malformed application frame (`readApp()` validation: short record, non-zero reserved byte, unknown flags, explicit zero port, flags 0 without a default) | Dropped silently with no warning, as fixed in Stage 4.5/5.1. | Silent. |
@@ -3078,11 +3079,11 @@ Stage 17.6.
 ### Log policy and rate
 
 Normal mode logs **one warning per failed request, failed datagram processing
-attempt or lost association, plus one proxy result line per chain attempt**:
+attempt or lost association, plus one proxy result line per chain hop**:
 each `readApp()` error branch logs once and continues, `handle()` logs once for
 a failed request and the control watcher once for a lost control connection
 (Stage 6.8). Successful direct routing is not logged, but every successful or
-failed proxied connection attempt logs its selected path and result. Malformed
+failed proxied hop prints its proxy address and result. Malformed
 frames produce no line by design. There is no deduplication, rate limiting or
 summarization: a failing application (or repeated retries of `ensureRelay()` on
 each proxied datagram) can produce one warning per datagram, so normal mode is
@@ -3103,10 +3104,11 @@ changes; `--debug` wording remains Stage 17.6 scope.
 
 ## Stage 6.5: UDP relay `BND.ADDR` policy without hidden DNS
 
-**Decision: relay address parsing never performs DNS. `0.0.0.0` and the
-unspecified IPv6 address `::` fall back to the configured numeric IPv4 proxy
-host; a domain-name relay is an explicit error, and any other IPv6 relay literal
-is an explicit error until IPv6 support exists.** The exact rule lives in
+**Decision: relay address parsing itself never performs DNS. `0.0.0.0` and the
+unspecified IPv6 address `::` fall back to the IPv4 address resolved for the
+configured proxy host when the TCP control connection was established; a
+domain-name relay is an explicit error, and any other IPv6 relay literal is an
+explicit error until IPv6 support exists.** The exact rule lives in
 `udpRelayAddress()` in `internal/chain/chain.go` and is applied after the
 existing `UDP ASSOCIATE` reply validation (`ATYP`/bounds/port handled by Stage
 6.4). `BND.PORT` is always the non-zero relay port from the reply; fallback
@@ -3115,8 +3117,8 @@ changes only the address, never the port.
 | Reply `ATYP` and `BND.ADDR` | Result |
 | --- | --- |
 | `ATYP=1` (IPv4), ordinary literal (for example `127.0.0.1`) | Use that IPv4 address. |
-| `ATYP=1` (IPv4), `0.0.0.0` (unspecified) | Fall back to the configured proxy host `p.Host`. Config validation requires `p.Host` to be numeric IPv4; it is parsed with `net.ParseIP`, never resolved. If a caller supplies a non-numeric fallback host, fail with an explicit “not a numeric IPv4 address” error. |
-| `ATYP=4` (IPv6), `::` (unspecified) | Fall back to the numeric IPv4 proxy host in the same way as `0.0.0.0`. |
+| `ATYP=1` (IPv4), `0.0.0.0` (unspecified) | Fall back to the IPv4 address of the connected proxy (from `conn.RemoteAddr()` after the TCP dial, which may have resolved a configured hostname). If the fallback is not numeric IPv4, fail with an explicit “not a numeric IPv4 address” error. |
+| `ATYP=4` (IPv6), `::` (unspecified) | Fall back to the resolved IPv4 proxy host in the same way as `0.0.0.0`. |
 | `ATYP=4` (IPv6), any other address (`::1`, `2001:db8::1`, IPv4-mapped `::ffff:127.0.0.1`, ...) | Explicit “IPv6 address is not supported” error; the relay is not silently rewritten to IPv4 or resolved. |
 | `ATYP=3` (domain name), any name including textual `localhost`, `relay.example`, `0.0.0.0` or `::` | Explicit “hostname is not supported (no DNS lookup)” error. `ATYP=3` is always treated as a hostname, never reclassified as an IPv4/IPv6 literal or wildcard, and no resolver query is issued. |
 | Unsupported `ATYP`, truncated address or invalid literal | Explicit validation error; no DNS lookup and no direct fallback. |
@@ -4338,7 +4340,7 @@ Verification with `LD_PRELOAD` unset:
 **Decision: `readRelay()` accepts SOCKS5 UDP replies only from the exact relay
 endpoint negotiated by `UDP ASSOCIATE`.** After Stage 6.5 `relay.Server` is
 always a concrete IPv4 address and non-zero port: an unspecified `0.0.0.0`/`::`
-reply has already fallen back to the configured numeric IPv4 proxy host, and a
+reply has already fallen back to the resolved IPv4 proxy host, and a
 domain or non-unspecified IPv6 reply is rejected during the handshake. There is
 no wildcard relay endpoint left to match at read time. `ensureRelay()` passes
 that endpoint to `readRelay(udp, relay.Server)` rather than re-reading mutable

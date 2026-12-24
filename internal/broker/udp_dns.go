@@ -56,7 +56,7 @@ func (a *udpAssociation) exchangeDNSOverTCP(host string, port int, payload []byt
 	if err := ctx.Err(); err != nil {
 		return
 	}
-	conn, err := chain.DialWithObserver(ctx, c, host, port, a.server.logDialAttempt)
+	conn, err := chain.DialWithObserver(ctx, c, host, port, a.server.logDialHop)
 	if err != nil {
 		if a.ctx.Err() == nil {
 			a.server.logDatagram(err, host, port, "proxy")

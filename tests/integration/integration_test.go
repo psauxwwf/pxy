@@ -1081,6 +1081,17 @@ func TestProxyConnectionPrint(t *testing.T) {
 	}
 }
 
+func TestDomainProxyHost(t *testing.T) {
+	backend := echo(t)
+	p := mockProxy(t, "socks5", backend, "", "", false)
+	_, port, _ := net.SplitHostPort(p.address)
+	conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" +
+		"  - {type: socks5, host: localhost, port: " + port + "}\n"
+	if out, err := invoke(t, conf, "connect", "domain-proxy.invalid", "80"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestStrictChainLength(t *testing.T) {
 	backend := echo(t)
 	p1 := mockProxy(t, "socks5", backend, "", "", false)

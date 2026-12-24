@@ -81,6 +81,8 @@ proxies:
   - type: socks5
     host: 192.0.2.60
     port: 1082
+  - socks5://user:pass@proxy.example.com:1080
+  - {type: http, host: proxy2.example.com, port: 8080}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +94,8 @@ proxies:
 		{Type: "raw", Host: "192.0.2.40", Port: 9000},
 		{Type: "socks5", Host: "192.0.2.50", Port: 1081, User: "p@ss:word", Password: "name with space"},
 		{Type: "socks5", Host: "192.0.2.60", Port: 1082},
+		{Type: "socks5", Host: "proxy.example.com", Port: 1080, User: "user", Password: "pass"},
+		{Type: "http", Host: "proxy2.example.com", Port: 8080},
 	}
 	if len(c.Proxies) != len(want) {
 		t.Fatalf("got %d proxies, want %d: %+v", len(c.Proxies), len(want), c.Proxies)
@@ -106,7 +110,7 @@ proxies:
 func TestInvalidProxyURLs(t *testing.T) {
 	for _, proxy := range []string{
 		`"socks5://user:pass@192.0.2.10"`,
-		`"socks5://user:pass@localhost:1080"`,
+		`"socks5://user:pass@[::1]:1080"`,
 		`"socks5://user:pass@192.0.2.10:0"`,
 		`"socks5://user:pass@192.0.2.10:70000"`,
 		`"socks5://user:pass@192.0.2.10:abc"`,
@@ -310,7 +314,9 @@ func TestInvalidDocumentsAndProxies(t *testing.T) {
 	for _, text := range []string{
 		"", "null", "{}", "[]", "strict_chain\n[ProxyList]\nsocks5 127.0.0.1 1080\n",
 		"proxies: []", "proxies: null", "proxies: [null]",
-		"proxies: [{type: socks5, host: localhost, port: 1080}]",
+		"proxies: [{type: socks5, host: '', port: 1080}]",
+		"proxies: [{type: socks5, host: 'bad host', port: 1080}]",
+		"proxies: [{type: socks5, host: '::1', port: 1080}]",
 		"proxies: [{type: socks5, host: 127.0.0.1, port: 70000}]",
 		"proxies: [{type: socks5, host: 127.0.0.1, port: 0}]",
 		"proxies: [{type: unknown, host: 127.0.0.1, port: 1080}]",
@@ -354,6 +360,11 @@ func TestEnvironment(t *testing.T) {
 	t.Setenv("PXY_DNS", "1")
 	c, source, err := Load("missing.yaml", "/nonexistent")
 	if err != nil || source != "environment" || !c.ProxyDNS || c.Proxies[0].Port != 1088 {
+		t.Fatal(c, source, err)
+	}
+	t.Setenv("PXY_SOCKS5_HOST", "localhost")
+	c, source, err = Load("missing.yaml", "/nonexistent")
+	if err != nil || source != "environment" || c.Proxies[0].Host != "localhost" {
 		t.Fatal(c, source, err)
 	}
 	t.Setenv("PXY_SOCKS5_PORT", "0")
