@@ -293,7 +293,9 @@ proxies:
 
 UDP destinations follow the same routing rules as TCP (`localnet`,
 `localname`, DNAT); with `dns.proxy: true`, names resolved through the broker
-are also usable as UDP destinations.
+are also usable as UDP destinations. These rules, local DNS behavior and the
+`bind`/event-loop/`fork`/`exec` limitations are detailed in **UDP routing and
+DNS** below.
 
 Launch UDP applications through the launcher like any TCP client — it starts
 the broker and preloads the shim itself, so setting `LD_PRELOAD` manually is
@@ -310,6 +312,55 @@ that `bind()` a local port first and send later. IPv6 UDP, UDP over
 multi-hop or non-SOCKS5 chains, and bind-only receive sockets are outside it;
 [`docs/udp-design.md`](docs/udp-design.md) records the exact scope, exceptions
 and error behavior.
+
+### UDP routing and DNS
+
+UDP shares the broker's DNS mappings with TCP (see **DNS** above), and each
+datagram is routed per destination by the same rules as a TCP connect, in
+order: a synthetic address with a broker mapping is proxied as the original
+hostname; an address marked by `localname` routes direct before DNAT and
+`localnet`; at most one non-recursive DNAT rewrite is applied; `localnet` is
+matched against the rewritten address and port; everything else goes through
+the SOCKS5 relay. Direct and proxied destinations may alternate freely within
+one association.
+
+- **Local DNS.** With `dns.proxy: true`, names resolved through the broker map
+  to synthetic IPv4 addresses, and the relay receives the original hostname as
+  a domain destination, never the synthetic address. With `dns.proxy: false`,
+  lookups are delegated to the application: the broker sees only literal IPv4
+  addresses and never forwards a UDP hostname, so no remote DNS is claimed.
+  `localname` patterns resolve through the system resolver and every returned
+  address is marked direct; `/etc/hosts` entries also resolve locally but,
+  unless `localname` marked them, still follow DNAT and `localnet` and
+  otherwise relay as literal IPv4. With `dns.proxy: true`, an unmapped address
+  inside the synthetic subnet is rejected before all other rules: the datagram
+  is dropped with a logged error and the association stays alive.
+- **`localnet` and DNAT.** A `localnet` match (or a `localname` mark) sends
+  the datagram from a broker-owned UDP socket bound to the wildcard address —
+  one per association, created lazily — and replies carry the responder's real
+  source address and port, not the relay's. DNAT is applied before `localnet`
+  and is not recursive, so the rewritten address is what `localnet` matches. A
+  destination that no rule sends direct is never bypassed: it goes through the
+  relay, and relay failures are datagram losses, not direct fallbacks.
+- **Relay loss.** A lost SOCKS5 control connection is fatal to the
+  association: the relay, the direct socket and the endpoint are closed, and
+  nothing re-associates, retries or reroutes on that socket. Recovery means a
+  new socket and thus a new association; the observable errors are enumerated
+  in **UDP coverage and errors** below.
+- **`bind`.** Binding a covered socket is local: it reserves a real local port
+  on a hidden reservation socket, feeds `getsockname()`, and never affects
+  routing or relay setup. Bind plus a later send is supported, while bind-only
+  receive sockets get no relay (see the `bind` row in **UDP coverage and
+  errors**).
+- **Event loops.** `poll`, `select` and `epoll` are not intercepted: readiness
+  is the kernel readiness of the endpoint descriptor, so broker or relay
+  failure surfaces only as endpoint EOF/HUP (see the coverage table).
+- **`fork`/`exec`.** Shim state is per-process logical state. After `fork` the
+  endpoint and its broker association are shared and both processes can use
+  them: reads drain the same queue and sends interleave as whole frames. After
+  `exec` the shim state is lost, and a covered descriptor kept open is an
+  unrecognized Unix endpoint whose reads return raw framed records — recreate
+  UDP sockets in the executed image (see **UDP coverage and errors**).
 
 ## Architecture
 
