@@ -370,6 +370,49 @@ func relayedToward(datagrams []relayDatagram, dst string) (outbound, inbound []r
 	return outbound, inbound
 }
 
+// waitUDPAssociation waits for the mock to observe exactly one SOCKS5 request
+// and pins its shape: a no-auth UDP ASSOCIATE advertising a nonzero client
+// port — the observation every single-socket relayed UDP mode produces. Call
+// it after the client exited and its datagrams were observed, so a stray
+// second association cannot hide behind the wait window.
+func waitUDPAssociation(t *testing.T, p *proxy) {
+	t.Helper()
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 UDP association", len(requests))
+	}
+	req := requests[0]
+	if req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	}
+	if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+}
+
+// relayedRound asserts that toward one destination the relay recorded one
+// outbound datagram per wanted payload and the destination's identical reply
+// for each, in send order: the observation contract of the relayed modes that
+// block on every echo reply before sending the next datagram.
+func relayedRound(t *testing.T, datagrams []relayDatagram, dst string, want []string) {
+	t.Helper()
+	out, in := relayedToward(datagrams, dst)
+	if len(out) != len(want) || len(in) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward %s, want %d each",
+			len(out), len(in), dst, len(want))
+	}
+	for i, rec := range out {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q toward %s, want %q", i, rec.payload, dst, want[i])
+		}
+	}
+	for i, rec := range in {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q from %s, want %q", i, rec.payload, dst, want[i])
+		}
+	}
+}
+
 // sortedPayloads lists the payloads of the given datagrams in sorted order,
 // so relayed payloads can be compared with expected payloads as a multiset
 // where the order between concurrent associations is not deterministic.
@@ -3314,6 +3357,151 @@ func TestUDPProxyRelaySendmsgRecvmsg(t *testing.T) {
 		t.Fatalf("relay exchanged %q/%q with the alternate echo, want sendmsg-override",
 			altOut[0].payload, altIn[0].payload)
 	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayPoll(t *testing.T) {
+	// Stage 16.7: the Stage 13.2 readiness contract over the full UDP
+	// ASSOCIATE relay. poll and select are not intercepted, so readiness on
+	// the covered socket is the kernel readiness of the Unix endpoint; what
+	// the relay adds is the reply path: the bounded 150 ms wait on the empty
+	// associated socket still really waits and times out silent, POLLOUT is
+	// ready before any datagram, the echo reply that crossed the SOCKS5 UDP
+	// relay wakes a blocking poll and then a blocking select for the
+	// receive, and a mixed fd set reports the pipe beside the drained
+	// socket. The mock observes one association and both exchanges in send
+	// order.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-poll", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP poll relay client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"poll-echo", "poll-select"})
+	datagrams := p.waitRelayDatagrams(t, 4)
+	relayedRound(t, datagrams, net.JoinHostPort("127.0.0.1", echo.port),
+		[]string{"poll-echo", "poll-select"})
+	waitUDPAssociation(t, p)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayEpoll(t *testing.T) {
+	// Stage 16.7: the Stage 13.3/13.4 epoll contract over the relay path.
+	// epoll is not intercepted either, so a registration made right after
+	// socket() sees the relay-backed endpoint's readiness: EPOLLOUT only
+	// while empty, the bounded EPOLLIN wait times out silent, and every
+	// wakeup — level-triggered, on a dup'd fd registered separately, and
+	// edge-triggered with its re-arm and drain-until-EAGAIN loop — is caused
+	// by a reply that crossed the SOCKS5 UDP relay. The mock observes one
+	// association; the outbound datagrams keep the send order, while the
+	// three back-to-back drain replies are compared as a set because their
+	// arrival order through the relay is not contracted.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-epoll", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP epoll relay client: %v\n%s", err, out)
+	}
+	want := []string{
+		"epoll-echo", "epoll-dup", "epoll-et", "epoll-et2",
+		"et-drain-1", "et-drain-2", "et-drain-3",
+	}
+	waitUDPPayloads(t, echo, want)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	out, in := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(out) != len(want) || len(in) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the echo, want %d each",
+			len(out), len(in), len(want))
+	}
+	for i, rec := range out {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	wantSorted := slices.Clone(want)
+	slices.Sort(wantSorted)
+	if got := sortedPayloads(in); !slices.Equal(got, wantSorted) {
+		t.Fatalf("relay returned replies %v, want %v as a set", got, wantSorted)
+	}
+	waitUDPAssociation(t, p)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayNonblock(t *testing.T) {
+	// Stage 16.7: the Stage 13.1 nonblocking contract over the relay path.
+	// Before any datagram the associated socket reports EAGAIN immediately
+	// — per-call MSG_DONTWAIT and the fcntl-raised O_NONBLOCK alike, without
+	// waiting for a reply that can only arrive through the SOCKS5 UDP relay
+	// — and each nonblocking exchange completes exactly when the relayed
+	// reply lands on the endpoint. Clearing O_NONBLOCK restores blocking
+	// receives through the relay. The mock observes one association and both
+	// exchanges in send order.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-nonblock", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP nonblock relay client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"nb-fsetfl", "nb-restored"})
+	datagrams := p.waitRelayDatagrams(t, 4)
+	relayedRound(t, datagrams, net.JoinHostPort("127.0.0.1", echo.port),
+		[]string{"nb-fsetfl", "nb-restored"})
+	waitUDPAssociation(t, p)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayTrunc(t *testing.T) {
+	// Stage 16.7: the Stage 11.7 MSG_TRUNC semantics over the relay path.
+	// The client receives relayed datagrams into short buffers: recvfrom,
+	// recv and recvmsg return the full datagram length with only the prefix
+	// copied, msg_flags carries MSG_TRUNC with and without the flag in the
+	// call, a zero-length buffer still consumes the datagram and a fitting
+	// buffer leaves the flag clear. Truncation is purely the shim's
+	// presentation to the application: the mock observes every full payload
+	// — led by the 14-byte datagram whose 5-byte prefix the client consumed
+	// — crossing the relay in both directions in send order, under one
+	// association.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-trunc", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP trunc relay client: %v\n%s", err, out)
+	}
+	want := []string{
+		"trunc-recvfrom", "trunc-recv", "zero-buffer", "fits-buffer", "",
+		"0123456789", "0123456789", "fits-buffer", "fits-buffer",
+		"0123456789", "", "send-trunc",
+	}
+	waitUDPPayloads(t, echo, want)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	relayedRound(t, datagrams, net.JoinHostPort("127.0.0.1", echo.port), want)
+	// The datagram the client received as a 5-byte prefix with MSG_TRUNC
+	// traveled complete in both relay directions.
+	out, in := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(out[0].payload) != 14 || len(in[0].payload) != 14 {
+		t.Fatalf("relay exchanged payloads of %d/%d bytes for the truncated receive, want the full 14",
+			len(out[0].payload), len(in[0].payload))
+	}
+	waitUDPAssociation(t, p)
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayLimit(t *testing.T) {
+	// Stage 16.7: the Stage 13.5/13.6 API-matrix limitations pinned on a
+	// live relayed association. The udp-limit mode exercises the rejected
+	// calls on the associated socket — sendmmsg/recvmmsg with ENOSYS,
+	// shutdown with EOPNOTSUPP for every how value, and splice plus
+	// sendfile/sendfile64 with ENOSYS whichever descriptor argument is
+	// covered — and proves between the rejected groups and at the end that
+	// the association still exchanges datagrams: no rejection reached the
+	// broker, delivered an EOF or injected a raw byte. The mock observes one
+	// association and the four echo rounds crossing the relay in order.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-limit", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP limitation relay client: %v\n%s", err, out)
+	}
+	want := []string{"limit-before", "limit-mmsg", "limit-shutdown", "limit-after"}
+	waitUDPPayloads(t, echo, want)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	relayedRound(t, datagrams, net.JoinHostPort("127.0.0.1", echo.port), want)
+	waitUDPAssociation(t, p)
 	p.waitRelays(t, 0)
 }
 

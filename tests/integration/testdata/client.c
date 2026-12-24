@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -2277,6 +2278,100 @@ static void udp_mmsg_ops(const char *host, const char *port) {
 	CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
 }
 
+/* Stage 16.7: the Stage 13.5/13.6 API-matrix limitations pinned on a live
+ * association, run through the UDP ASSOCIATE relay by the Go test. The
+ * outside-the-matrix calls are rejected with the exact pinned errnos on the
+ * associated socket — sendmmsg and recvmmsg with ENOSYS, shutdown with
+ * EOPNOTSUPP for every how value, splice and sendfile/sendfile64 with ENOSYS
+ * whichever descriptor argument is covered — and an echo round before, between
+ * and after the rejected groups proves each rejection left the association
+ * working: nothing reached the broker and no EOF or raw byte was injected. */
+static void udp_limit_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct mmsghdr out[1], in[1];
+	struct iovec iov = {"batch", 5};
+	char buf[64];
+	int pair[2];
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* The association works before any rejected call. */
+	CHECK(sendto(fd, "limit-before", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	CHECK(recv(fd, buf, sizeof(buf), 0) == 12);
+	CHECK(memcmp(buf, "limit-before", 12) == 0);
+
+	/* Batched datagram I/O: unconditional ENOSYS on the covered fd. */
+	memset(out, 0, sizeof(out));
+	out[0].msg_hdr.msg_name = &echo;
+	out[0].msg_hdr.msg_namelen = sizeof(echo);
+	out[0].msg_hdr.msg_iov = &iov;
+	out[0].msg_hdr.msg_iovlen = 1;
+	errno = 0;
+	CHECK(sendmmsg(fd, out, 1, 0) == -1 && errno == ENOSYS);
+	memset(in, 0, sizeof(in));
+	errno = 0;
+	CHECK(recvmmsg(fd, in, 1, MSG_DONTWAIT, NULL) == -1 && errno == ENOSYS);
+
+	/* The association survived the rejected batching calls. */
+	CHECK(sendto(fd, "limit-mmsg", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	CHECK(recv(fd, buf, sizeof(buf), 0) == 10);
+	CHECK(memcmp(buf, "limit-mmsg", 10) == 0);
+
+	/* shutdown is never forwarded: every how value fails EOPNOTSUPP instead
+	 * of delivering an EOF that would tear the association down. */
+	errno = 0;
+	CHECK(shutdown(fd, SHUT_RD) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(shutdown(fd, SHUT_WR) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(shutdown(fd, SHUT_RDWR) == -1 && errno == EOPNOTSUPP);
+
+	/* The association is intact: the echo still replies. */
+	CHECK(sendto(fd, "limit-shutdown", 14, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 14);
+	CHECK(recv(fd, buf, sizeof(buf), 0) == 14);
+	CHECK(memcmp(buf, "limit-shutdown", 14) == 0);
+
+	/* splice and sendfile: ENOSYS whichever descriptor argument is covered,
+	 * so no raw unframed bytes can enter or leave the endpoint. */
+	CHECK(pipe(pair) == 0);
+	CHECK(write(pair[1], "RAWPIPE", 7) == 7);
+	errno = 0;
+	CHECK(splice(pair[0], NULL, fd, NULL, 7, 0) == -1 && errno == ENOSYS);
+	errno = 0;
+	CHECK(splice(fd, NULL, pair[1], NULL, 64, 0) == -1 && errno == ENOSYS);
+	char path[] = "/tmp/pxy-udp-limit-XXXXXX";
+	int sfd = mkstemp(path);
+	CHECK(sfd >= 0);
+	CHECK(unlink(path) == 0);
+	CHECK(write(sfd, "FILEDATA", 8) == 8);
+	errno = 0;
+	CHECK(sendfile(fd, sfd, NULL, 8) == -1 && errno == ENOSYS);
+	CHECK(lseek(sfd, 0, SEEK_SET) == 0);
+	off64_t off = 0;
+	errno = 0;
+	CHECK(sendfile64(fd, sfd, &off, 8) == -1 && errno == ENOSYS);
+	CHECK(lseek(sfd, 0, SEEK_SET) == 0);
+	errno = 0;
+	CHECK(sendfile(sfd, fd, NULL, 8) == -1 && errno == ENOSYS);
+	CHECK(close(sfd) == 0);
+	CHECK(close(pair[0]) == 0);
+	CHECK(close(pair[1]) == 0);
+
+	/* The association still exchanges datagrams after every rejection. */
+	CHECK(sendto(fd, "limit-after", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	CHECK(recv(fd, buf, sizeof(buf), 0) == 11);
+	CHECK(memcmp(buf, "limit-after", 11) == 0);
+
+	CHECK(close(fd) == 0);
+}
+
 /* Stage 13.2 with the real broker: poll and select are not intercepted, so
  * readiness on the covered socket is the kernel readiness of the endpoint.
  * Before any datagram POLLIN is absent and POLLOUT is set and a bounded wait
@@ -3705,6 +3800,8 @@ int main(int argc, char **argv) {
 		udp_epoll_ops(host, port);
 	} else if (!strcmp(mode, "udp-mmsg")) {
 		udp_mmsg_ops(host, port);
+	} else if (!strcmp(mode, "udp-limit")) {
+		udp_limit_ops(host, port);
 	} else if (!strcmp(mode, "udp-zero")) {
 		udp_zero_ops(host, port);
 	} else if (!strcmp(mode, "udp-short")) {
