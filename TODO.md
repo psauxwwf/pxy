@@ -483,7 +483,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
   принятым контрактом, а также timeout и отмену context.
 - [x] 14.4. Создать `internal/broker/udp_test.go` и table-driven тесты
   кодирования и разбора IPv4, hostname, пустого и предельного payload.
-- [ ] 14.5. Проверить ошибки parser: короткий заголовок, неверные reserved,
+- [x] 14.5. Проверить ошибки parser: короткий заголовок, неверные reserved,
   `FRAG`, `ATYP`, длину hostname и отсутствующий порт.
 - [ ] 14.6. Проверить `destination()` и UDP routing для direct, proxy,
   synthetic DNS, `localnet`, `localname` и `DNAT`.

@@ -1397,6 +1397,7 @@ func TestParseSOCKS5UDPInvalid(t *testing.T) {
 		{name: "frag-nonzero-255", wire: withByte(validDomain, 2, 0xff)},
 		{name: "unknown-atyp-0", wire: withByte(validIPv4, 3, 0)},
 		{name: "unknown-atyp-2", wire: withByte(validIPv4, 3, 2)},
+		{name: "unknown-atyp-5", wire: withByte(validDomain, 3, 5)},
 		{name: "unknown-atyp-255", wire: withByte(validDomain, 3, 0xff)},
 		{name: "domain-zero-length", wire: []byte{0, 0, 0, 3, 0, 0, 53}},
 		{name: "domain-zero-length-empty-port", wire: []byte{0, 0, 0, 3, 0}},
