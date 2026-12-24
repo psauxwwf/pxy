@@ -5423,6 +5423,107 @@ static void test_fork_child_state_and_independence(void) {
   CHECK(count_objects() == objects_base);
 }
 
+/* A transient parent pin (refs incremented by an in-flight hook) must not be
+ * copied into the child's refcount: the child recomputes counts from its
+ * inherited fd slots, frees objects with no inherited descriptor, and releases
+ * their hidden reservation fds. Closing all inherited covered fds then
+ * returns the child's counters to baseline instead of leaking the object and
+ * reservation. The parent's pinned counts stay COW-private until it unpins. */
+static void test_fork_recomputes_pinned_refs(void) {
+  int sv_pin[2], sv_live[2], res_pin, res_live;
+  struct sockaddr_in sin;
+  struct pxy_socket *obj_pin, *obj_live;
+  struct pxy_fd_ref ref_pin, ref_live;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  /* Object 1 is kept alive only by a parent pin after its slot is closed;
+   * it sorts before object 2 in the registry, so reclaiming it in the child
+   * must compact the surviving object without corrupting iteration. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_pin) == 0);
+  obj_pin = install_covered_endpoint(sv_pin[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv_pin[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  res_pin = obj_pin->reservation_fd;
+  CHECK(res_pin >= 0);
+  CHECK(pxy_table_pin(sv_pin[1], &ref_pin) == 1 && ref_pin.obj == obj_pin);
+  CHECK(close(sv_pin[1]) == 0);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj_pin->refs == 1);
+  pthread_mutex_unlock(&table.lock);
+
+  /* Object 2 has a live inherited slot plus a parent pin: the child's refs
+   * must drop to the one inherited descriptor. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv_live) == 0);
+  obj_live = install_covered_endpoint(sv_live[1]);
+  make_addr(&sin, "127.0.0.1", 0);
+  CHECK(bind(sv_live[1], (struct sockaddr *)&sin, sizeof(sin)) == 0);
+  res_live = obj_live->reservation_fd;
+  CHECK(res_live >= 0);
+  CHECK(pxy_table_pin(sv_live[1], &ref_live) == 1 && ref_live.obj == obj_live);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj_live->refs == 2);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(count_covered_slots() == slots_base + 1);
+  CHECK(count_objects() == objects_base + 2);
+
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    alarm(30);
+    /* Only the live object survives, with refs equal to its one slot. */
+    CHECK_CHILD(count_covered_slots() == slots_base + 1);
+    CHECK_CHILD(count_objects() == objects_base + 1);
+    pthread_mutex_lock(&table.lock);
+    CHECK_CHILD(obj_live->refs == 1);
+    pthread_mutex_unlock(&table.lock);
+    /* The pin-only object's inherited reservation fd was closed by its free. */
+    errno = 0;
+    CHECK_CHILD(real_fcntl(res_pin, F_GETFD) == -1 && errno == EBADF);
+    /* The live object still owns its inherited reservation fd. */
+    CHECK_CHILD(real_fcntl(res_live, F_GETFD) >= 0);
+    /* Closing the last child slot frees the object and its reservation. */
+    CHECK_CHILD(close(sv_live[1]) == 0);
+    CHECK_CHILD(count_covered_slots() == slots_base);
+    CHECK_CHILD(count_objects() == objects_base);
+    errno = 0;
+    CHECK_CHILD(real_fcntl(res_live, F_GETFD) == -1 && errno == EBADF);
+    _exit(42);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  /* Parent pin references, slots, objects and reservation fds are unchanged. */
+  CHECK(count_covered_slots() == slots_base + 1);
+  CHECK(count_objects() == objects_base + 2);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj_pin->refs == 1 && obj_live->refs == 2);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(real_fcntl(res_pin, F_GETFD) >= 0);
+  CHECK(real_fcntl(res_live, F_GETFD) >= 0);
+
+  /* Unpinning and closing in the parent releases both objects normally. */
+  pxy_fd_ref_unpin(&ref_pin);
+  CHECK(count_covered_slots() == slots_base + 1);
+  CHECK(count_objects() == objects_base + 1);
+  errno = 0;
+  CHECK(real_fcntl(res_pin, F_GETFD) == -1 && errno == EBADF);
+  pxy_fd_ref_unpin(&ref_live);
+  pthread_mutex_lock(&table.lock);
+  CHECK(obj_live->refs == 1);
+  pthread_mutex_unlock(&table.lock);
+  CHECK(close(sv_live[1]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+  errno = 0;
+  CHECK(real_fcntl(res_live, F_GETFD) == -1 && errno == EBADF);
+  CHECK(close(sv_pin[0]) == 0);
+  CHECK(close(sv_live[0]) == 0);
+}
+
 /* Lock contention while fork() runs: two parent threads keep table.lock and
  * the object locks busy at the fork instant. The atfork prepare handler must
  * serialize with them, the parent handler must release everything, and the
@@ -7248,6 +7349,7 @@ int main(int argc, char **argv) {
   test_close_foreign_and_reuse();
   test_concurrent_close_send_reuse();
   test_fork_child_state_and_independence();
+  test_fork_recomputes_pinned_refs();
   test_fork_multithreaded_no_deadlock();
   test_fork_race_in_flight_close();
   test_exec_keeps_uncovered_fd();

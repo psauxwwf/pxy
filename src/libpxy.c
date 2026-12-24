@@ -829,9 +829,40 @@ static void pxy_fork_parent(void) {
 }
 
 static void pxy_fork_child(void) {
+  size_t keep = 0;
+  /* The child inherits only the descriptors in its own copy of the table.
+   * Parent threads may have held transient pins (refs > descriptors) while
+   * blocked in I/O at the fork instant; those pins do not exist in the child,
+   * so rebuild every refcount from the inherited slots instead of trusting
+   * the copied counts. Reinitialize each object lock before any object can be
+   * destroyed, while no other threads exist in the child. */
   for (size_t i = 0; i < table.nobjects; i++) {
     struct pxy_socket *obj = table.objects[i];
     (void)pthread_mutex_init(&obj->lock, NULL);
+    obj->refs = 0;
+  }
+  for (size_t fd = 0; fd < table.nfds; fd++) {
+    struct pxy_fd_entry *slot = &table.fds[fd];
+    if (slot->state == PXY_SLOT_EMPTY || !slot->obj)
+      continue;
+    /* A close in flight in the parent has no thread to finish it in the
+     * child; let the slot count as an inherited descriptor again so the
+     * child owns releasing it (a stale kernel fd is reaped on next use). */
+    if (slot->state == PXY_SLOT_CLOSING)
+      slot->state = PXY_SLOT_COVERED;
+    slot->obj->refs++;
+  }
+  (void)pthread_mutex_init(&table.lock, NULL);
+  pxy_internal_depth = 0;
+  /* Compact the registry in place, freeing objects with no inherited
+   * descriptor (for example ones kept alive only by a parent pin). */
+  for (size_t i = 0; i < table.nobjects; i++) {
+    struct pxy_socket *obj = table.objects[i];
+    if (obj->refs == 0) {
+      obj->transport = PXY_TRANSPORT_CLOSED;
+      pxy_socket_free(obj);
+      continue;
+    }
     /* The endpoint and its socket filter are shared with the parent; keep
      * the parent's committed peer admissible in child-installed filters. */
     if (obj->kernel_filter && obj->connected) {
@@ -839,8 +870,9 @@ static void pxy_fork_child(void) {
       obj->shared_synthetic = obj->peer_synthetic;
       obj->has_shared_peer = 1;
     }
+    table.objects[keep++] = obj;
   }
-  (void)pthread_mutex_init(&table.lock, NULL);
+  table.nobjects = keep;
   (void)pthread_cond_init(&table.close_cond, NULL);
   table.active_closes = 0;
   pxy_internal_depth = 0;
