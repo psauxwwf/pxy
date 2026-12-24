@@ -1598,23 +1598,81 @@ func TestUDPProxyRelayControlClose(t *testing.T) {
 	// then blocks on stdin: both relay sockets stay open (a third, short-lived
 	// socket connected and closed before the block, and its relay is already
 	// gone), and the primary echo saw one distinct relay source port per
-	// association. Releasing the client exits the process, the broker drops
-	// both control connections, and the mock tears down both relays and their
-	// goroutines promptly.
+	// association. Stage 15.8: while the client is still held open, the
+	// mock's own observation proves the datagrams crossed the relay — both
+	// associations, every payload in both directions and the relay ports that
+	// delivered to each echo. Releasing the client exits the process, the
+	// broker drops both control connections, and the mock tears down both
+	// relays and their goroutines promptly.
 	primary := localUDPEcho(t)
 	alt := localUDPEcho(t)
 	p := mockProxy(t, "socks5", "", "", "", false)
 	cmd, release, out := startUDPSend(t, p, primary, alt)
 	waitUDPPayloads(t, primary, udpSendPrimaryPayloads)
 	waitUDPPayloads(t, alt, []string{"explicit-override"})
-	relayPorts := make(map[int]bool)
-	for _, rec := range primary.records() {
-		if rec.from != nil && rec.from.Port != 0 {
-			relayPorts[rec.from.Port] = true
+	// Stage 15.8: the client-side payload checks would also pass for a
+	// datagram path that bypasses the relay, so the mock's own observation
+	// must prove the traffic crossed it. Both held-open sockets made one UDP
+	// ASSOCIATE request each (the short-lived disconnected socket never sends
+	// a datagram and never associates), with command 3, the no-authentication
+	// method and a nonzero advertised client endpoint. All ten datagrams
+	// crossed the relay in both directions — nine toward the primary echo and
+	// the override toward the alternate, each echoed back — and the relay
+	// ports that delivered to each echo are exactly the source ports that
+	// echo observed, so no delivery is attributed to the wrong association.
+	// The two associations interleave, so payloads are compared as sets.
+	requests := p.waitSocks5Requests(t, 2)
+	if len(requests) != 2 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 2 associations", len(requests))
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+			t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
 		}
 	}
-	if len(relayPorts) != 2 {
-		t.Fatalf("primary echo saw relay source ports %v, want one per association", relayPorts)
+	total := 2 * (len(udpSendPrimaryPayloads) + 1)
+	datagrams := p.waitRelayDatagrams(t, total)
+	if len(datagrams) != total {
+		t.Fatalf("relay recorded %d datagrams, want exactly %d", len(datagrams), total)
+	}
+	primaryWant := slices.Clone(udpSendPrimaryPayloads)
+	slices.Sort(primaryWant)
+	for _, tc := range []struct {
+		name string
+		s    *udpEchoServer
+		want []string
+	}{
+		{"primary", primary, primaryWant},
+		{"alternate", alt, []string{"explicit-override"}},
+	} {
+		outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", tc.s.port))
+		if len(outbound) != len(tc.want) || len(inbound) != len(tc.want) {
+			t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the %s echo, want %d each",
+				len(outbound), len(inbound), tc.name, len(tc.want))
+		}
+		if got := sortedPayloads(outbound); !slices.Equal(got, tc.want) {
+			t.Fatalf("relay delivered %q toward the %s echo, want %q", got, tc.name, tc.want)
+		}
+		if got := sortedPayloads(inbound); !slices.Equal(got, tc.want) {
+			t.Fatalf("relay returned %q from the %s echo, want %q", got, tc.name, tc.want)
+		}
+		seen := make(map[int]bool)
+		for _, rec := range tc.s.records() {
+			if rec.from != nil && rec.from.Port != 0 {
+				seen[rec.from.Port] = true
+			}
+		}
+		delivered := make(map[int]bool, len(outbound))
+		for _, rec := range outbound {
+			delivered[rec.relay] = true
+		}
+		if !maps.Equal(seen, delivered) {
+			t.Fatalf("%s echo saw relay source ports %v, mock recorded delivery from %v",
+				tc.name, seen, delivered)
+		}
 	}
 	p.waitRelays(t, 2)
 	release()
