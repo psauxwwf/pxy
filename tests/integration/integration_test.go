@@ -2642,6 +2642,160 @@ func TestUDPProxyControlDrop(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+func TestUDPProxyControlDropRecovery(t *testing.T) {
+	// Stage 16.5: the control-connection drop of Stage 15.4 with observation
+	// of the released old association's resources and of the accepted Stage
+	// 6.8 recovery policy. The client's first association dies with its
+	// control connection (the udp-drop pins), but the client and its broker
+	// stay alive: the test then observes mid-flight that the mock's relay of
+	// the dead association is gone (no socket, no goroutine) and its relay
+	// datagram store is frozen, and only then releases the client. Recovery
+	// follows Stage 6.8's only path — a fresh socket() sends a new
+	// ConnectUDP request and the alive broker sets up a new association, so
+	// the mock sees a second UDP ASSOCIATE and the fresh datagram round-trips
+	// through a new relay (the old relay's goroutine had already exited, so
+	// any later record belongs to the new association's relay). The client
+	// holds the new association open until the test has pinned that exactly
+	// one relay — the new one — is open, then exits and releases everything.
+	udpEcho := localUDPEcho(t)
+	p := mockProxyMode(t, "socks5", "", "", "", false, mockFailDrop)
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(proxyUDPConf(p)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--file", path,
+		client, "udp-recover", "127.0.0.1", udpEcho.port)
+	cmd.Env = cleanEnv()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	var out bytes.Buffer
+	dropped := make(chan struct{})
+	recovered := make(chan struct{})
+	var droppedOnce, recoveredOnce sync.Once
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			out.WriteString(scanner.Text())
+			out.WriteString("\n")
+			switch scanner.Text() {
+			case "dropped":
+				droppedOnce.Do(func() { close(dropped) })
+			case "recovered":
+				recoveredOnce.Do(func() { close(recovered) })
+			}
+		}
+	}()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dropped:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatalf("client never observed the control drop: %s", out.String())
+	}
+	// The drop alone — the client and its broker are still running — released
+	// the dead association's relay at the mock: no relay socket and no relay
+	// goroutine is left.
+	p.waitRelays(t, 0)
+	// With the relay goroutine exited, its datagram records are final: the
+	// dead association relayed exactly one datagram toward the echo, and the
+	// store freezes — nothing flows for the dead association while nothing
+	// new is sent.
+	datagrams := p.waitRelayDatagrams(t, 1)
+	outbound, _ := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", udpEcho.port))
+	if len(outbound) != 1 || string(outbound[0].payload) != "dropped" {
+		t.Fatalf("dead association's relay recorded %d datagrams toward the echo, want exactly one \"dropped\"", len(outbound))
+	}
+	frozen := len(p.relayDatagrams())
+	records := waitUDPRecords(t, udpEcho, 1)
+	if len(records) != 1 || string(records[0].payload) != "dropped" {
+		t.Fatalf("echo recorded %d datagrams after the drop, want exactly one \"dropped\"", len(records))
+	}
+	time.Sleep(250 * time.Millisecond)
+	if now := len(p.relayDatagrams()); now != frozen {
+		t.Fatalf("relay datagram store grew from %d to %d after the control drop", frozen, now)
+	}
+	if now := udpEcho.records(); len(now) != 1 {
+		t.Fatalf("echo recorded %d datagrams after the freeze window, want still 1", len(now))
+	}
+	// Release the client into Stage 6.8's recovery: a fresh socket() makes
+	// the alive broker set up a new association and round-trip a datagram.
+	if _, err := stdin.Write([]byte{'x'}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-recovered:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatalf("client never recovered with a fresh socket: %s", out.String())
+	}
+	// While the client holds the new association open, exactly one relay —
+	// the new association's — is open at the mock; the old one never came
+	// back and no third association exists.
+	p.waitRelays(t, 1)
+	// The second release byte ends the client through the normal close path.
+	if _, err := stdin.Write([]byte{'y'}); err != nil {
+		t.Fatal(err)
+	}
+	stdin.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatalf("client did not exit after recovery: %s", out.String())
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP control-drop recovery client: %v\n%s", err, out.String())
+	}
+	// Resource boundedness after recovery and exit: every relay is gone.
+	p.waitRelays(t, 0)
+	// Exactly two associations were made, both plain UDP ASSOCIATE requests
+	// with a nonzero advertised client endpoint: the dropped one and the
+	// fresh socket's. The dropped association was not revived in place.
+	requests := p.waitSocks5Requests(t, 2)
+	if len(requests) != 2 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want exactly 2 associations", len(requests))
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+			t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+		}
+	}
+	// The echo received exactly the two datagrams, in phase order: the one
+	// that triggered the drop and the fresh association's.
+	records = waitUDPRecords(t, udpEcho, 2)
+	if len(records) != 2 || string(records[0].payload) != "dropped" ||
+		string(records[1].payload) != "recovered" {
+		t.Fatalf("echo recorded %v, want [dropped recovered]", records)
+	}
+	outbound, _ = relayedToward(p.relayDatagrams(), net.JoinHostPort("127.0.0.1", udpEcho.port))
+	if got := sortedPayloads(outbound); !slices.Equal(got, []string{"dropped", "recovered"}) {
+		t.Fatalf("relays delivered %q toward the echo, want [dropped recovered]", got)
+	}
+	// The broker logged the lost control connection of the first association
+	// exactly once (the launcher runs without --quiet); the fresh
+	// association's normal close stays silent.
+	if n := strings.Count(out.String(), "udp association closed"); n != 1 {
+		t.Fatalf("broker logged %d association-closed warnings, want exactly 1: %s",
+			n, out.String())
+	}
+}
+
 func TestUDPProxyRelayConcurrentAssociations(t *testing.T) {
 	// Stage 15.2: concurrent UDP ASSOCIATE clients each get their own relay on
 	// one mock. All four relay sockets (two held-open sending sockets per

@@ -2988,6 +2988,96 @@ static void udp_drop_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 16.5: control-connection drop and the accepted recovery policy with
+ * observation of the released old association's resources. Phase 1 repeats
+ * the udp-drop pins: the association's first datagram triggers the mock's
+ * abrupt control close (RST), the endpoint dies for good (ECONNRESET on
+ * receive and repeat, EPIPE/ECONNRESET on the next send, Stage 6.8) and the
+ * client closes it. It then prints "dropped" and blocks on one stdin byte so
+ * the test can observe, while this client and its broker are still running,
+ * that the old association's relay resources are released at the mock.
+ * Released, phase 2 exercises Stage 6.8's only recovery path: a fresh
+ * socket() sends a new ConnectUDP request, the broker (still alive) sets up a
+ * new association and the datagram round-trips through the new relay. The
+ * client prints "recovered" and blocks again, holding the new association's
+ * relay open for the test's boundedness assertions, and closes it cleanly on
+ * the second release byte. */
+static void udp_recover_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[128];
+	struct timespec start;
+	ssize_t n;
+	int reset = 0;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(sendto(fd, "dropped", 7, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 7);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	while (!reset) {
+		CHECK(udp_elapsed_ms(&start) < 5000);
+		errno = 0;
+		n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+		if (n >= 0) {
+			/* The echo reply may arrive before the teardown does. */
+			CHECK(n == 7 && memcmp(buf, "dropped", 7) == 0);
+			continue;
+		}
+		if (errno == ECONNRESET) {
+			reset = 1;
+		} else {
+			CHECK(UDP_EAGAIN);
+		}
+		struct timespec pause = {0, 10 * 1000 * 1000L};
+		while (nanosleep(&pause, &pause) != 0 && errno == EINTR)
+			;
+	}
+	errno = 0;
+	CHECK(recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL) == -1);
+	CHECK(errno == ECONNRESET);
+	errno = 0;
+	n = sendto(fd, "after-drop", 10, 0, (struct sockaddr *)&echo,
+	           sizeof(echo));
+	CHECK(n == -1 && (errno == EPIPE || errno == ECONNRESET));
+	CHECK(close(fd) == 0);
+
+	/* The test now pins the released old association's resources while this
+	 * client and its broker are still alive. */
+	printf("dropped\n");
+	fflush(stdout);
+	char release;
+	CHECK(read(STDIN_FILENO, &release, 1) == 1);
+
+	/* Recovery per Stage 6.8: the application creates a new socket; the
+	 * broker is alive, so the fresh covered socket activates a new
+	 * association and round-trips through its new relay. */
+	int fd2 = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd2 >= 0);
+	check_udp_endpoint(fd2);
+	CHECK(sendto(fd2, "recovered", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	for (;;) {
+		CHECK(udp_elapsed_ms(&start) < 5000);
+		errno = 0;
+		n = recvfrom(fd2, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+		if (n == 9 && memcmp(buf, "recovered", 9) == 0)
+			break;
+		CHECK(n == -1 && UDP_EAGAIN);
+		struct timespec pause = {0, 10 * 1000 * 1000L};
+		while (nanosleep(&pause, &pause) != 0 && errno == EINTR)
+			;
+	}
+	/* Hold the new association open (relay allocated) until the test has
+	 * pinned its resources, then leave through the normal close path. */
+	printf("recovered\n");
+	fflush(stdout);
+	CHECK(read(STDIN_FILENO, &release, 1) == 1);
+	CHECK(close(fd2) == 0);
+}
+
 /* The broker dies while the activated association is open (Stage 5.3 planned
  * verification, 16.4): the test kills the broker process while this client
  * waits on stdin, so the association has no datagram and no relay. The covered
@@ -3440,6 +3530,8 @@ int main(int argc, char **argv) {
 		udp_noecho_ops(host, port);
 	} else if (!strcmp(mode, "udp-drop")) {
 		udp_drop_ops(host, port);
+	} else if (!strcmp(mode, "udp-recover")) {
+		udp_recover_ops(host, port);
 	} else if (!strcmp(mode, "udp-broker-death")) {
 		udp_broker_death(host, port);
 	} else if (!strcmp(mode, "udp-connected")) {
