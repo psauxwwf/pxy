@@ -963,6 +963,14 @@ func TestUDPDontWait(t *testing.T) {
 	})
 }
 
+func TestUDPNonblock(t *testing.T) {
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-nonblock", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP nonblock client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"nb-fsetfl", "nb-restored"})
+}
+
 func TestUDPZeroPayload(t *testing.T) {
 	echo := localUDPEcho(t)
 	if out, err := invoke(t, directUDPConf(), "udp-zero", "127.0.0.1", echo.port); err != nil {

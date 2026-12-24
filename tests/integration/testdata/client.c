@@ -1932,6 +1932,72 @@ static void udp_dontwait_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 13.1 with the real broker: O_NONBLOCK raised after activation with
+ * fcntl(F_SETFL) (12.4) on a socket created blocking reaches the endpoint.
+ * Before any datagram every receive form returns EAGAIN immediately, with
+ * and without MSG_DONTWAIT; a nonblocking datagram exchange with the echo
+ * works; clearing O_NONBLOCK restores blocking behavior. */
+static void udp_nonblock_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[64];
+	struct timespec start;
+	int flags;
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	check_flags(fd, 0, 0);
+
+	/* MSG_DONTWAIT on the blocking socket: immediate EAGAIN, not a wait. */
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(udp_elapsed_ms(&start) < 100);
+
+	/* Raise O_NONBLOCK after activation through the fcntl hook. */
+	flags = fcntl(fd, F_GETFL);
+	CHECK(flags >= 0);
+	CHECK(fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
+	check_flags(fd, 1, 0);
+
+	/* Empty queue: plain and MSG_DONTWAIT receives are identical EAGAIN. */
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), 0) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+	CHECK(udp_elapsed_ms(&start) < 100);
+	check_flags(fd, 1, 0);
+
+	/* A nonblocking datagram exchange with the echo still works. */
+	CHECK(sendto(fd, "nb-fsetfl", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	udp_wait_readable(fd);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 9 && memcmp(buf, "nb-fsetfl", 9) == 0);
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* Clearing O_NONBLOCK through the hook restores blocking behavior and
+	 * the exchange still works. */
+	flags = fcntl(fd, F_GETFL);
+	CHECK(flags >= 0);
+	CHECK(fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0);
+	check_flags(fd, 0, 0);
+	CHECK(sendto(fd, "nb-restored", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 11 && memcmp(buf, "nb-restored", 11) == 0);
+
+	CHECK(close(fd) == 0);
+}
+
 /* MSG_PEEK (11.7): the next datagram is returned with its source without
  * being consumed, so repeated peeks and the following receive all see the
  * same data. Short buffers, MSG_TRUNC and zero-length datagrams follow the
@@ -2617,6 +2683,8 @@ int main(int argc, char **argv) {
 		udp_trunc_ops(host, port);
 	} else if (!strcmp(mode, "udp-dontwait")) {
 		udp_dontwait_ops(host, port);
+	} else if (!strcmp(mode, "udp-nonblock")) {
+		udp_nonblock_ops(host, port);
 	} else if (!strcmp(mode, "udp-zero")) {
 		udp_zero_ops(host, port);
 	} else if (!strcmp(mode, "udp-short")) {

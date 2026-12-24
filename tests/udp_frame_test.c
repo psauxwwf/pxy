@@ -1380,6 +1380,173 @@ static void test_dontwait_independent_of_nonblock(void) {
   CHECK(real_close(full[0]) == 0 && real_close(full[1]) == 0);
 }
 
+/* Stage 13.1: O_NONBLOCK and MSG_DONTWAIT follow one EAGAIN contract on the
+ * covered UDP path. On a blocking endpoint MSG_DONTWAIT fails at once while
+ * the plain call waits (bounded by SO_RCVTIMEO/SO_SNDTIMEO); O_NONBLOCK set
+ * after activation through the fcntl hook's F_SETFL forwarding (12.4) and
+ * SOCK_NONBLOCK at creation behave exactly like MSG_DONTWAIT on the same
+ * calls: EAGAIN on an empty receive queue and on a full send queue, never a
+ * block and never another errno such as EIO, and draining the queue restores
+ * sendability. The timing assertions and the alarm() watchdog in main bound
+ * every wait. */
+static struct pxy_socket *install_covered_endpoint(int fd);
+static void connect_test_socket(struct pxy_socket *obj,
+                                const struct sockaddr_in *dest);
+static void test_nonblock_contract(void) {
+  int sv[2], nb[2], queued = 0;
+  struct pxy_socket *obj, obj2;
+  struct sockaddr_in src;
+  unsigned char buf[32], raw[64];
+  struct timeval tv = {0, 80000};
+  pthread_t thread;
+  struct delayed_io job;
+  long long started, waited;
+
+  /* Covered endpoint with O_NONBLOCK raised after activation, through the
+   * fcntl hook's F_SETFL forwarding (Stage 12.4). */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&src, "203.0.113.9", 9000);
+  connect_test_socket(obj, &src);
+  CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) == 0);
+
+  /* Blocking fd + MSG_DONTWAIT, empty queue: EAGAIN at once, not a wait. */
+  started = monotonic_ms();
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(monotonic_ms() - started < 100);
+
+  /* F_SETFL reaches the endpoint and changes the next receive: the plain
+   * call joins MSG_DONTWAIT in immediate EAGAIN and the flag survives. */
+  CHECK(fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+  CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) != 0);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == -1);
+  CHECK(IS_EAGAIN);
+  started = monotonic_ms();
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(monotonic_ms() - started < 100);
+  CHECK((fcntl(sv[1], F_GETFL) & O_NONBLOCK) != 0);
+
+  /* Full send queue on the same nonblocking fd: EAGAIN for both flag
+   * choices, nothing queued on failure. */
+  for (;;) {
+    errno = 0;
+    if (send(sv[1], "f", 1, 0) == 1) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  CHECK(queued > 0);
+  errno = 0;
+  CHECK(send(sv[1], "f", 1, MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  errno = 0;
+  CHECK(send(sv[1], "f", 1, 0) == -1);
+  CHECK(IS_EAGAIN);
+
+  /* Back to blocking through the hook: MSG_DONTWAIT still fails at once on
+   * the full queue, SO_SNDTIMEO bounds the plain call with EAGAIN. */
+  CHECK(fcntl(sv[1], F_SETFL, 0) == 0);
+  started = monotonic_ms();
+  errno = 0;
+  CHECK(send(sv[1], "f", 1, MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(monotonic_ms() - started < 100);
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0);
+  started = monotonic_ms();
+  errno = 0;
+  CHECK(send(sv[1], "f", 1, 0) == -1);
+  CHECK(IS_EAGAIN);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 70 && waited < 1000);
+  /* Disable the timeout again so the drain wait below is unbounded. */
+  struct timeval none = {0, 0};
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none)) == 0);
+
+  /* A drainer empties the queue and the next blocking send succeeds: full
+   * queue is recoverable backpressure, not a dead endpoint. */
+  job.fd = sv[0];
+  job.write = 0;
+  job.len = (size_t)queued;
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  started = monotonic_ms();
+  CHECK(send(sv[1], "d", 1, 0) == 1);
+  CHECK(monotonic_ms() - started >= 150);
+  CHECK(pthread_join(thread, NULL) == 0);
+  CHECK(real_recv(sv[0], raw, sizeof(raw), MSG_DONTWAIT) ==
+        (ssize_t)UDP_FRAME_HEADER_SIZE + 1);
+  CHECK(raw[UDP_FRAME_HEADER_SIZE] == 'd');
+
+  /* SO_RCVTIMEO observable: the blocking receive returns EAGAIN after the
+   * timeout, while MSG_DONTWAIT on the same fd is still immediate. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+  started = monotonic_ms();
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == -1);
+  CHECK(IS_EAGAIN);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 70 && waited < 1000);
+  started = monotonic_ms();
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(monotonic_ms() - started < 100);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* SOCK_NONBLOCK at creation (the flag Stage 3.4 preserves onto the
+   * endpoint): the same contract with the internal helpers on a raw
+   * socketpair, receive and send alike. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, nb) == 0);
+  CHECK((fcntl(nb[1], F_GETFL) & O_NONBLOCK) != 0);
+  init_test_socket(&obj2);
+  connect_test_socket(&obj2, &src);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(nb[1], &obj2, buf, sizeof(buf), 0, NULL, NULL) ==
+        -1);
+  CHECK(IS_EAGAIN);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(nb[1], &obj2, buf, sizeof(buf), MSG_DONTWAIT,
+                             NULL, NULL) == -1);
+  CHECK(IS_EAGAIN);
+  queued = 0;
+  for (;;) {
+    errno = 0;
+    if (pxy_udp_send_message(nb[1], &obj2, "f", 1, 0,
+                             (const struct sockaddr *)&src,
+                             sizeof(src)) == 1) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  errno = 0;
+  CHECK(pxy_udp_send_message(nb[1], &obj2, "f", 1, MSG_DONTWAIT,
+                             (const struct sockaddr *)&src,
+                             sizeof(src)) == -1);
+  CHECK(IS_EAGAIN);
+  for (int i = 0; i < queued; i++)
+    CHECK(real_recv(nb[0], raw, sizeof(raw), 0) ==
+          (ssize_t)UDP_FRAME_HEADER_SIZE + 1);
+  errno = 0;
+  CHECK(real_recv(nb[0], raw, sizeof(raw), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+
+  destroy_test_socket(&obj2);
+  CHECK(real_close(nb[0]) == 0 && real_close(nb[1]) == 0);
+}
+
 /* Zero-length datagrams: send(NULL, 0), sendto(NULL, 0) and sendmsg with no
  * or empty iovecs each produce one 8-byte frame, and every receive API
  * returns 0 for it (never EOF/EAGAIN) while keeping queue order. read() and
@@ -4479,6 +4646,9 @@ static void test_exec_closes_cloexec_fd(void) {
 int main(int argc, char **argv) {
   initialize();
   CHECK(real_sendmsg != NULL);
+  /* Stage 13.1 watchdog: an unexpected blocking regression must kill the
+   * run (SIGALRM default action) instead of stalling the suite forever. */
+  alarm(180);
   /* Re-exec'd child images for the Stage 12.7 exec tests: a fresh program
    * image with a fresh shim constructor and empty table. */
   if (argc >= 3 && !strcmp(argv[1], "udp-exec-uncovered"))
@@ -4500,6 +4670,7 @@ int main(int argc, char **argv) {
   test_peek_keeps_datagram_and_source();
   test_trunc_reports_full_length();
   test_dontwait_independent_of_nonblock();
+  test_nonblock_contract();
   test_zero_length_datagrams();
   test_short_buffer_keeps_next_datagram();
   test_unsupported_flags_rejected_before_io();
