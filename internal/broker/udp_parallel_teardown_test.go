@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"runtime"
@@ -313,9 +314,7 @@ func TestServeCancellationWithParallelAssociations(t *testing.T) {
 		t.Fatalf("registered associations = %d, want %d", len(s.associations), n)
 	}
 	byID := make(map[uint64]*udpAssociation, n)
-	for id, a := range s.associations {
-		byID[id] = a
-	}
+	maps.Copy(byID, s.associations)
 	s.mu.Unlock()
 	assocs := make([]*udpAssociation, n)
 	prefix := fmt.Sprintf("@pxy-u-%s-", s.token)
