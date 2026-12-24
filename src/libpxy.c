@@ -74,7 +74,8 @@ enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
  * brokers log an unsupported version or unknown opcode unless quiet; do not
  * change PROTOCOL_VERSION/MESSAGE_SIZE without the Stage 4.7 compatibility
  * window. ConnectUDP and the UDP send/recv hooks (send, sendto, recv,
- * recvfrom, sendmsg, recvmsg, read, write, readv, writev) use these. */
+ * recvfrom, sendmsg, recvmsg, sendmmsg, recvmmsg, read, write, readv,
+ * writev) use these. */
 #ifndef IOV_MAX
 #define IOV_MAX 1024
 #endif
@@ -2421,6 +2422,46 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
     }
   }
   return real_recvmsg(fd, msg, flags);
+}
+
+/* Stage 13.5: batched datagram I/O is outside the MVP (API matrix 2.8). On a
+ * covered UDP fd both calls are intercepted and fail explicitly with ENOSYS,
+ * never falling through to the application fd: there sendmmsg would write raw
+ * frames the broker cannot parse, and on any native UDP fd it would be a
+ * silent direct send bypassing the association. Every vector length is
+ * rejected, including vlen == 0, so the rejection is unconditional. Other
+ * descriptors keep the native libc batching path. */
+int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+  }
+  return real_sendmmsg(fd, msgvec, vlen, flags);
+}
+
+int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
+             struct timespec *timeout) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+  }
+  return real_recvmmsg(fd, msgvec, vlen, flags, timeout);
 }
 
 ssize_t read(int fd, void *buf, size_t len) {

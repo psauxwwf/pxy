@@ -1006,6 +1006,20 @@ func TestUDPEpoll(t *testing.T) {
 	})
 }
 
+func TestUDPMmsg(t *testing.T) {
+	// Stage 13.5 through the real broker: sendmmsg and recvmmsg are
+	// intercepted on covered sockets and fail explicitly with ENOSYS, so a
+	// batch can neither feed raw frames to the broker nor send anything to
+	// the destination directly; the association keeps working afterwards
+	// (the plain sendto is echoed), while a native AF_UNIX datagram
+	// socketpair still batches through libc.
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-mmsg", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP mmsg client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"mmsg-echo"})
+}
+
 func TestUDPZeroPayload(t *testing.T) {
 	echo := localUDPEcho(t)
 	if out, err := invoke(t, directUDPConf(), "udp-zero", "127.0.0.1", echo.port); err != nil {

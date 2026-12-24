@@ -1999,6 +1999,70 @@ static void udp_nonblock_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 13.5 with the real broker: sendmmsg and recvmmsg are intercepted on
+ * covered sockets and fail explicitly with ENOSYS, so no raw frame can reach
+ * the broker or a batch a datagram straight to the destination; afterwards a
+ * plain sendto on the same socket still works and is echoed, proving the
+ * rejection did not disturb the association, while a native AF_UNIX datagram
+ * socketpair keeps kernel batching. */
+static void udp_mmsg_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct mmsghdr out[2], in[2];
+	struct iovec siov[2] = {{"batch", 5}, {"", 0}};
+	struct iovec niov[2] = {{NULL, 0}, {"native", 6}};
+	char buf[2][64];
+	int pair[2];
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	memset(out, 0, sizeof(out));
+	out[0].msg_hdr.msg_name = &echo;
+	out[0].msg_hdr.msg_namelen = sizeof(echo);
+	out[0].msg_hdr.msg_iov = &siov[0];
+	out[0].msg_hdr.msg_iovlen = 1;
+	out[1].msg_hdr.msg_name = &echo;
+	out[1].msg_hdr.msg_namelen = sizeof(echo);
+	out[1].msg_hdr.msg_iov = &siov[1];
+	out[1].msg_hdr.msg_iovlen = 1;
+	errno = 0;
+	CHECK(sendmmsg(fd, out, 2, 0) == -1 && errno == ENOSYS);
+	memset(in, 0, sizeof(in));
+	errno = 0;
+	CHECK(recvmmsg(fd, in, 2, MSG_DONTWAIT, NULL) == -1 && errno == ENOSYS);
+
+	/* The association survived the rejected calls untouched. */
+	CHECK(sendto(fd, "mmsg-echo", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	memset(buf, 0, sizeof(buf));
+	CHECK(recv(fd, buf, sizeof(buf), 0) == 9);
+	CHECK(memcmp(buf, "mmsg-echo", 9) == 0);
+	CHECK(close(fd) == 0);
+
+	/* Non-covered descriptors keep the native libc batching path. */
+	CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+	memset(out, 0, sizeof(out));
+	out[0].msg_hdr.msg_iov = &niov[0];
+	out[0].msg_hdr.msg_iovlen = 1;
+	out[1].msg_hdr.msg_iov = &niov[1];
+	out[1].msg_hdr.msg_iovlen = 1;
+	CHECK(sendmmsg(pair[0], out, 2, 0) == 2);
+	CHECK(out[0].msg_len == 0 && out[1].msg_len == 6);
+	memset(in, 0, sizeof(in));
+	struct iovec riov[2] = {{buf[0], sizeof(buf[0])},
+	                        {buf[1], sizeof(buf[1])}};
+	in[0].msg_hdr.msg_iov = &riov[0];
+	in[0].msg_hdr.msg_iovlen = 1;
+	in[1].msg_hdr.msg_iov = &riov[1];
+	in[1].msg_hdr.msg_iovlen = 1;
+	CHECK(recvmmsg(pair[1], in, 2, MSG_DONTWAIT, NULL) == 2);
+	CHECK(in[0].msg_len == 0 && in[1].msg_len == 6);
+	CHECK(memcmp(buf[1], "native", 6) == 0);
+	CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+}
+
 /* Stage 13.2 with the real broker: poll and select are not intercepted, so
  * readiness on the covered socket is the kernel readiness of the endpoint.
  * Before any datagram POLLIN is absent and POLLOUT is set and a bounded wait
@@ -2928,6 +2992,8 @@ int main(int argc, char **argv) {
 		udp_poll_ops(host, port);
 	} else if (!strcmp(mode, "udp-epoll")) {
 		udp_epoll_ops(host, port);
+	} else if (!strcmp(mode, "udp-mmsg")) {
+		udp_mmsg_ops(host, port);
 	} else if (!strcmp(mode, "udp-zero")) {
 		udp_zero_ops(host, port);
 	} else if (!strcmp(mode, "udp-short")) {

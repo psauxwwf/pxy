@@ -2743,6 +2743,111 @@ static void test_unsupported_flags_rejected_before_io(void) {
   CHECK(real_close(sv[0]) == 0);
 }
 
+/* Stage 13.5: sendmmsg and recvmmsg stay outside the MVP (API matrix 2.8).
+ * On a covered UDP fd both fail explicitly with ENOSYS before any I/O: no
+ * raw frame reaches the fake broker peer and no queued datagram is touched,
+ * whatever the entries contain (addresses, zero-length payloads, vlen 0, a
+ * recvmmsg timeout). On non-covered descriptors the calls pass through to
+ * libc and kernel batching keeps working. */
+static void test_mmsg_covered_reject_and_native_passthrough(void) {
+  int sv[2], ns[2];
+  struct sockaddr_in dest;
+  unsigned char frame[64], buf[2][16];
+  struct iovec siov[2] = {{"mmsg", 4}, {"", 0}};
+  struct iovec niov[2] = {{NULL, 0}, {"native", 6}};
+  struct mmsghdr out[2], in[2];
+  struct timespec ts = {0, 50 * 1000 * 1000}; /* 50 ms, never waited on */
+  size_t len;
+
+  CHECK(real_sendmmsg != NULL && real_recvmmsg != NULL);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  struct pxy_socket *obj = install_covered_endpoint(sv[1]);
+  make_addr(&dest, "192.0.2.50", 5050);
+  connect_test_socket(obj, &dest);
+
+  /* A connected covered socket would normally route these entries; both
+   * batched calls are rejected instead, the entries keep their sentinels
+   * and the fake broker peer receives nothing. */
+  memset(out, 0, sizeof(out));
+  out[0].msg_len = 0x5A5A;
+  out[0].msg_hdr.msg_name = &dest;
+  out[0].msg_hdr.msg_namelen = sizeof(dest);
+  out[0].msg_hdr.msg_iov = &siov[0];
+  out[0].msg_hdr.msg_iovlen = 1;
+  out[1].msg_len = 0x5A5A;
+  out[1].msg_hdr.msg_name = &dest;
+  out[1].msg_hdr.msg_namelen = sizeof(dest);
+  out[1].msg_hdr.msg_iov = &siov[1]; /* zero-length payload entry */
+  out[1].msg_hdr.msg_iovlen = 1;
+  errno = 0;
+  CHECK(sendmmsg(sv[1], out, 2, 0) == -1 && errno == ENOSYS);
+  CHECK(out[0].msg_len == 0x5A5A && out[1].msg_len == 0x5A5A);
+  expect_endpoint_empty(sv[0]);
+
+  /* vlen == 0 is rejected too: no silent empty-batch success. */
+  errno = 0;
+  CHECK(sendmmsg(sv[1], out, 0, 0) == -1 && errno == ENOSYS);
+  expect_endpoint_empty(sv[0]);
+
+  /* A queued datagram survives a rejected recvmmsg untouched: buffers,
+   * msg_len sentinels and the per-entry msg_namelen are not written and the
+   * datagram is still the next one to receive. */
+  len = make_response_frame(frame, &dest, "kept", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  memset(buf, 0xCC, sizeof(buf));
+  memset(in, 0, sizeof(in));
+  struct iovec riov[2] = {{buf[0], sizeof(buf[0])}, {buf[1], sizeof(buf[1])}};
+  in[0].msg_len = 0x5A5A;
+  in[0].msg_hdr.msg_iov = &riov[0];
+  in[0].msg_hdr.msg_iovlen = 1;
+  in[1].msg_len = 0x5A5A;
+  in[1].msg_hdr.msg_name = &dest;
+  in[1].msg_hdr.msg_namelen = 999;
+  in[1].msg_hdr.msg_iov = &riov[1];
+  in[1].msg_hdr.msg_iovlen = 1;
+  errno = 0;
+  CHECK(recvmmsg(sv[1], in, 2, MSG_DONTWAIT, NULL) == -1 && errno == ENOSYS);
+  CHECK(buf[0][0] == 0xCC && buf[1][0] == 0xCC);
+  CHECK(in[0].msg_len == 0x5A5A && in[1].msg_len == 0x5A5A &&
+        in[1].msg_hdr.msg_namelen == 999);
+  CHECK(recv(sv[1], buf[0], sizeof(buf[0]), MSG_PEEK | MSG_DONTWAIT) == 4);
+  CHECK(memcmp(buf[0], "kept", 4) == 0);
+
+  /* The timeout argument is honoured as rejected: no wait, ENOSYS. */
+  long long started = monotonic_ms();
+  errno = 0;
+  CHECK(recvmmsg(sv[1], in, 2, 0, &ts) == -1 && errno == ENOSYS);
+  CHECK(monotonic_ms() - started < 40);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* Non-covered descriptors pass through to libc: multiple datagrams,
+   * per-entry msg_len accounting and zero-length datagrams behave as the
+   * kernel defines them for AF_UNIX SOCK_DGRAM. */
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, ns) == 0);
+  memset(out, 0, sizeof(out));
+  out[0].msg_hdr.msg_iov = &niov[0];
+  out[0].msg_hdr.msg_iovlen = 1;
+  out[1].msg_hdr.msg_iov = &niov[1];
+  out[1].msg_hdr.msg_iovlen = 1;
+  CHECK(sendmmsg(ns[0], out, 2, 0) == 2);
+  CHECK(out[0].msg_len == 0 && out[1].msg_len == 6);
+  memset(in, 0, sizeof(in));
+  struct iovec nriov[2] = {{buf[0], sizeof(buf[0])},
+                           {buf[1], sizeof(buf[1])}};
+  in[0].msg_hdr.msg_iov = &nriov[0];
+  in[0].msg_hdr.msg_iovlen = 1;
+  in[1].msg_hdr.msg_iov = &nriov[1];
+  in[1].msg_hdr.msg_iovlen = 1;
+  CHECK(recvmmsg(ns[1], in, 2, MSG_DONTWAIT, NULL) == 2);
+  CHECK(in[0].msg_len == 0 && in[1].msg_len == 6);
+  CHECK(memcmp(buf[1], "native", 6) == 0);
+  errno = 0;
+  CHECK(recvmmsg(ns[1], in, 2, MSG_DONTWAIT, NULL) == -1 && IS_EAGAIN);
+  CHECK(close(ns[0]) == 0 && close(ns[1]) == 0);
+}
+
 /* MSG_NOSIGNAL is honoured and in fact implied: every send reports a dead
  * endpoint as EPIPE/ECONNRESET instead of raising SIGPIPE, which UDP sockets
  * never do on Linux either. The process would be killed if one did. Flags are
@@ -5286,6 +5391,7 @@ int main(int argc, char **argv) {
   test_zero_length_datagrams();
   test_short_buffer_keeps_next_datagram();
   test_unsupported_flags_rejected_before_io();
+  test_mmsg_covered_reject_and_native_passthrough();
   test_send_never_raises_sigpipe();
   test_sendmsg_refuses_ancillary_data();
   test_recvmsg_reports_no_ancillary_data();
