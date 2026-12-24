@@ -504,7 +504,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
   обрыва TCP control; не обращаться к реальному proxy в обычных тестах.
 - [x] 15.5. В `tests/integration/testdata/client.c` добавить connected UDP:
   `connect` + `send`/`recv` и `write`/`read`.
-- [ ] 15.6. Добавить unconnected UDP: `sendto`/`recvfrom`, два назначения,
+- [x] 15.6. Добавить unconnected UDP: `sendto`/`recvfrom`, два назначения,
   сравнение содержимого и адреса источника.
 - [ ] 15.7. Добавить `sendmsg`/`recvmsg` с несколькими `iovec`, пустой
   датаграммой, коротким буфером и поддерживаемыми флагами.

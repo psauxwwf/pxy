@@ -1518,6 +1518,80 @@ func TestUDPProxyRelayConnected(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+func TestUDPUnconnectedTwoDestinations(t *testing.T) {
+	// Stage 15.6: one unconnected socket alternates sendto/recvfrom between
+	// two proxied echo destinations over a single association. Every datagram
+	// carries its explicit destination, every reply reports the destination
+	// its request went to as the relay-mapped source (Stage 9.7), the return
+	// to the first destination proves the alternation, and a zero-length
+	// datagram round-trips as a 0-byte receive with its source. The mock
+	// observes one association whose relayed datagrams carry two distinct
+	// inner destinations, and each echo records exactly its own payloads.
+	first := localUDPEcho(t)
+	second := localUDPEcho(t)
+	if first.port == second.port {
+		t.Fatalf("both echo servers listen on port %s, want distinct destinations", first.port)
+	}
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-unconnected", "127.0.0.1", first.port,
+		"PXY_TEST_UDP_ALT=127.0.0.1:"+second.port); err != nil {
+		t.Fatalf("UDP unconnected two-destination client: %v\n%s", err, out)
+	}
+	want := map[*udpEchoServer][]string{
+		first:  {"unconn-two-a", "unconn-two-a2"},
+		second: {"unconn-two-b", ""},
+	}
+	names := map[*udpEchoServer]string{first: "first", second: "second"}
+	for _, echo := range []*udpEchoServer{first, second} {
+		records := waitUDPRecords(t, echo, len(want[echo]))
+		if len(records) != len(want[echo]) {
+			t.Fatalf("%s echo recorded %d datagrams, want %d", names[echo], len(records), len(want[echo]))
+		}
+		for i, rec := range records {
+			if string(rec.payload) != want[echo][i] {
+				t.Fatalf("%s echo received datagram %d = %q, want %q", names[echo], i, rec.payload, want[echo][i])
+			}
+			if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+				t.Fatalf("%s echo received datagram %d from unexpected source %v", names[echo], i, rec.from)
+			}
+		}
+	}
+	// Stage 15.3: one covered socket means one association, so alternating
+	// destinations multiplexes two inner peers over one relay: the client's
+	// sends reach each destination in order and the echo replies come back
+	// with the same payloads, split by destination.
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+	}
+	if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	} else if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+	datagrams := p.waitRelayDatagrams(t, 2*(len(want[first])+len(want[second])))
+	for _, echo := range []*udpEchoServer{first, second} {
+		outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+		if len(outbound) != len(want[echo]) || len(inbound) != len(want[echo]) {
+			t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the %s echo, want %d each",
+				len(outbound), len(inbound), names[echo], len(want[echo]))
+		}
+		for i, rec := range outbound {
+			if string(rec.payload) != want[echo][i] {
+				t.Fatalf("relay forwarded datagram %d toward the %s echo = %q, want %q",
+					i, names[echo], rec.payload, want[echo][i])
+			}
+		}
+		for i, rec := range inbound {
+			if string(rec.payload) != want[echo][i] {
+				t.Fatalf("relay returned reply %d from the %s echo = %q, want %q",
+					i, names[echo], rec.payload, want[echo][i])
+			}
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
 func TestUDPProxyRelayControlClose(t *testing.T) {
 	// Stage 15.2: a relay lives exactly as long as its TCP control connection.
 	// The client sends its datagrams through two held-open covered sockets and

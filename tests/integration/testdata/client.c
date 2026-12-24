@@ -3015,6 +3015,70 @@ static void udp_connected_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 15.6: one sendto/recvfrom round trip toward one explicit destination
+ * on an unconnected socket. The reply must match the request payload byte for
+ * byte, report the full struct sockaddr_in length and carry the requested
+ * destination as the relay-mapped source (Stage 9.7); a zero-length request
+ * returns 0 with its source intact. */
+static void udp_unconnected_round(int fd, const struct sockaddr_in *dest,
+                                  const char *payload) {
+	char buf[64];
+	struct sockaddr_in src;
+	socklen_t srclen;
+	size_t len = strlen(payload);
+	ssize_t n;
+
+	CHECK(sendto(fd, len ? payload : NULL, len, 0, (struct sockaddr *)dest,
+	             sizeof(*dest)) == (ssize_t)len);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == (ssize_t)len);
+	CHECK(len == 0 || memcmp(buf, payload, len) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest->sin_port);
+	CHECK(src.sin_addr.s_addr == dest->sin_addr.s_addr);
+}
+
+/* Stage 15.6: one unconnected socket alternates sendto/recvfrom between two
+ * proxied destinations (the second one in PXY_TEST_UDP_ALT). Every send
+ * carries its explicit destination, every recvfrom reports that destination
+ * as the mapped source, returning to the first destination proves the
+ * alternation, and a zero-length datagram round-trips as a 0-byte receive
+ * with its source. The socket never gains a peer. */
+static void udp_unconnected_ops(const char *host, const char *port) {
+	struct sockaddr_in first =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	const char *second_spec = getenv("PXY_TEST_UDP_ALT");
+	CHECK(second_spec != NULL);
+	struct sockaddr_in second = udp_hostport(second_spec);
+	struct sockaddr_in got;
+	socklen_t len;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* Without connect() the socket has no peer before and after the runs. */
+	errno = 0;
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == ENOTCONN);
+
+	udp_unconnected_round(fd, &first, "unconn-two-a");
+	udp_unconnected_round(fd, &second, "unconn-two-b");
+	/* Alternation: a third send returns to the first destination and its
+	 * reply still reports the first destination as the source. */
+	udp_unconnected_round(fd, &first, "unconn-two-a2");
+	udp_unconnected_round(fd, &second, "");
+
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == ENOTCONN);
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -3145,6 +3209,8 @@ int main(int argc, char **argv) {
 		udp_drop_ops(host, port);
 	} else if (!strcmp(mode, "udp-connected")) {
 		udp_connected_ops(host, port);
+	} else if (!strcmp(mode, "udp-unconnected")) {
+		udp_unconnected_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {
