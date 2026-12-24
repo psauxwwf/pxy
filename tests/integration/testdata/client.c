@@ -2957,6 +2957,64 @@ static void udp_drop_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 15.5: one connected covered socket across the full UDP ASSOCIATE
+ * relay (config routes every destination through the SOCKS5 mock). connect()
+ * commits the echo as the peer, getpeername reports the committed peer, a
+ * receive on the still-empty socket is EAGAIN, and both the send/recv and
+ * the write/read pair round-trip their payloads through the relay with the
+ * committed peer as the inner destination (2.2/2.7, 11). */
+
+static void udp_connected_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[64];
+	struct sockaddr_in got;
+	socklen_t len;
+	ssize_t n;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+
+	/* Before connect the socket has no peer. */
+	errno = 0;
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == -1 &&
+	      errno == ENOTCONN);
+
+	/* connect commits the echo as the peer and getpeername reports it. */
+	CHECK(connect(fd, (struct sockaddr *)&echo, sizeof(echo)) == 0);
+	len = sizeof(got);
+	memset(&got, 0xAA, sizeof(got));
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(len == sizeof(got));
+	CHECK(got.sin_family == AF_INET && got.sin_port == echo.sin_port &&
+	      got.sin_addr.s_addr == echo.sin_addr.s_addr);
+
+	/* No datagram has been sent yet: a nonblocking receive is EAGAIN. */
+	errno = 0;
+	CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+	CHECK(UDP_EAGAIN);
+
+	/* send/recv round-trip through the relay to the committed peer. */
+	CHECK(send(fd, "relay-send", 10, 0) == 10);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 10 && memcmp(buf, "relay-send", 10) == 0);
+
+	/* write/read round-trip on the same connected socket. */
+	CHECK(write(fd, "relay-write", 11) == 11);
+	n = read(fd, buf, sizeof(buf));
+	CHECK(n == 11 && memcmp(buf, "relay-write", 11) == 0);
+
+	/* The committed peer survives both exchanges unchanged. */
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port == echo.sin_port &&
+	      got.sin_addr.s_addr == echo.sin_addr.s_addr);
+
+	CHECK(close(fd) == 0);
+}
+
 static void *worker(void *arg) {
 	char **args = arg;
 	for (int i = 0; i < 5; i++) exchange(address(args[0], args[1]));
@@ -3085,6 +3143,8 @@ int main(int argc, char **argv) {
 		udp_noecho_ops(host, port);
 	} else if (!strcmp(mode, "udp-drop")) {
 		udp_drop_ops(host, port);
+	} else if (!strcmp(mode, "udp-connected")) {
+		udp_connected_ops(host, port);
 	} else if (!strcmp(mode, "udp-socket-fail")) {
 		udp_fail(atoi(host));
 	} else {

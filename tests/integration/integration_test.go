@@ -1462,6 +1462,62 @@ func TestUDPProxyRelayEcho(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+func TestUDPProxyRelayConnected(t *testing.T) {
+	// Stage 15.5: one connected covered socket across the relay. connect()
+	// commits the echo as the peer, getpeername reports it, a receive on the
+	// still-empty socket is EAGAIN, and both the send/recv and the write/read
+	// pairs round-trip through the full UDP ASSOCIATE relay. The mock
+	// observes exactly the one association (the client's single socket) and
+	// every relayed datagram carries the committed peer as the inner
+	// destination; the echo records both payloads in send order.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-connected", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP connected relay client: %v\n%s", err, out)
+	}
+	want := []string{"relay-send", "relay-write"}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+	}
+	if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	} else if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+	// Two payloads relayed toward the committed peer and their two echoes
+	// encapsulated back to the client.
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(outbound) != len(want) || len(inbound) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams, want %d each",
+			len(outbound), len(inbound), len(want))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	for i, rec := range inbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
 func TestUDPProxyRelayControlClose(t *testing.T) {
 	// Stage 15.2: a relay lives exactly as long as its TCP control connection.
 	// The client sends its datagrams through two held-open covered sockets and

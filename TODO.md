@@ -502,7 +502,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
   назначения и полученным payload с защитой от гонок.
 - [x] 15.4. Добавить тестовый режим mock для отказа auth/associate и для
   обрыва TCP control; не обращаться к реальному proxy в обычных тестах.
-- [ ] 15.5. В `tests/integration/testdata/client.c` добавить connected UDP:
+- [x] 15.5. В `tests/integration/testdata/client.c` добавить connected UDP:
   `connect` + `send`/`recv` и `write`/`read`.
 - [ ] 15.6. Добавить unconnected UDP: `sendto`/`recvfrom`, два назначения,
   сравнение содержимого и адреса источника.
