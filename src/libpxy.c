@@ -3178,6 +3178,13 @@ static void pxy_udp_synthetic_dns_refresh(void) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void pxy_udp_synthetic_dns_init(void) {
   pxy_udp_synthetic_dns_refresh();
+  /* Register atfork handlers at load time, before other libraries (libuv,
+   * V8, ...) register their own. glibc runs child handlers in registration
+   * order: if another library's child handler runs before pxy_fork_child, any
+   * intercepted call it makes (e.g. libuv writing its signal pipe) tries to
+   * lock table.lock while it is still held from pxy_fork_prepare and
+   * deadlocks the child. */
+  pxy_state_init();
 }
 #endif
 
