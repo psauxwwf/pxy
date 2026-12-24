@@ -1808,3 +1808,198 @@ func TestReadRelayDropsForeignSender(t *testing.T) {
 		}
 	}
 }
+
+// TestReadRelayDropsGarbageAndForeignDatagrams completes the Stage 9.5/9.6
+// drop policy: non-SOCKS5 garbage sent by the negotiated relay endpoint and a
+// valid SOCKS5 reply sent from a foreign endpoint that differs in both address
+// and port never reach the application and do not close or disturb the
+// association, while valid relay replies before and after them are delivered
+// unchanged and both directions keep working.
+func TestReadRelayDropsGarbageAndForeignDatagrams(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	_, app, s := udpTestNewAssociation(t, p.config)
+	appConn := udpTestAppConn(t, app)
+	udpTestAppSend(t, appConn, protocolTestFrame(0, 0, 0, [4]byte{}, []byte("query")))
+	udpTestWaitControl(t, p.control)
+	relaySrc := udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("query"))
+
+	// A valid reply from the negotiated endpoint is delivered first, so the
+	// drops below cannot be mistaken for a dead relay path.
+	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("ok")), relaySrc); err != nil {
+		t.Fatalf("send valid relay reply: %v", err)
+	}
+	flags, reserved, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if flags != 0 || reserved != 0 || port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != "ok" {
+		t.Fatalf("valid reply frame = flags %d, reserved %d, %v:%d, %q; want 0, 0, 8.8.8.8:53, \"ok\"",
+			flags, reserved, ip, port, payload)
+	}
+
+	// Non-SOCKS5 garbage from the negotiated relay endpoint itself: text,
+	// binary junk, a TCP method greeting on the UDP path, and reserved bytes
+	// with an unknown address type.
+	relayPort := p.relay.LocalAddr().(*net.UDPAddr).Port
+	garbage := [][]byte{
+		[]byte("HTTP/1.1 400 Bad Request\r\n\r\n"),
+		bytes.Repeat([]byte{0xff}, 64),
+		[]byte{5, 1, 0},
+		[]byte{0, 0, 0, 0, 1, 2, 3},
+	}
+	for i, wire := range garbage {
+		if _, err := p.relay.WriteToUDP(wire, relaySrc); err != nil {
+			t.Fatalf("send garbage packet %d: %v", i, err)
+		}
+	}
+
+	// A valid SOCKS5 reply from a foreign endpoint that differs in both
+	// address and port from the negotiated relay endpoint.
+	foreign := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
+	foreignPort := foreign.LocalAddr().(*net.UDPAddr).Port
+	if foreignPort == relayPort {
+		t.Fatalf("foreign endpoint port %d equals the relay port", foreignPort)
+	}
+	if _, err := foreign.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("foreign-both")), relaySrc); err != nil {
+		t.Fatalf("send foreign reply: %v", err)
+	}
+
+	if err := appConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	extra := make([]byte, udpHeaderSize+udpMaxDatagram)
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("unexpected application frame of %d bytes after garbage and foreign replies", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error after garbage and foreign replies: %v", err)
+		}
+	}
+
+	// The association stays open and both directions keep working.
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d after garbage and foreign replies, want 1", n)
+	}
+	udpTestAppSend(t, appConn, protocolTestFrame(0, 0, 0, [4]byte{}, []byte("second")))
+	relaySrc = udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("second"))
+	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("again")), relaySrc); err != nil {
+		t.Fatalf("send second valid relay reply: %v", err)
+	}
+	_, _, port, ip, payload = protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != "again" {
+		t.Fatalf("second reply = %v:%d, %q; want 8.8.8.8:53, \"again\"", ip, port, payload)
+	}
+	if err := appConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("unexpected extra application frame of %d bytes", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error after second reply: %v", err)
+		}
+	}
+}
+
+// TestUDPMultipleProxiedDestinations verifies Stage 8 multiplexing on one
+// association: two distinct proxied IPv4 destinations share the single
+// negotiated relay endpoint, and replies from both are delivered with their
+// correct distinct relay-reported sources. A reply whose inner source differs
+// from the last requested destination is not filtered: the broker reports the
+// actual mapped source (Stage 9.7) without broker-side destination filtering
+// (Stage 9.8), after the Stage 9.6 transport check.
+func TestUDPMultipleProxiedDestinations(t *testing.T) {
+	p := udpTestStartRelayProxy(t)
+	c := p.config
+	c.LocalNets = nil
+	a, app, s := udpTestNewAssociationTo(t, c, nil, [4]byte{}, 0)
+	appConn := udpTestAppConn(t, app)
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("direct UDP socket was created at association setup")
+	}
+
+	dests := []struct {
+		ip      [4]byte
+		host    string
+		port    uint16
+		srcIP   [4]byte
+		srcPort uint16
+	}{
+		{ip: [4]byte{203, 0, 113, 10}, host: "203.0.113.10", port: 5353, srcIP: [4]byte{198, 51, 100, 10}, srcPort: 5001},
+		{ip: [4]byte{203, 0, 113, 11}, host: "203.0.113.11", port: 5354, srcIP: [4]byte{198, 51, 100, 11}, srcPort: 5002},
+	}
+
+	controlReady := false
+	request := func(i int, payload string) *net.UDPAddr {
+		t.Helper()
+		d := dests[i]
+		udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, d.port, d.ip, []byte(payload)))
+		if !controlReady {
+			udpTestWaitControl(t, p.control)
+			controlReady = true
+		}
+		return udpTestRelayDatagram(t, p.relay, d.host, int(d.port), []byte(payload))
+	}
+	reply := func(i int, relaySrc *net.UDPAddr, payload string) {
+		t.Helper()
+		d := dests[i]
+		// The reply's inner source is the destination's real responder
+		// (198.51.100.x), not the requested destination address itself.
+		srcHost := net.IP(d.srcIP[:]).String()
+		if _, err := p.relay.WriteToUDP(socks5UDPDatagram(srcHost, int(d.srcPort), []byte(payload)), relaySrc); err != nil {
+			t.Fatalf("send reply from %s: %v", srcHost, err)
+		}
+	}
+	expect := func(i int, payload string) {
+		t.Helper()
+		d := dests[i]
+		flags, reserved, port, ip, got := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+		if flags != 0 || reserved != 0 || ip != d.srcIP || port != d.srcPort || string(got) != payload {
+			t.Fatalf("reply frame = flags %#x reserved %#x %v:%d %q, want %v:%d %q",
+				flags, reserved, ip, port, got, d.srcIP, d.srcPort, payload)
+		}
+	}
+
+	// Both destinations are served by the same negotiated relay endpoint.
+	relaySrcA := request(0, "query-a")
+	relaySrcB := request(1, "query-b")
+	if !relaySrcA.IP.Equal(relaySrcB.IP) || relaySrcA.Port != relaySrcB.Port {
+		t.Fatalf("relay endpoints differ: %v and %v, want one endpoint for both destinations", relaySrcA, relaySrcB)
+	}
+
+	reply(0, relaySrcA, "reply-a")
+	expect(0, "reply-a")
+	reply(1, relaySrcB, "reply-b")
+	expect(1, "reply-b")
+
+	// After a request to destination A, a relay datagram whose inner source is
+	// destination B is still delivered with B's actual source, and the
+	// following A reply keeps its own distinct source.
+	request(0, "query-a-2")
+	reply(1, relaySrcB, "late-b")
+	expect(1, "late-b")
+	reply(0, relaySrcA, "late-a")
+	expect(0, "late-a")
+
+	if got := p.dials.Load(); got != 1 {
+		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	}
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d, want 1", n)
+	}
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("proxied destinations created a direct UDP socket")
+	}
+	if err := appConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	extra := make([]byte, udpHeaderSize+udpMaxDatagram)
+	if n, err := appConn.Read(extra); err == nil {
+		t.Fatalf("unexpected extra application frame of %d bytes", n)
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("unexpected application read error: %v", err)
+		}
+	}
+	protocolTestExpectNoUDP(t, p.relay)
+}
