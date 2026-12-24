@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -167,6 +168,14 @@ type proxy struct {
 	mu      sync.Mutex
 	targets []string
 
+	// Stage 15.3 observation store: every SOCKS5 request the mock parsed,
+	// every payload chunk it tunneled from a CONNECT client toward the
+	// upstream and every datagram its UDP relays exchanged, all appended
+	// under mu so tests can take snapshots while connections are still live.
+	requests  []socks5Request
+	tunneled  [][]byte
+	datagrams []relayDatagram
+
 	// UDP ASSOCIATE relay tracking: every relay socket counts in openRelay for
 	// as long as it is open and its serving goroutine is registered in relays,
 	// so tests can assert that closing the TCP control connection closes the
@@ -175,10 +184,127 @@ type proxy struct {
 	openRelay atomic.Int32
 }
 
+// socks5Request is one parsed SOCKS5 request: the requested command (1
+// CONNECT, 3 UDP ASSOCIATE), the negotiated authentication method (0x00 none,
+// 0x02 username/password) with whether the client then offered
+// username/password credentials, where the credentials themselves are never
+// recorded, and the requested destination: the upstream target for CONNECT,
+// the advertised client endpoint for UDP ASSOCIATE.
+type socks5Request struct {
+	cmd     byte
+	method  byte
+	offered bool
+	dest    string
+}
+
+// relayDatagram is one datagram a mock UDP relay exchanged: the port of the
+// relay socket, which belongs to exactly one UDP ASSOCIATE and attributes the
+// record to that association, the inner peer address, where an outbound
+// datagram was forwarded or where an inbound reply came from, its
+// decapsulated payload and the direction. Outbound datagrams travel from the
+// client toward the destination, inbound ones are destination replies
+// encapsulated back to the client.
+type relayDatagram struct {
+	relay    int
+	outbound bool
+	dst      string
+	payload  []byte
+}
+
 func (p *proxy) seen(target string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Contains(p.targets, target)
+}
+
+// socks5Requests returns a snapshot of every SOCKS5 request observed so far.
+func (p *proxy) socks5Requests() []socks5Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.requests)
+}
+
+// waitSocks5Requests waits until at least n SOCKS5 requests have been
+// observed, then returns the snapshot.
+func (p *proxy) waitSocks5Requests(t *testing.T, n int) []socks5Request {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		requests := p.socks5Requests()
+		if len(requests) >= n {
+			return requests
+		}
+		select {
+		case <-timer.C:
+			t.Fatalf("mock proxy observed %d SOCKS5 requests, want at least %d", len(requests), n)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// tunneledChunks returns a snapshot of the CONNECT payload chunks tunneled
+// from clients toward their upstream destinations so far.
+func (p *proxy) tunneledChunks() [][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.tunneled)
+}
+
+// relayDatagrams returns a snapshot of every datagram the UDP relays
+// exchanged so far.
+func (p *proxy) relayDatagrams() []relayDatagram {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.datagrams)
+}
+
+// waitRelayDatagrams waits until at least n relay datagrams have been
+// observed, then returns the snapshot.
+func (p *proxy) waitRelayDatagrams(t *testing.T, n int) []relayDatagram {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		datagrams := p.relayDatagrams()
+		if len(datagrams) >= n {
+			return datagrams
+		}
+		select {
+		case <-timer.C:
+			t.Fatalf("mock proxy relayed %d datagrams, want at least %d", len(datagrams), n)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// relayedToward splits the recorded datagrams exchanged with one inner peer
+// address into the outbound datagrams the relay forwarded to it and the
+// inbound replies it encapsulated back to the client.
+func relayedToward(datagrams []relayDatagram, dst string) (outbound, inbound []relayDatagram) {
+	for _, rec := range datagrams {
+		if rec.dst != dst {
+			continue
+		}
+		if rec.outbound {
+			outbound = append(outbound, rec)
+		} else {
+			inbound = append(inbound, rec)
+		}
+	}
+	return outbound, inbound
+}
+
+// sortedPayloads lists the payloads of the given datagrams in sorted order,
+// so relayed payloads can be compared with expected payloads as a multiset
+// where the order between concurrent associations is not deterministic.
+func sortedPayloads(datagrams []relayDatagram) []string {
+	payloads := make([]string, len(datagrams))
+	for i, rec := range datagrams {
+		payloads[i] = string(rec.payload)
+	}
+	slices.Sort(payloads)
+	return payloads
 }
 
 // openRelays reports how many UDP ASSOCIATE relay sockets are currently open.
@@ -214,6 +340,20 @@ func (p *proxy) waitRelays(t *testing.T, n int) {
 	case <-timer.C:
 		t.Fatalf("mock proxy kept %d UDP relay goroutines alive with no relays open", p.openRelays())
 	}
+}
+
+// tunnelRecorder observes the payload the mock tunnels from a CONNECT client
+// toward the upstream destination: io.Copy writes each chunk through it and
+// it appends a copy to the observation store under the proxy mutex.
+type tunnelRecorder struct {
+	p *proxy
+}
+
+func (rec tunnelRecorder) Write(chunk []byte) (int, error) {
+	rec.p.mu.Lock()
+	rec.p.tunneled = append(rec.p.tunneled, append([]byte(nil), chunk...))
+	rec.p.mu.Unlock()
+	return len(chunk), nil
 }
 
 func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) *proxy {
@@ -291,6 +431,7 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				method = 2
 			}
 			c.Write([]byte{5, method})
+			offered := false
 			if method == 2 {
 				if _, err := io.ReadFull(r, head); err != nil || head[0] != 1 {
 					return
@@ -307,6 +448,9 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				if _, err := io.ReadFull(r, pw); err != nil {
 					return
 				}
+				// The client offered username/password credentials: their
+				// presence is observed, never their contents.
+				offered = true
 				status := byte(0)
 				if string(u) != user || string(pw) != password {
 					status = 1
@@ -345,6 +489,16 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				return
 			}
 			target = net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(head))))
+			// Observe the parsed request before answering it, so the command
+			// and destination of rejected requests are recorded as well.
+			p.mu.Lock()
+			p.requests = append(p.requests, socks5Request{
+				cmd:     header[1],
+				method:  method,
+				offered: offered,
+				dest:    target,
+			})
+			p.mu.Unlock()
 			if header[1] == 3 {
 				// UDP ASSOCIATE: the control connection stays open for the
 				// lifetime of the association and no upstream is dialed.
@@ -374,7 +528,7 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 		defer upstream.Close()
 		done := make(chan struct{})
 		go func() {
-			io.Copy(upstream, r)
+			io.Copy(io.MultiWriter(upstream, tunnelRecorder{p}), r)
 			upstream.(*net.TCPConn).CloseWrite()
 			close(done)
 		}()
@@ -428,10 +582,13 @@ func (p *proxy) udpAssociate(c net.Conn, reject bool) {
 // are decapsulated and forwarded to their IPv4 destination from the relay
 // socket; datagrams from any other endpoint are destination replies and are
 // encapsulated back to the client from the same relay socket, so their source
-// matches the endpoint the client was told to use.
+// matches the endpoint the client was told to use. Every forwarded datagram
+// and every encapsulated reply is recorded in the observation store with the
+// relay port, the inner peer address and the payload (Stage 15.3).
 func (p *proxy) serveUDPRelay(relay *net.UDPConn) {
 	defer p.relays.Done()
 	defer p.openRelay.Add(-1)
+	port := relay.LocalAddr().(*net.UDPAddr).Port
 	buf := make([]byte, 65536)
 	var client *net.UDPAddr
 	for {
@@ -445,14 +602,26 @@ func (p *proxy) serveUDPRelay(relay *net.UDPConn) {
 		if client == nil {
 			client = src
 		} else if !src.IP.Equal(client.IP) || src.Port != client.Port {
-			udpRelayReply(relay, client, src, buf[:n])
+			p.udpRelayReply(relay, port, client, src, buf[:n])
 			continue
 		}
 		dst, payload, ok := udpRelayRequest(buf[:n])
 		if !ok {
 			continue // malformed datagram: dropped, the relay stays up
 		}
-		relay.WriteToUDP(payload, dst)
+		if _, err := relay.WriteToUDP(payload, dst); err != nil {
+			continue
+		}
+		// The datagram passed through the relay toward its destination:
+		// record the decapsulated payload the destination was sent.
+		p.mu.Lock()
+		p.datagrams = append(p.datagrams, relayDatagram{
+			relay:    port,
+			outbound: true,
+			dst:      dst.String(),
+			payload:  append([]byte(nil), payload...),
+		})
+		p.mu.Unlock()
 	}
 }
 
@@ -469,8 +638,9 @@ func udpRelayRequest(b []byte) (*net.UDPAddr, []byte, bool) {
 
 // udpRelayReply encapsulates one destination reply as a SOCKS5 UDP datagram
 // (RSV/FRAG zero, ATYP=1, the reply's source as DST.ADDR/DST.PORT) and sends
-// it to the client endpoint from the relay socket.
-func udpRelayReply(relay *net.UDPConn, client, from *net.UDPAddr, payload []byte) {
+// it to the client endpoint from the relay socket. A reply that was sent back
+// is recorded as an inbound relay datagram.
+func (p *proxy) udpRelayReply(relay *net.UDPConn, port int, client, from *net.UDPAddr, payload []byte) {
 	ip := from.IP.To4()
 	if ip == nil {
 		return // non-IPv4 reply sources have no encoding without DNS
@@ -480,7 +650,17 @@ func udpRelayReply(relay *net.UDPConn, client, from *net.UDPAddr, payload []byte
 	copy(frame[4:8], ip)
 	binary.BigEndian.PutUint16(frame[8:10], uint16(from.Port))
 	frame = append(frame, payload...)
-	relay.WriteToUDP(frame, client)
+	if _, err := relay.WriteToUDP(frame, client); err != nil {
+		return
+	}
+	p.mu.Lock()
+	p.datagrams = append(p.datagrams, relayDatagram{
+		relay:    port,
+		outbound: false,
+		dst:      from.String(),
+		payload:  append([]byte(nil), payload...),
+	})
+	p.mu.Unlock()
 }
 
 func proxyLine(kind string, p *proxy, credentials string) string {
@@ -536,6 +716,27 @@ func TestProtocols(t *testing.T) {
 			if kind != "raw" && !p.seen("service.invalid:443") {
 				t.Fatal("destination was not sent as a hostname")
 			}
+			if kind == "socks5" {
+				// Stage 15.3: the mock observed the CONNECT request with the
+				// username/password method it selected, the offered
+				// credentials and the destination, and the tunneled payload
+				// the client sent toward the upstream echo.
+				requests := p.waitSocks5Requests(t, 1)
+				i := slices.IndexFunc(requests, func(req socks5Request) bool {
+					return req.dest == "service.invalid:443"
+				})
+				if i < 0 {
+					t.Fatalf("CONNECT request was not observed: %+v", requests)
+				}
+				if requests[i].cmd != 1 || requests[i].method != 2 || !requests[i].offered {
+					t.Fatalf("unexpected CONNECT observation: %+v", requests[i])
+				}
+				if !slices.ContainsFunc(p.tunneledChunks(), func(chunk []byte) bool {
+					return string(chunk) == "ping"
+				}) {
+					t.Fatal("tunneled payload was not observed")
+				}
+			}
 		})
 	}
 }
@@ -553,6 +754,13 @@ func TestMixedChain(t *testing.T) {
 	}
 	if !p1.seen(p2.address) || !p2.seen(p3.address) || !p3.seen("mixed.invalid:80") {
 		t.Fatal("mixed chain hops were not visited")
+	}
+	// Stage 15.3: the no-authentication SOCKS5 hop observed the CONNECT
+	// request toward the next hop with no credentials offered.
+	requests := p1.waitSocks5Requests(t, 1)
+	i := slices.IndexFunc(requests, func(req socks5Request) bool { return req.dest == p2.address })
+	if i < 0 || requests[i].cmd != 1 || requests[i].method != 0 || requests[i].offered {
+		t.Fatalf("CONNECT observation for the next hop: %+v", requests)
 	}
 }
 
@@ -1116,6 +1324,40 @@ func TestUDPProxyRelayEcho(t *testing.T) {
 			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
 		}
 	}
+	// Stage 15.3: the mock observed both associations and every relayed
+	// datagram. Both UDP ASSOCIATE requests carry command 3, the
+	// no-authentication method and the advertised client endpoint; the
+	// decapsulated payloads forwarded toward the echo match the client's
+	// sends in order, and so do the echo replies the relay encapsulated back
+	// to the client, since the client waits for every reply.
+	requests := p.waitSocks5Requests(t, 2)
+	if len(requests) != 2 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 2 associations", len(requests))
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+			t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+		}
+	}
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(outbound) != len(want) || len(inbound) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams, want %d each",
+			len(outbound), len(inbound), len(want))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	for i, rec := range inbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
 	p.waitRelays(t, 0)
 }
 
@@ -1182,6 +1424,62 @@ func TestUDPProxyRelayConcurrentAssociations(t *testing.T) {
 		t.Fatalf("second UDP send client: %v\n%s", err, bOut.String())
 	}
 	p.waitRelays(t, 0)
+	// Stage 15.3: both clients' associations and datagrams are recorded on
+	// one mock and correctly attributed. Each client's two sending sockets
+	// make one UDP ASSOCIATE request each, all with command 3, the
+	// no-authentication method and a nonzero advertised client endpoint; the
+	// short-lived disconnected socket never relays a datagram and never
+	// associates. Every payload relayed toward each echo is present, and the
+	// relay ports that delivered to an echo are exactly the source ports
+	// that echo observed, so no record is attributed to the wrong
+	// association. Order between the concurrent connections is not
+	// deterministic, so payloads are compared as sets.
+	requests := p.waitSocks5Requests(t, 4)
+	if len(requests) != 4 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 4 associations", len(requests))
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+		if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+			t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+		}
+	}
+	// Two clients × (nine primary + one alternate) datagrams, forwarded and
+	// echoed back again.
+	datagrams := p.waitRelayDatagrams(t, 40)
+	primary := slices.Clone(udpSendPrimaryPayloads)
+	slices.Sort(primary)
+	for _, s := range []*udpEchoServer{aPrimary, bPrimary} {
+		outbound, _ := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", s.port))
+		if got := sortedPayloads(outbound); !slices.Equal(got, primary) {
+			t.Fatalf("relay delivered %q toward %s, want %q", got, s.port, primary)
+		}
+	}
+	for _, s := range []*udpEchoServer{aAlt, bAlt} {
+		outbound, _ := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", s.port))
+		if got := sortedPayloads(outbound); !slices.Equal(got, []string{"explicit-override"}) {
+			t.Fatalf("relay delivered %q toward %s, want [explicit-override]", got, s.port)
+		}
+	}
+	for _, s := range []*udpEchoServer{aPrimary, aAlt, bPrimary, bAlt} {
+		seen := make(map[int]bool)
+		for _, rec := range s.records() {
+			if rec.from != nil && rec.from.Port != 0 {
+				seen[rec.from.Port] = true
+			}
+		}
+		outbound, _ := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", s.port))
+		delivered := make(map[int]bool, len(outbound))
+		for _, rec := range outbound {
+			delivered[rec.relay] = true
+		}
+		if !maps.Equal(seen, delivered) {
+			t.Fatalf("echo %s saw relay source ports %v, mock recorded delivery from %v",
+				s.port, seen, delivered)
+		}
+	}
 }
 
 func TestUDPSendAndSendto(t *testing.T) {
