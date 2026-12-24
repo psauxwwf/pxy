@@ -535,7 +535,11 @@ func udpAssociateReplyErr(t *testing.T, reply []byte) error {
 	c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}}
 	c.ConnectTimeout = time.Second
 	c.ReadTimeout = time.Second
+	start := time.Now()
 	relay, err := UDPAssociate(context.Background(), c, nil)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("malformed reply %x handling took %v, timeouts not bounded", reply, elapsed)
+	}
 	if err == nil {
 		relay.Control.Close()
 		t.Fatalf("accepted malformed UDP ASSOCIATE reply %x", reply)
@@ -683,6 +687,52 @@ func TestUDPRelayAddressValidation(t *testing.T) {
 	}
 }
 
+// TestUDPAssociateReplyFailureClosesControl verifies that a UDP ASSOCIATE
+// reply with REP != 0 fails with an error naming the reply code and that the
+// client then closes the TCP control connection instead of leaving it open:
+// after sending the failure reply the mock server must observe a read error
+// (EOF, or RST because the client closed with the reply tail unread).
+func TestUDPAssociateReplyFailureClosesControl(t *testing.T) {
+	for _, rep := range []byte{1, 5} {
+		t.Run(fmt.Sprintf("rep-%d", rep), func(t *testing.T) {
+			err := udpAssociateWithServer(t, config.Proxy{}, func(conn net.Conn) error {
+				if err := readExpect(conn, []byte{5, 1, 0}); err != nil {
+					return err
+				}
+				if err := writeAll(conn, []byte{5, 0}); err != nil {
+					return err
+				}
+				req, err := read(conn, 10)
+				if err != nil {
+					return err
+				}
+				wantRequest := []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}
+				if !bytes.Equal(req, wantRequest) {
+					return fmt.Errorf("UDP ASSOCIATE request = %x, want %x", req, wantRequest)
+				}
+				if err := writeAll(conn, []byte{5, rep, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}); err != nil {
+					return err
+				}
+				// The client must close the control connection instead of
+				// leaving it open. It stops reading after the reply header,
+				// so the unread BND.ADDR/BND.PORT tail makes the kernel send
+				// RST rather than FIN: accept either teardown error.
+				if _, err := read(conn, 1); err != nil {
+					if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+						return fmt.Errorf("control after REP %d: got %v, want EOF or connection reset", rep, err)
+					}
+				} else {
+					return fmt.Errorf("control after REP %d: client kept the control connection open", rep)
+				}
+				return nil
+			})
+			if !strings.Contains(err.Error(), fmt.Sprintf("REP %d", rep)) {
+				t.Fatalf("got %v, want error containing REP %d", err, rep)
+			}
+		})
+	}
+}
+
 func TestUDPAssociateRejectsMalformedReply(t *testing.T) {
 	ipv6Reply := append([]byte{5, 0, 0, 4}, net.ParseIP("2001:db8::1").To16()...)
 	ipv6Reply = append(ipv6Reply, 0x9c, 0x40)
@@ -700,6 +750,7 @@ func TestUDPAssociateRejectsMalformedReply(t *testing.T) {
 		{"unsupported-atyp-0", []byte{5, 0, 0, 0, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 0", nil},
 		{"unsupported-atyp-2", []byte{5, 0, 0, 2, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 2", nil},
 		{"unsupported-atyp-5", []byte{5, 0, 0, 5, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 5", nil},
+		{"unsupported-atyp-7", []byte{5, 0, 0, 7, 127, 0, 0, 1, 0x9c, 0x40}, "unsupported address type 7", nil},
 		{"empty-reply", []byte{}, "reply header", io.EOF},
 		{"truncated-header", []byte{5, 0, 0}, "reply header", io.ErrUnexpectedEOF},
 		{"truncated-ipv4-address", []byte{5, 0, 0, 1, 127, 0}, "IPv4 address", io.ErrUnexpectedEOF},
@@ -1210,8 +1261,11 @@ func TestUDPAssociateSuccess(t *testing.T) {
 			serverResult <- err
 			return
 		}
-		if req[0] != 5 || req[1] != 3 || req[2] != 0 || req[3] != 1 {
-			serverResult <- fmt.Errorf("unexpected UDP ASSOCIATE request %v", req)
+		// The zero-IP client endpoint with port 40000 must advertise the
+		// wildcard IPv4 address with that exact big-endian port.
+		wantRequest := []byte{5, 3, 0, 1, 0, 0, 0, 0, 0x9c, 0x40}
+		if !bytes.Equal(req, wantRequest) {
+			serverResult <- fmt.Errorf("UDP ASSOCIATE request = %x, want %x", req, wantRequest)
 			return
 		}
 		reply := []byte{5, 0, 0, 1, 127, 0, 0, 1, 0x9c, 0x40}
