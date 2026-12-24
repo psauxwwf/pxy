@@ -3880,6 +3880,70 @@ static void udp_hostname(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 2.7/16.1: a connected socket whose committed peer is the synthetic
+ * DNS address for a hostname. connect() stores the synthetic peer, send/write
+ * go out as the original hostname, and the relay reports the echo's real
+ * loopback source; the synthetic-DNS connected filter must accept it by
+ * matching port while recvfrom reports the real source and getpeername keeps
+ * the synthetic peer. */
+static void udp_connected_hostname(const char *host, const char *port) {
+	struct addrinfo hints = {0}, *res = NULL;
+	struct sockaddr_in dest, src, got;
+	char numeric[INET_ADDRSTRLEN];
+	char buf[64];
+	socklen_t srclen, len;
+	ssize_t n;
+	int fd;
+
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	CHECK(getaddrinfo(host, port, &hints, &res) == 0);
+	CHECK(res != NULL && res->ai_addrlen == sizeof(dest));
+	dest = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
+	CHECK(strncmp(numeric, "224.", 4) == 0);
+	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK(connect(fd, (struct sockaddr *)&dest, sizeof(dest)) == 0);
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(len == sizeof(got));
+	CHECK(got.sin_family == AF_INET && got.sin_port == dest.sin_port &&
+	      got.sin_addr.s_addr == dest.sin_addr.s_addr);
+
+	CHECK(send(fd, "connected-send", 14, 0) == 14);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 14 && memcmp(buf, "connected-send", 14) == 0);
+
+	CHECK(write(fd, "connected-write", 15) == 15);
+	n = read(fd, buf, sizeof(buf));
+	CHECK(n == 15 && memcmp(buf, "connected-write", 15) == 0);
+
+	/* A third round uses recvfrom on the connected socket to observe the real
+	 * reply source (9.7): the real loopback IPv4, matching port, never the
+	 * synthetic address. */
+	CHECK(send(fd, "connected-source", 16, 0) == 16);
+	memset(&src, 0xAA, sizeof(src));
+	srclen = sizeof(src);
+	n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &srclen);
+	CHECK(n == 16 && memcmp(buf, "connected-source", 16) == 0);
+	CHECK(srclen == sizeof(struct sockaddr_in));
+	CHECK(src.sin_family == AF_INET);
+	CHECK(src.sin_port == dest.sin_port);
+	CHECK(src.sin_addr.s_addr == inet_addr("127.0.0.1"));
+
+	/* The committed synthetic peer is unchanged after all exchanges. */
+	len = sizeof(got);
+	CHECK(getpeername(fd, (struct sockaddr *)&got, &len) == 0);
+	CHECK(got.sin_family == AF_INET && got.sin_port == dest.sin_port &&
+	      got.sin_addr.s_addr == dest.sin_addr.s_addr);
+	CHECK(close(fd) == 0);
+}
+
 /* Stage 16.2: a hostname resolved locally — under dns.proxy: false, or as a
  * configured localname — must come back as the real IPv4 the system resolver
  * supplied, never a synthetic remote-DNS answer: the broker replies Direct
@@ -4128,6 +4192,8 @@ int main(int argc, char **argv) {
 		udp_unconnected_ops(host, port);
 	} else if (!strcmp(mode, "udp-hostname")) {
 		udp_hostname(host, port);
+	} else if (!strcmp(mode, "udp-connected-hostname")) {
+		udp_connected_hostname(host, port);
 	} else if (!strcmp(mode, "udp-localres")) {
 		udp_localres(host, port);
 	} else if (!strcmp(mode, "udp-unknown-synthetic")) {

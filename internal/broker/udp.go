@@ -425,6 +425,23 @@ func (a *udpAssociation) readApp() {
 	}
 }
 
+// enableUDPBroadcast sets SO_BROADCAST on conn, as Linux requires for sends to
+// broadcast IPv4 destinations. It preserves the socket's existing nonblocking
+// mode by using SyscallConn().Control only for the option call.
+func enableUDPBroadcast(conn *net.UDPConn) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+	}); err != nil {
+		return err
+	}
+	return sockErr
+}
+
 func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error {
 	ip := net.ParseIP(host).To4()
 	if ip == nil {
@@ -443,6 +460,16 @@ func (a *udpAssociation) sendDirect(host string, port int, payload []byte) error
 		if err != nil {
 			a.directMu.Unlock()
 			return err
+		}
+		// Linux requires SO_BROADCAST to send to 255.255.255.255 or a
+		// directed broadcast address (WriteToUDP would otherwise fail
+		// with EACCES). Enable it before publishing the socket and
+		// starting its reader; a failure leaves directUDP nil so a later
+		// direct datagram retries creation.
+		if err := enableUDPBroadcast(udp); err != nil {
+			udp.Close()
+			a.directMu.Unlock()
+			return fmt.Errorf("enable SO_BROADCAST on direct UDP socket: %w", err)
 		}
 		a.directUDP = udp
 		a.server.assocWG.Go(func() { a.readDirect(udp) })

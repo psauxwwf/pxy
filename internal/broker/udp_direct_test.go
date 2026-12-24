@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -288,6 +289,78 @@ func TestUDPDirectReplySourceWithProxyRoute(t *testing.T) {
 		if !errors.As(err, &netErr) || !netErr.Timeout() {
 			t.Fatalf("unexpected application read error after replies: %v", err)
 		}
+	}
+}
+
+// TestUDPDirectBroadcastEnabled verifies that the lazily created direct UDP
+// socket has SO_BROADCAST enabled and that a direct datagram to the limited
+// broadcast address 255.255.255.255 is actually delivered to a wildcard
+// receiver. Linux rejects broadcast sends with EACCES without that option.
+func TestUDPDirectBroadcastEnabled(t *testing.T) {
+	lc := net.ListenConfig{Control: func(network, address string, c syscall.RawConn) error {
+		var sockErr error
+		if err := c.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}}
+	packet, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver := packet.(*net.UDPConn)
+	t.Cleanup(func() { receiver.Close() })
+	recvPort := receiver.LocalAddr().(*net.UDPAddr).Port
+
+	c := config.Defaults()
+	c.LocalNets = []config.LocalNet{{
+		IP: net.IPv4bcast.To4(), Mask: net.IPv4bcast.To4(),
+	}}
+	c.Proxies = nil
+	a, app, _ := udpTestNewAssociationTo(t, c, nil, [4]byte{}, 0)
+	appConn := udpTestAppConn(t, app)
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("direct UDP socket was created before the first broadcast datagram")
+	}
+
+	payload := []byte("direct-broadcast")
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0,
+		uint16(recvPort), [4]byte{255, 255, 255, 255}, payload))
+
+	if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, udpMaxDatagram)
+	n, _, err := receiver.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("receive direct broadcast: %v", err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("broadcast payload = %q, want %q", buf[:n], payload)
+	}
+
+	direct := udpDirectSocket(a)
+	if direct == nil {
+		t.Fatal("direct UDP socket missing after broadcast delivery")
+	}
+	raw, err := direct.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var broadcast int
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) {
+		broadcast, sockErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sockErr != nil {
+		t.Fatalf("getsockopt SO_BROADCAST: %v", sockErr)
+	}
+	if broadcast != 1 {
+		t.Fatalf("direct UDP socket SO_BROADCAST = %d, want 1", broadcast)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -35,8 +36,10 @@ var (
 )
 
 const (
-	internalBrokerEnv     = "PXY_INTERNAL_BROKER"
-	internalCompletionEnv = "PXY_INTERNAL_COMPLETION"
+	internalBrokerEnv       = "PXY_INTERNAL_BROKER"
+	internalCompletionEnv   = "PXY_INTERNAL_COMPLETION"
+	internalProxyDNSEnv     = "PXY_INTERNAL_PROXY_DNS"
+	internalRemoteSubnetEnv = "PXY_INTERNAL_REMOTE_SUBNET"
 )
 
 func library() (string, error) {
@@ -168,7 +171,9 @@ func launch(c config.Config, args []string, debug bool) error {
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "LD_PRELOAD=") &&
 			!strings.HasPrefix(entry, internalBrokerEnv+"=") &&
-			!strings.HasPrefix(entry, internalCompletionEnv+"=") {
+			!strings.HasPrefix(entry, internalCompletionEnv+"=") &&
+			!strings.HasPrefix(entry, internalProxyDNSEnv+"=") &&
+			!strings.HasPrefix(entry, internalRemoteSubnetEnv+"=") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
@@ -195,6 +200,12 @@ func launch(c config.Config, args []string, debug bool) error {
 	}
 	os.Setenv("PXY_SOCKET", socket)
 	os.Setenv("LD_PRELOAD", lib+separator(os.Getenv("LD_PRELOAD"), " "))
+	proxyDNS := "0"
+	if c.ProxyDNS {
+		proxyDNS = "1"
+	}
+	os.Setenv(internalProxyDNSEnv, proxyDNS)
+	os.Setenv(internalRemoteSubnetEnv, strconv.Itoa(int(c.RemoteSubnet)))
 	// Keep the broker alive across exec and fork without putting Go in the
 	// application. CLOEXEC remains set on every other launcher descriptor.
 	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, lifeW.Fd(), syscall.F_SETFD, 0)

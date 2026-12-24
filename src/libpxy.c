@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -150,6 +151,8 @@ struct pxy_socket {
                                     * lockstep with shadow_local.sin_port */
   struct sockaddr_in shadow_local; /* logical bind for getsockname() */
   struct sockaddr_in peer;         /* default destination while connected */
+  int peer_synthetic;              /* connected peer is a synthetic DNS answer;
+                                    * proxied replies match by port only */
   int connected;                   /* invariant: state == PXY_SOCKET_CONNECTED */
   struct pxy_socket_options options;
 };
@@ -1033,6 +1036,45 @@ static int pxy_udp_send_frame(int fd, const unsigned char *frame,
 #define PXY_UDP_RECV_FLAGS                                                   \
   (MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC)
 
+/* Linux requires SO_BROADCAST for a datagram addressed to a broadcast IPv4
+ * destination (udp_sendmsg returns EACCES otherwise). The shim has no route
+ * lookup, so it recognizes limited broadcast (255.255.255.255) unconditionally
+ * and a directed broadcast when the address ends in .255 and equals
+ * (local address | ~netmask) for some local AF_INET interface. The .255
+ * prefilter is conservative (it skips rare /31-style broadcasts and avoids
+ * polling interfaces for ordinary destinations), while the netmask comparison
+ * prevents false positives on unicast addresses routed through another
+ * network. If getifaddrs() fails only limited broadcast is recognized. */
+static int pxy_udp_destination_is_broadcast(const struct sockaddr_in *sin)
+    PXY_INTERNAL_UNUSED;
+static int pxy_udp_destination_is_broadcast(const struct sockaddr_in *sin) {
+  uint32_t dest = sin->sin_addr.s_addr;
+  struct ifaddrs *ifs, *ifa;
+  int found = 0;
+  if (dest == htonl(INADDR_BROADCAST))
+    return 1;
+  if ((ntohl(dest) & 0xffu) != 0xffu)
+    return 0;
+  if (getifaddrs(&ifs) != 0)
+    return 0;
+  for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
+    const struct sockaddr_in *addr, *mask;
+    if (!ifa->ifa_addr || !ifa->ifa_netmask ||
+        ifa->ifa_addr->sa_family != AF_INET ||
+        ifa->ifa_netmask->sa_family != AF_INET)
+      continue;
+    addr = (const struct sockaddr_in *)ifa->ifa_addr;
+    mask = (const struct sockaddr_in *)ifa->ifa_netmask;
+    if (mask->sin_addr.s_addr != 0xffffffffu &&
+        dest == (addr->sin_addr.s_addr | ~mask->sin_addr.s_addr)) {
+      found = 1;
+      break;
+    }
+  }
+  freeifaddrs(ifs);
+  return found;
+}
+
 /* Validate and send one covered UDP datagram (Stage 11.3). The supported
  * send-side flag set is fixed by the Stage 2.8 matrix: MSG_DONTWAIT is passed
  * to the local socketpair write, MSG_NOSIGNAL is always added by the frame
@@ -1043,7 +1085,9 @@ static int pxy_udp_send_frame(int fd, const unsigned char *frame,
  * peer fails with EDESTADDRREQ. The frame always carries an explicit
  * UDP_FLAG_DEST destination because early-activated associations have no
  * broker-side default, and pxy_udp_build_frame validates family/length/port and
- * payload size before touching payload memory. Success returns the user
+ * payload size before touching payload memory. A broadcast destination also
+ * requires the shadow SO_BROADCAST option and otherwise fails with EACCES
+ * before auto-bind or queueing, matching Linux. Success returns the user
  * payload length, never the IPC frame length (zero for an empty datagram);
  * local write errors such as EAGAIN/EMSGSIZE/EPIPE are returned unchanged. */
 static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
@@ -1084,6 +1128,17 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
   if (pxy_udp_build_frame(frame, sizeof(frame), dest, dest_len, payload,
                           payload_len, &frame_len) < 0)
     return -1;
+  if (pxy_udp_destination_is_broadcast(
+          (const struct sockaddr_in *)dest)) {
+    int broadcast;
+    pthread_mutex_lock(&obj->lock);
+    broadcast = obj->options.broadcast;
+    pthread_mutex_unlock(&obj->lock);
+    if (!broadcast) {
+      errno = EACCES;
+      return -1;
+    }
+  }
   /* 2.5: the first send with a destination automatically binds 0.0.0.0:0 on
    * the hidden reservation socket when no bind is recorded. Every argument
    * error above precedes it; a reservation failure is reported as the send
@@ -1112,8 +1167,9 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
  * (frame above UDP_MAX_FRAME), or an oversized record beyond the read buffer.
  * The internal MSG_TRUNC makes the endpoint return the true record length so
  * an oversized record is detected instead of being silently truncated. A
- * connected socket also skips frames whose source IPv4/port does not match the
- * committed peer (Stage 2.7). With MSG_PEEK the returned valid frame stays
+ * connected socket skips frames whose source port does not match the committed
+ * peer; it also requires the source IPv4 to match unless the peer is a
+ * synthetic-DNS answer (Stage 2.7). With MSG_PEEK the returned valid frame stays
  * queued, but skipped malformed/filtered records are already consumed so they
  * cannot permanently hide the next valid datagram. EINTR is retried (on both
  * the read and peek-discard syscalls) so a signal never loses or duplicates a
@@ -1135,6 +1191,7 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
                               unsigned char *frame, size_t frame_cap,
                               int flags, struct pxy_udp_datagram *out) {
   struct sockaddr_in peer;
+  int peer_synthetic = 0;
   int connected = 0;
   if (!frame || frame_cap < UDP_FRAME_HEADER_SIZE || !out) {
     errno = EINVAL;
@@ -1143,8 +1200,10 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
   if (obj) {
     pthread_mutex_lock(&obj->lock);
     connected = obj->state == PXY_SOCKET_CONNECTED && obj->connected;
-    if (connected)
+    if (connected) {
       peer = obj->peer;
+      peer_synthetic = obj->peer_synthetic;
+    }
     pthread_mutex_unlock(&obj->lock);
   }
   for (;;) {
@@ -1179,7 +1238,8 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
              sizeof(source.sin_addr.s_addr));
       if (connected &&
           (source.sin_port != peer.sin_port ||
-           source.sin_addr.s_addr != peer.sin_addr.s_addr))
+           (!peer_synthetic &&
+            source.sin_addr.s_addr != peer.sin_addr.s_addr)))
         filtered = 1;
     }
     if (malformed || filtered) {
@@ -2420,6 +2480,31 @@ static void pxy_udp_autobind_discard(int reservation) {
   errno = saved;
 }
 
+/* Stage 2.7 synthetic-DNS connected filter. The launcher passes dns.proxy and
+ * remote_subnet through internal environment selectors so the shim can mark a
+ * connected synthetic-DNS peer at connect() time, never per packet. Missing or
+ * invalid selectors keep the exact IPv4+port filter. */
+static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
+  const char *proxy = getenv("PXY_INTERNAL_PROXY_DNS");
+  const char *subnet = getenv("PXY_INTERNAL_REMOTE_SUBNET");
+  unsigned int value = 224;
+  if (!proxy || proxy[0] != '1' || proxy[1] != '\0')
+    return 0;
+  if (subnet && subnet[0] != '\0') {
+    unsigned int n = 0;
+    int digits = 0;
+    for (const char *p = subnet; *p; p++) {
+      if (*p < '0' || *p > '9' || ++digits > 3)
+        return 0;
+      n = n * 10u + (unsigned int)(*p - '0');
+    }
+    if (n > 255)
+      return 0;
+    value = n;
+  }
+  return (ntohl(peer->sin_addr.s_addr) >> 24) == value;
+}
+
 /* Local connect() state transition for an early-activated covered UDP socket
  * (docs/udp-design.md Stage 2.2/2.3/2.7). The current scaffold has no separate
  * connect-update control RPC (Stage 5.4), so IPv4 connect only validates the
@@ -2436,6 +2521,7 @@ static int pxy_udp_connect(struct pxy_socket *obj,
   struct sockaddr_in peer;
   struct sockaddr_in autobind_name;
   int autobind_fd = -1;
+  int peer_synthetic;
   if (!addr) {
     errno = EFAULT;
     return -1;
@@ -2452,6 +2538,7 @@ static int pxy_udp_connect(struct pxy_socket *obj,
       obj->connected = 0;
       memset(&obj->peer, 0, sizeof(obj->peer));
     }
+    obj->peer_synthetic = 0;
     pthread_mutex_unlock(&obj->lock);
     return 0;
   }
@@ -2468,6 +2555,7 @@ static int pxy_udp_connect(struct pxy_socket *obj,
     errno = EINVAL;
     return -1;
   }
+  peer_synthetic = pxy_udp_peer_is_synthetic_dns(&peer);
   /* 2.5: the first successful IPv4 connect automatically binds 0.0.0.0:0 on
    * the hidden reservation socket when no bind is recorded. The reservation
    * is created before the peer is committed; a failure fails the whole
@@ -2478,6 +2566,7 @@ static int pxy_udp_connect(struct pxy_socket *obj,
     return -1;
   pthread_mutex_lock(&obj->lock);
   obj->peer = peer;
+  obj->peer_synthetic = peer_synthetic;
   obj->state = PXY_SOCKET_CONNECTED;
   obj->connected = 1;
   pthread_mutex_unlock(&obj->lock);

@@ -2095,6 +2095,66 @@ func TestUDPProxyRelayHostname(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+func TestUDPProxyDNSConnectedHostname(t *testing.T) {
+	// Stage 2.7/16.1: a UDP socket connected to the synthetic address the
+	// broker returned for a hostname still receives the relay's reply keyed by
+	// the destination's real IPv4. The committed peer port matches while the
+	// IPv4 differs, so the synthetic-DNS connected filter accepts it;
+	// recvfrom reports the real echo address and getpeername keeps the
+	// synthetic peer. Without the rule every reply would be filtered out.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "127.0.0.1:"+echo.port, "", "", false)
+	conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-connected-hostname", "echo.invalid", echo.port); err != nil {
+		t.Fatalf("UDP connected hostname relay client: %v\n%s", err, out)
+	}
+	want := []string{"connected-send", "connected-write", "connected-source"}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+	}
+	if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	} else if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	hostname := net.JoinHostPort("echo.invalid", echo.port)
+	outbound, inbound := relayedToward(datagrams, hostname)
+	if len(outbound) != len(want) || len(inbound) != 0 {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward %q, want %d and 0",
+			len(outbound), len(inbound), hostname, len(want))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	domain := net.JoinHostPort("127.0.0.1", echo.port)
+	_, reply := relayedToward(datagrams, domain)
+	if len(reply) != len(want) {
+		t.Fatalf("relay recorded %d datagrams from the echo at %q, want %d", len(reply), domain, len(want))
+	}
+	for i, rec := range reply {
+		if rec.outbound || string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q (outbound=%v), want %q", i, rec.payload, rec.outbound, want[i])
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
 func TestUDPProxyDNSDisabledRealIPv4Relay(t *testing.T) {
 	// Stage 16.2: dns.proxy: false never claims remote DNS. The client's
 	// getaddrinfo is answered Direct by the broker and falls through to the

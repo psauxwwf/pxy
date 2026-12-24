@@ -3787,7 +3787,8 @@ static void test_sockopts_timeouts(void) {
  * options. setsockopt records only strict 0/1 int values in shim state and
  * never configures the Unix endpoint; getsockopt reports the stored value,
  * which the 2.4 bind path must apply to the hidden reservation socket when
- * it creates one. */
+ * it creates one. SO_BROADCAST is also enforced by the send path
+ * (test_broadcast_send_requires_sockopt). */
 static void test_sockopts_shadowed_bind_options(void) {
   int sv[2], value, on = 1, off = 0, bad = 42;
   unsigned char one;
@@ -3874,6 +3875,12 @@ static void test_sockopts_shadowed_bind_options(void) {
   len = 1;
   CHECK(getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &one, &len) == 0);
   CHECK(len == 1 && one == 1);
+
+  /* Clearing SO_BROADCAST stores 0 again for the send-path check. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &off, sizeof(off)) == 0);
+  len = sizeof(value);
+  CHECK(getsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &value, &len) == 0);
+  CHECK(value == 0);
 
   CHECK(close(sv[1]) == 0);
   CHECK(real_close(sv[0]) == 0);
@@ -6041,6 +6048,86 @@ static void test_autobind_on_send_and_rollback(void) {
   CHECK(count_objects() == objects_base);
 }
 
+/* SO_BROADCAST is required on the covered send path (2.8/16.3): a broadcast
+ * destination without the shadow option fails EACCES before auto-bind or
+ * queueing, flags and argument validation still precede it, and with the
+ * option the same send queues one frame and returns the payload length.
+ * Clearing the option rejects broadcast again without disturbing the
+ * committed reservation, while ordinary destinations still send. */
+static void test_broadcast_send_requires_sockopt(void) {
+  struct sockaddr_in bcast, dest, got;
+  unsigned char raw[64];
+  const unsigned char want_ip[4] = {255, 255, 255, 255};
+  int sv[2], on = 1, off = 0;
+  socklen_t len;
+  struct pxy_socket *obj;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  make_addr(&bcast, "255.255.255.255", 0x270F);
+  make_addr(&dest, "192.0.2.60", 4060);
+  CHECK(pxy_udp_destination_is_broadcast(&bcast));
+  CHECK(!pxy_udp_destination_is_broadcast(&dest));
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+
+  /* Unset SO_BROADCAST: EACCES, no frame, no auto-bind or reservation. */
+  errno = 0;
+  CHECK(sendto(sv[1], "bc", 2, 0, (struct sockaddr *)&bcast,
+               sizeof(bcast)) == -1);
+  CHECK(errno == EACCES);
+  CHECK(obj->reservation_fd == -1 && obj->reservation_bound == 0);
+  len = sizeof(got);
+  CHECK(getsockname(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+        got.sin_addr.s_addr == htonl(INADDR_ANY));
+  expect_endpoint_empty(sv[0]);
+
+  /* Unsupported flags and malformed arguments still precede the check. */
+  errno = 0;
+  CHECK(sendto(sv[1], "bc", 2, MSG_OOB, (struct sockaddr *)&bcast,
+               sizeof(bcast)) == -1);
+  CHECK(errno == EOPNOTSUPP);
+  errno = 0;
+  CHECK(sendto(sv[1], "bc", 2, 0, (struct sockaddr *)&bcast, 2) == -1);
+  CHECK(errno == EINVAL);
+  CHECK(obj->reservation_fd == -1);
+  expect_endpoint_empty(sv[0]);
+
+  /* With SO_BROADCAST set the same send succeeds and queues one frame. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &on, sizeof(on)) == 0);
+  CHECK(sendto(sv[1], "bc", 2, 0, (struct sockaddr *)&bcast,
+               sizeof(bcast)) == 2);
+  CHECK(obj->reservation_fd >= 0 && obj->reservation_bound == 1);
+  ssize_t n = real_recv(sv[0], raw, sizeof(raw), 0);
+  CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 2);
+  CHECK(raw[0] == UDP_FLAG_DEST && raw[1] == 0);
+  CHECK(raw[2] == 0x27 && raw[3] == 0x0F);
+  check_frame_bytes(raw + 4, want_ip, sizeof(want_ip), "broadcast IPv4");
+  CHECK(memcmp(raw + UDP_FRAME_HEADER_SIZE, "bc", 2) == 0);
+
+  /* Clearing the option rejects broadcast again without touching the
+   * committed reservation, while an ordinary destination still sends. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &off, sizeof(off)) == 0);
+  errno = 0;
+  CHECK(sendto(sv[1], "no", 2, 0, (struct sockaddr *)&bcast,
+               sizeof(bcast)) == -1);
+  CHECK(errno == EACCES);
+  CHECK(obj->reservation_fd >= 0 && obj->reservation_bound == 1);
+  expect_endpoint_empty(sv[0]);
+  CHECK(sendto(sv[1], "ok", 2, 0, (struct sockaddr *)&dest,
+               sizeof(dest)) == 2);
+  n = real_recv(sv[0], raw, sizeof(raw), 0);
+  CHECK(n == (ssize_t)UDP_FRAME_HEADER_SIZE + 2);
+  CHECK(memcmp(raw + UDP_FRAME_HEADER_SIZE, "ok", 2) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
 /* Closing the last reference closes the reservation socket and releases the
  * reserved port: while A holds it, B is refused with EADDRINUSE; after A is
  * closed, C binds the same exact address/port. */
@@ -6075,6 +6162,90 @@ static void test_bind_teardown_releases_port(void) {
   CHECK(close(sv_c[1]) == 0);
   CHECK(close(sv_b[0]) == 0);
   CHECK(close(sv_c[0]) == 0);
+}
+
+/* Stage 2.7 synthetic-DNS connected filter: connect() snapshots the launcher's
+ * internal ProxyDNS/subnet selectors and marks a peer inside the synthetic
+ * subnet. A proxied reply whose IPv4 differs is accepted when the port matches,
+ * a different port is still filtered, and literal peers keep exact IP+port
+ * matching across AF_UNSPEC and reconnect. */
+static void test_synthetic_dns_connected_filter(void) {
+  int sv[2];
+  struct sockaddr_in synth, real, wrong_port, literal, wrong_ip, got, src;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  struct pxy_socket *obj;
+  unsigned char frame[64];
+  unsigned char buf[32];
+  socklen_t len, srclen;
+  size_t flen;
+
+  CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&synth, "224.1.2.3", 4000);
+  make_addr(&real, "127.0.0.1", 4000);
+  make_addr(&wrong_port, "127.0.0.1", 4001);
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 1);
+
+  /* Same port from a different IPv4 is accepted; the source reported by
+   * recvfrom stays the real IPv4 and getpeername stays the synthetic peer. */
+  flen = make_response_frame(frame, &real, "synthetic", 9, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  memset(&src, 0xAA, sizeof(src));
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 9);
+  CHECK(memcmp(buf, "synthetic", 9) == 0);
+  CHECK(srclen == sizeof(struct sockaddr_in));
+  CHECK(src.sin_family == AF_INET);
+  CHECK(src.sin_port == real.sin_port);
+  CHECK(src.sin_addr.s_addr == real.sin_addr.s_addr);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &synth, sizeof(got)) == 0);
+
+  /* Non-matching port is filtered before a matching-port frame. */
+  flen = make_response_frame(frame, &wrong_port, "drop-port", 9, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &real, "keep", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 4);
+  CHECK(memcmp(buf, "keep", 4) == 0);
+
+  /* AF_UNSPEC clears the flag; reconnecting to a literal IPv4 restores exact
+   * IP+port filtering. */
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  CHECK(obj->peer_synthetic == 0);
+  make_addr(&literal, "192.0.2.10", 5000);
+  make_addr(&wrong_ip, "192.0.2.11", 5000);
+  CHECK(connect(sv[1], (struct sockaddr *)&literal, sizeof(literal)) == 0);
+  CHECK(obj->peer_synthetic == 0);
+  flen = make_response_frame(frame, &wrong_ip, "drop-ip", 7, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &literal, "literal", 7, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 7);
+  CHECK(memcmp(buf, "literal", 7) == 0);
+
+  /* Reconnecting to a synthetic subnet peer restores synthetic matching. */
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 1);
+  flen = make_response_frame(frame, &real, "again", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 5);
+  CHECK(memcmp(buf, "again", 5) == 0);
+
+  /* With ProxyDNS disabled the synthetic-subnet peer is filtered literally. */
+  CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "0", 1) == 0);
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
+  CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
 }
 
 int main(int argc, char **argv) {
@@ -6132,6 +6303,7 @@ int main(int argc, char **argv) {
   test_bind_reservation_socket_hidden();
   test_autobind_on_connect();
   test_autobind_on_send_and_rollback();
+  test_broadcast_send_requires_sockopt();
   test_bind_teardown_releases_port();
   test_dup_shares_object();
   test_dup2_dup3_semantics();
@@ -6146,6 +6318,7 @@ int main(int argc, char **argv) {
   test_fork_multithreaded_no_deadlock();
   test_exec_keeps_uncovered_fd();
   test_exec_closes_cloexec_fd();
+  test_synthetic_dns_connected_filter();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

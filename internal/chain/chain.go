@@ -225,10 +225,13 @@ type UDPRelay struct {
 }
 
 // udpAssociateRequest encodes the SOCKS5 UDP ASSOCIATE request:
-// VER=5, CMD=3, RSV=0, ATYP=1, 4 IPv4 bytes, 2 big-endian port bytes. A nil
-// client, an empty/unspecified address or a zero port encodes as the wildcard
-// 0.0.0.0:0, telling the server to learn the client's UDP endpoint from the
-// source of its first datagram. Only IPv4 client addresses are supported.
+// VER=5, CMD=3, RSV=0, ATYP=1, 4 IPv4 bytes, 2 big-endian port bytes. Only a
+// non-nil client supplies address and port, and the IPv4 address and port are
+// encoded independently: an empty or IPv4-unspecified client IP leaves the
+// address bytes zero, and a zero port leaves the port zero. A nil client
+// encodes as the wildcard 0.0.0.0:0. Zero address bytes and/or a zero port
+// tell the server to learn the client's UDP endpoint from the source of its
+// first datagram. Only IPv4 client addresses are supported.
 func udpAssociateRequest(client *net.UDPAddr) ([]byte, error) {
 	var address [4]byte
 	port := 0
