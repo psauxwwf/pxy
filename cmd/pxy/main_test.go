@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"pxy/internal/config"
 )
 
 func TestInternalModeEnvironmentConsumed(t *testing.T) {
@@ -44,5 +46,48 @@ func TestInternalModeEnvironmentConsumed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLaunchDebugRemovesTraceOnFailure(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(bin+"/strace", []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	lib := t.TempDir() + "/libpxy.so.4"
+	if err := os.WriteFile(lib, []byte("shim"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A nonexistent TMPDIR makes os.MkdirTemp fail after diagnostic.New succeeds.
+	t.Setenv("PATH", bin)
+	t.Setenv("PXY_LIB", lib)
+	t.Setenv("TMPDIR", t.TempDir()+"/missing")
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStderr := os.Stderr
+	os.Stderr = w
+	launchErr := launch(config.Config{}, []string{"/bin/true"}, true)
+	os.Stderr = oldStderr
+	w.Close()
+	stderr, err := io.ReadAll(r)
+	r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launchErr == nil {
+		t.Fatal("launch unexpectedly succeeded")
+	}
+	const prefix = "[pxy] diagnostic log: "
+	line := strings.TrimSpace(string(stderr))
+	path, ok := strings.CutPrefix(line, prefix)
+	if !ok || !strings.HasPrefix(path, "/tmp/pxy-debug-") {
+		t.Fatalf("missing diagnostic log path in stderr: %q", stderr)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		os.Remove(path)
+		t.Fatalf("diagnostic log leaked after failed launch: %s (stat err: %v)", path, err)
 	}
 }

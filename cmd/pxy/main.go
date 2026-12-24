@@ -129,6 +129,8 @@ func launch(c config.Config, args []string, debug bool) error {
 		if err != nil {
 			return err
 		}
+		// Exec does not run defers on success; remove the log on failed launches only.
+		defer os.Remove(trace.Path)
 		fmt.Fprintln(os.Stderr, "[pxy] diagnostic log:", trace.Path)
 	}
 	exe, err := os.Executable()
