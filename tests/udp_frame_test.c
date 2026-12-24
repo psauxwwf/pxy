@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "../src/libpxy.c"
 #include <signal.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 
@@ -3529,6 +3530,497 @@ static void test_close_concurrent_io(void) {
   }
 }
 
+/* ---- Stage 12.8: fd number reuse, foreign closes, close/send races ----
+ *
+ * The design contract (docs/udp-design.md "Data ownership" table and Stage
+ * 3.5) requires that a reused fd number never matches a stale entry: every
+ * slot install takes a fresh generation and records the endpoint's kernel
+ * identity (st_dev/st_ino), every hook pins the slot through an
+ * identity-checked lookup, and the CLOSING mark serializes close against
+ * dup/double close. These tests adversarially verify that a number left
+ * stale by a raw close, or freed and reused by a regular file, pipe,
+ * socketpair or epoll descriptor, is never served with the old covered
+ * socket's state, and that closing a number another thread is pinned on
+ * keeps the in-flight call on the old object while the new object at that
+ * number stays completely independent. */
+
+/* Open an unlinked regular file and place it at `number` with a raw dup2;
+ * the caller decides whether a stale covered slot must remain at the
+ * number (raw close) or was already dropped (libc close). */
+static void place_regular_file_at(int number) {
+  static const char *dirs[] = {"/tmp/opencode", "/tmp"};
+  char path[64];
+  int fd = -1;
+  for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]) && fd < 0; i++) {
+    snprintf(path, sizeof(path), "%s/pxy-udp-reuse-XXXXXX", dirs[i]);
+    fd = mkstemp(path);
+  }
+  CHECK(fd >= 0);
+  CHECK(unlink(path) == 0);
+  /* mkstemp may itself have taken the freed number; dup2(fd, fd) would be a
+   * no-op followed by a close of the new file. */
+  if (fd != number)
+    CHECK(real_dup2(fd, number) == number);
+  if (fd != number)
+    CHECK(real_close(fd) == 0);
+}
+
+/* A number serving a regular file must fail every covered-socket call with
+ * the kernel's own non-socket answer (never emulated SOCK_DGRAM state) and
+ * must still work as a file. */
+static void check_file_is_not_covered(int number, int peer) {
+  struct stat st;
+  int value;
+  socklen_t len = sizeof(value);
+  CHECK(fstat(number, &st) == 0);
+  CHECK(S_ISREG(st.st_mode));
+  errno = 0;
+  CHECK(getsockopt(number, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+  CHECK(errno == ENOTSOCK);
+  errno = 0;
+  CHECK(getsockopt(number, SOL_SOCKET, SO_DOMAIN, &value, &len) == -1);
+  CHECK(errno == ENOTSOCK);
+  errno = 0;
+  CHECK(send(number, "x", 1, MSG_DONTWAIT) == -1);
+  CHECK(errno == ENOTSOCK);
+  errno = 0;
+  CHECK(recv(number, &value, sizeof(value), MSG_DONTWAIT) == -1);
+  CHECK(errno == ENOTSOCK);
+  /* The peer endpoint stays empty: no IPC frame was built or written. */
+  if (peer >= 0)
+    expect_endpoint_empty(peer);
+}
+
+/* Stage 12.8: a closed covered number reused by a regular file serves the
+ * file, never the old socket's state. A covered descriptor that later takes
+ * the number starts completely fresh (new generation, 0.0.0.0:0, cleared
+ * shadow options) and carries frames through its own endpoint again, while
+ * dup3/F_DUPFD_CLOEXEC on the reused number follow the fresh-entry rules. */
+static void test_reuse_after_covered_close(void) {
+  int sv[2], tv[2], value, on = 1, busy, dupfd;
+  struct pxy_socket *fresh;
+  struct pxy_fd_entry reused;
+  struct sockaddr_in dest, got;
+  socklen_t len;
+  uint32_t first_gen;
+  ssize_t n;
+  char buf[16];
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 4];
+  size_t frame_len = 0;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+  int number;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(install_covered_endpoint(sv[1]) != NULL);
+  number = sv[1];
+  first_gen = slot_snapshot(number).generation;
+  /* Distinctive shadow state on the old object: a fresh entry at this
+   * number must never answer with it. */
+  CHECK(setsockopt(number, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+  /* The replacement pair is created while the number is still taken, so the
+   * kernel cannot hand the number to one of its endpoints. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tv) == 0);
+  CHECK(close(number) == 0);
+  CHECK(slot_snapshot(number).state == PXY_SLOT_EMPTY);
+
+  /* A regular file takes the number: file I/O works and the covered hooks
+   * delegate to the kernel instead of answering from the dead object. */
+  place_regular_file_at(number);
+  CHECK(write(number, "file", 4) == 4);
+  CHECK(lseek(number, 0, SEEK_SET) == 0);
+  n = read(number, buf, sizeof(buf));
+  CHECK(n == 4 && memcmp(buf, "file", 4) == 0);
+  check_file_is_not_covered(number, -1);
+  make_addr(&dest, "192.0.2.77", 4077);
+  errno = 0;
+  CHECK(sendto(number, "x", 1, 0, (struct sockaddr *)&dest, sizeof(dest)) ==
+        -1);
+  CHECK(errno == ENOTSOCK);
+
+  /* Closing the file through the hook and double-closing the number behave
+   * like a plain file descriptor. */
+  CHECK(close(number) == 0);
+  errno = 0;
+  CHECK(close(number) == -1 && errno == EBADF);
+
+  /* A covered descriptor at the reused number starts fresh: a new
+   * generation serving a new object, with no leaked shadow option, bind or
+   * peer state from the old one. */
+  fresh = install_covered_endpoint(tv[1]);
+  CHECK(dup2(tv[1], number) == number);
+  reused = slot_snapshot(number);
+  CHECK(reused.state == PXY_SLOT_COVERED && reused.obj == fresh);
+  CHECK(reused.generation != first_gen);
+  len = sizeof(value);
+  CHECK(getsockopt(number, SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+  CHECK(len == sizeof(value) && value == 0);
+  len = sizeof(got);
+  CHECK(getsockname(number, (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(got) && got.sin_family == AF_INET &&
+        got.sin_port == 0 && got.sin_addr.s_addr == htonl(INADDR_ANY));
+  errno = 0;
+  CHECK(getpeername(number, (struct sockaddr *)&got, &len) == -1);
+  CHECK(errno == ENOTCONN);
+  /* The reused number carries frames again, through its own endpoint, and
+   * the old peer never saw anything. */
+  CHECK(sendto(number, "new", 3, 0, (struct sockaddr *)&dest, sizeof(dest)) ==
+        3);
+  CHECK(pxy_udp_build_frame(frame, sizeof(frame),
+                            (const struct sockaddr *)&dest, sizeof(dest),
+                            "new", 3, &frame_len) == 0);
+  n = real_recv(tv[0], buf, sizeof(buf), MSG_DONTWAIT);
+  CHECK(n == (ssize_t)frame_len);
+  CHECK(memcmp(buf, frame, frame_len) == 0);
+  CHECK(connect(number, (struct sockaddr *)&dest, sizeof(dest)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(number, (struct sockaddr *)&got, &len) == 0);
+  CHECK(memcmp(&got, &dest, sizeof(got)) == 0);
+
+  /* dup3 and F_DUPFD_CLOEXEC entries on the reused number share only the
+   * fresh object (12.4). */
+  busy = open("/dev/null", O_RDONLY);
+  CHECK(busy >= 0);
+  CHECK(dup3(tv[1], busy, O_CLOEXEC) == busy);
+  CHECK(slot_snapshot(busy).obj == fresh);
+  CHECK(fcntl(busy, F_GETFD) & FD_CLOEXEC);
+  dupfd = fcntl(number, F_DUPFD_CLOEXEC, 0);
+  CHECK(dupfd >= 0);
+  CHECK(slot_snapshot(dupfd).obj == fresh);
+  CHECK(fcntl(dupfd, F_GETFD) & FD_CLOEXEC);
+  CHECK(close(busy) == 0);
+  CHECK(close(dupfd) == 0);
+
+  /* Every reference releases and the counters return to baseline. */
+  CHECK(close(number) == 0);
+  CHECK(close(tv[1]) == 0);
+  CHECK(close(tv[0]) == 0);
+  CHECK(close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
+/* Stage 12.8: a number whose stale slot survived a raw close must be
+ * reclassified on first use when the kernel reuses it for a pipe, an AF_UNIX
+ * socket or an epoll descriptor: the identity check drops the stale entry
+ * and the kernel answer reaches the caller untouched (real types, real
+ * names, no emulated UDP identity). */
+static void test_reuse_across_types(void) {
+  int sv[2], value;
+  socklen_t len;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  for (int kind = 0; kind < 3; kind++) {
+    int number, keep, src, peerfd;
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    CHECK(install_covered_endpoint(sv[1]) != NULL);
+    number = sv[1];
+    keep = dup(number);
+    CHECK(keep >= 0);
+    /* The replacement descriptor is created while the number is still
+     * taken, so the kernel cannot allocate the number for it directly. */
+    if (kind == 0) {
+      int p[2];
+      CHECK(pipe(p) == 0);
+      src = p[1];
+      peerfd = p[0];
+    } else if (kind == 1) {
+      int u[2];
+      CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, u) == 0);
+      src = u[0];
+      peerfd = u[1];
+    } else {
+      src = epoll_create1(0);
+      CHECK(src >= 0);
+      peerfd = -1;
+    }
+    /* Raw close behind the shim leaves the slot stale. */
+    CHECK(real_close(number) == 0);
+    CHECK(slot_snapshot(number).state == PXY_SLOT_COVERED);
+    CHECK(real_dup2(src, number) == number);
+    CHECK(real_close(src) == 0);
+
+    if (kind == 0) {
+      /* Pipe: reads and writes pass through, getsockopt says not-a-socket. */
+      char byte;
+      CHECK(write(number, "p", 1) == 1);
+      CHECK(real_read(peerfd, &byte, 1) == 1 && byte == 'p');
+      len = sizeof(value);
+      errno = 0;
+      CHECK(getsockopt(number, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+      CHECK(errno == ENOTSOCK);
+      errno = 0;
+      CHECK(recv(number, &byte, 1, MSG_DONTWAIT) == -1);
+      CHECK(errno == ENOTSOCK);
+      expect_endpoint_empty(sv[0]);
+    } else if (kind == 1) {
+      /* AF_UNIX socket: the kernel's own identity is reported, not the
+       * emulated AF_INET/SOCK_DGRAM answer, and getsockname is the real
+       * AF_UNIX name rather than a fabricated IPv4 one. */
+      struct sockaddr_un name;
+      len = sizeof(value);
+      CHECK(getsockopt(number, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+      CHECK(len == sizeof(value) && value == SOCK_STREAM);
+      len = sizeof(value);
+      CHECK(getsockopt(number, SOL_SOCKET, SO_DOMAIN, &value, &len) == 0);
+      CHECK(len == sizeof(value) && value == AF_UNIX);
+      len = sizeof(name);
+      CHECK(getsockname(number, (struct sockaddr *)&name, &len) == 0);
+      CHECK(name.sun_family == AF_UNIX);
+      CHECK(send(number, "u", 1, 0) == 1);
+      char byte;
+      CHECK(real_recv(peerfd, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'u');
+      expect_endpoint_empty(sv[0]);
+    } else {
+      /* Epoll descriptor: kernel epoll operations work on the number and no
+       * socket identity is emulated. */
+      struct epoll_event event = {.events = EPOLLIN};
+      CHECK(epoll_ctl(number, EPOLL_CTL_ADD, sv[0], &event) == 0);
+      len = sizeof(value);
+      errno = 0;
+      CHECK(getsockopt(number, SOL_SOCKET, SO_TYPE, &value, &len) == -1);
+      CHECK(errno == ENOTSOCK);
+      expect_endpoint_empty(sv[0]);
+    }
+    /* The first pinned hook use ran the identity check and reclassified the
+     * number: the stale slot is gone before the close. */
+    CHECK(slot_snapshot(number).state == PXY_SLOT_EMPTY);
+    CHECK(close(number) == 0);
+    if (peerfd >= 0)
+      CHECK(real_close(peerfd) == 0);
+
+    /* The counters balance: the stale slot was reaped, not reused. */
+    CHECK(close(keep) == 0);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+  }
+}
+
+/* Stage 12.8: closing a covered number while another thread is pinned inside
+ * a blocking receive. The kernel close does not wake the in-flight call: it
+ * keeps running against the old open file description and completes on the
+ * old object even after a regular file has taken the fd number, while the
+ * file itself is untouched and every later call at the number sees only the
+ * file. */
+struct foreign_close_arg {
+  int fd;
+  ssize_t n;
+  int saved_errno;
+  char payload[8];
+};
+
+static void *foreign_close_recv_worker(void *arg) {
+  struct foreign_close_arg *work = arg;
+  errno = 0;
+  work->n = recv(work->fd, work->payload, sizeof(work->payload), 0);
+  work->saved_errno = errno;
+  return NULL;
+}
+
+static void test_close_foreign_and_reuse(void) {
+  struct sockaddr_in peer;
+  unsigned char frame[UDP_FRAME_HEADER_SIZE + 8];
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+  enum { ROUNDS = 20 };
+
+  alarm(30);
+  for (int round = 0; round < ROUNDS; round++) {
+    int sv[2], number, keeper, scratch, value;
+    struct pxy_socket *obj;
+    struct foreign_close_arg work = {.fd = -1, .n = -2};
+    struct stat st;
+    pthread_t reader;
+    size_t frame_len;
+    socklen_t len;
+    char back[8];
+
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    obj = install_covered_endpoint(sv[1]);
+    number = sv[1];
+    make_addr(&peer, "192.0.2.88", 4088);
+    connect_test_socket(obj, &peer);
+    /* The keeper keeps the old object (and the peer's EOF away) alive for
+     * the whole round, so the endpoint-empty checks below are meaningful. */
+    keeper = dup(number);
+    CHECK(keeper >= 0);
+
+    /* Thread B pins the object inside a blocking recv with nothing queued. */
+    work.fd = number;
+    CHECK(pthread_create(&reader, NULL, foreign_close_recv_worker, &work) ==
+          0);
+    struct timespec pause = {0, 100 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+
+    /* Thread A closes the number out from under the pinned receive and a
+     * regular file takes the fd number. */
+    CHECK(close(number) == 0);
+    place_regular_file_at(number);
+    CHECK(fstat(number, &st) == 0 && S_ISREG(st.st_mode));
+
+    /* The only event that can wake the blocked receive is a frame on the
+     * old endpoint, delivered through the surviving peer. */
+    frame_len = make_response_frame(frame, &peer, "late", 4, 0, 0);
+    send_test_record(sv[0], frame, frame_len);
+    CHECK(pthread_join(reader, NULL) == 0);
+    /* The in-flight call completed on the old object: the datagram written
+     * for the old socket arrived at the pinned old receive, not at the
+     * file, and the new file was never read as UDP state. A scheduling
+     * miss (the worker entered recv only after the close) is reported as
+     * ENOTSOCK by the plain file receive and skips only this assertion. */
+    if (work.n >= 0)
+      CHECK(work.n == 4 && memcmp(work.payload, "late", 4) == 0);
+    else
+      CHECK(work.saved_errno == ENOTSOCK || work.saved_errno == EBADF);
+
+    /* The file is untouched by the pinned receive and now answers every
+     * call at the number as a file. */
+    CHECK(fstat(number, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+    check_file_is_not_covered(number, sv[0]);
+    CHECK(write(number, "held", 4) == 4);
+    CHECK(pread(number, back, sizeof(back), 0) == 4 &&
+          memcmp(back, "held", 4) == 0);
+
+    /* Double close in combination with reuse: the number behaves like the
+     * plain file descriptor it now is. */
+    scratch = open("/dev/null", O_RDONLY);
+    CHECK(scratch >= 0);
+    CHECK(real_dup2(scratch, number) == number);
+    CHECK(real_close(scratch) == 0);
+    CHECK(close(number) == 0);
+    errno = 0;
+    CHECK(close(number) == -1 && errno == EBADF);
+
+    drain_endpoint(sv[0]);
+    expect_endpoint_empty(sv[0]);
+    len = sizeof(value);
+    CHECK(getsockopt(keeper, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+    CHECK(close(keeper) == 0);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+  }
+  alarm(0);
+}
+
+/* Stage 12.8: one thread churns the fd number through raw closes, plain
+ * files and fresh covered entries while another hammers send/recv/getsockopt
+ * on it. Every result must be a complete answer from whichever object
+ * legitimately owned the number at pin time — never a crash, never a mixed
+ * identity — and afterwards the number must serve the expected object with
+ * balanced counters. */
+struct reuse_hammer_arg {
+  int number;
+  int keeper;
+  int devnull;
+  int iterations;
+};
+
+static void *reuse_hammer_churn(void *arg) {
+  const struct reuse_hammer_arg *work = arg;
+  for (int i = 0; i < work->iterations; i++) {
+    /* Raw close of whatever occupies the number: a covered endpoint here
+     * leaves a stale slot behind, a plain file leaves none. */
+    CHECK(real_close(work->number) == 0);
+    if (i % 3 == 0)
+      CHECK(real_dup2(work->devnull, work->number) == work->number);
+    /* The number serves the covered object again with a fresh entry. */
+    CHECK(dup2(work->keeper, work->number) == work->number);
+  }
+  return NULL;
+}
+
+static void *reuse_hammer_io(void *arg) {
+  const struct reuse_hammer_arg *work = arg;
+  char buf[8];
+  for (int i = 0; i < work->iterations; i++) {
+    ssize_t n = send(work->number, "ping", 4, MSG_DONTWAIT);
+    if (n < 0)
+      CHECK(errno == EBADF || IS_EAGAIN || errno == ENOTSOCK);
+    else
+      CHECK(n == 4);
+    n = recv(work->number, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n < 0)
+      CHECK(errno == EBADF || IS_EAGAIN || errno == ENOTSOCK);
+    socklen_t len = sizeof(int);
+    int value = 0;
+    int rc = getsockopt(work->number, SOL_SOCKET, SO_TYPE, &value, &len);
+    if (rc == 0) {
+      /* SOCK_DGRAM is the emulated covered answer. SOCK_SEQPACKET is the
+       * raced raw answer of the same object's endpoint: the pin correctly
+       * classified the number as momentarily not covered (closed or file),
+       * but the kernel fd table changed before the raw syscall ran and the
+       * churn thread's dup2 had re-targeted the number at the same object's
+       * endpoint. That is the POSIX close/use race on the number itself,
+       * which interposition cannot freeze; the pinned object was still the
+       * one the call legally targeted. Any other value is a mixed answer. */
+      CHECK(value == SOCK_DGRAM || value == SOCK_SEQPACKET);
+    } else {
+      CHECK(errno == EBADF || errno == ENOTSOCK);
+    }
+  }
+  return NULL;
+}
+
+static void test_concurrent_close_send_reuse(void) {
+  struct sockaddr_in peer;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+  enum { ROUNDS = 30, IO_ITERATIONS = 800, CHURN_ITERATIONS = 200 };
+
+  alarm(30);
+  for (int round = 0; round < ROUNDS; round++) {
+    int sv[2], number, keeper, devnull, value, on = 1;
+    struct pxy_socket *obj;
+    struct reuse_hammer_arg work;
+    pthread_t iow, churn;
+    socklen_t len = sizeof(value);
+
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    obj = install_covered_endpoint(sv[1]);
+    number = sv[1];
+    make_addr(&peer, "192.0.2.89", 4089);
+    connect_test_socket(obj, &peer);
+    CHECK(setsockopt(number, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+    keeper = dup(number);
+    CHECK(keeper >= 0);
+    devnull = open("/dev/null", O_RDONLY);
+    CHECK(devnull >= 0);
+
+    work.number = number;
+    work.keeper = keeper;
+    work.devnull = devnull;
+    work.iterations = CHURN_ITERATIONS;
+    struct reuse_hammer_arg io_work = work;
+    io_work.iterations = IO_ITERATIONS;
+    CHECK(pthread_create(&churn, NULL, reuse_hammer_churn, &work) == 0);
+    CHECK(pthread_create(&iow, NULL, reuse_hammer_io, &io_work) == 0);
+    CHECK(pthread_join(churn, NULL) == 0);
+    CHECK(pthread_join(iow, NULL) == 0);
+
+    /* The number ends covered by the expected object: the emulated answer
+     * is that object's shadow state (REUSEADDR=1), the refcount is exactly
+     * the two live entries, and nothing leaked. */
+    CHECK(getsockopt(number, SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+    CHECK(getsockopt(number, SOL_SOCKET, SO_REUSEADDR, &value, &len) == 0);
+    CHECK(len == sizeof(value) && value == 1);
+    pthread_mutex_lock(&table.lock);
+    CHECK(obj->refs == 2);
+    pthread_mutex_unlock(&table.lock);
+    CHECK(close(number) == 0);
+    CHECK(close(keeper) == 0);
+    CHECK(close(devnull) == 0);
+    CHECK(close(sv[0]) == 0);
+    CHECK(count_covered_slots() == slots_base);
+    CHECK(count_objects() == objects_base);
+  }
+  alarm(0);
+}
+
 /* ---- Stage 12.6: fork() from a multithreaded application ----
  *
  * pthread_atfork handlers (pxy_fork_prepare/pxy_fork_parent/pxy_fork_child,
@@ -4029,6 +4521,10 @@ int main(int argc, char **argv) {
   test_dup_concurrency();
   test_close_shared_object_lifecycle();
   test_close_concurrent_io();
+  test_reuse_after_covered_close();
+  test_reuse_across_types();
+  test_close_foreign_and_reuse();
+  test_concurrent_close_send_reuse();
   test_fork_child_state_and_independence();
   test_fork_multithreaded_no_deadlock();
   test_exec_keeps_uncovered_fd();

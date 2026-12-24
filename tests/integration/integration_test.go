@@ -607,6 +607,21 @@ func TestUDPFDReuse(t *testing.T) {
 	}
 }
 
+func TestUDPFDReuseFileAndBroker(t *testing.T) {
+	// Stage 12.8 through the real broker: after a covered socket at a
+	// number is closed, a regular file at that number gets plain file
+	// semantics (no emulated socket identity, sends fail with ENOTSOCK),
+	// and a fresh covered socket at the same number exchanges datagrams
+	// with a local echo over the broker's direct UDP route with empty
+	// inherited state.
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-reuse2", "127.0.0.1",
+		echo.port); err != nil {
+		t.Fatalf("UDP fd reuse with file and broker: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"reuse-before", "reuse-after"})
+}
+
 func TestUDPDup(t *testing.T) {
 	// No UDP proxy is contacted: dup/dup2/dup3 and fcntl(F_DUPFD*) only
 	// re-register descriptors on the shared socket object, and the checked

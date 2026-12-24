@@ -1729,6 +1729,84 @@ static void udp_wait_readable(int fd) {
 
 #define UDP_EAGAIN (errno == EAGAIN || errno == EWOULDBLOCK)
 
+/* Stage 12.8 with the real broker: a covered socket is closed, a regular
+ * file takes the fd number and must behave like a file (no emulated socket
+ * identity, no UDP frames), and a fresh covered socket at the same number
+ * starts with empty logical state and exchanges datagrams with a local UDP
+ * echo through the broker again. */
+static void udp_reuse2(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	int baseline = count_fds();
+	char path[64];
+	char buf[64];
+	struct stat st;
+	int value = 0;
+	socklen_t size = sizeof(value);
+	int number, scratch, fresh;
+	ssize_t n;
+
+	snprintf(path, sizeof(path), "/tmp/pxy-udp-reuse2-%ld-XXXXXX",
+	         (long)getpid());
+	scratch = mkstemp(path);
+	CHECK(scratch >= 0);
+	CHECK(unlink(path) == 0);
+
+	/* A covered socket with distinctive shadow state exchanges a datagram
+	 * through the real broker (direct route to the local echo). */
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	number = fd;
+	int on = 1;
+	CHECK(setsockopt(number, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0);
+	CHECK(sendto(number, "reuse-before", 12, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 12);
+	udp_wait_readable(number);
+	CHECK(recv(number, buf, sizeof(buf), 0) == 12 &&
+	      memcmp(buf, "reuse-before", 12) == 0);
+	CHECK(close(number) == 0);
+
+	/* A regular file takes the number: plain file semantics, no emulated
+	 * identity and no UDP path. */
+	CHECK(dup2(scratch, number) == number);
+	CHECK(close(scratch) == 0);
+	CHECK(fstat(number, &st) == 0 && S_ISREG(st.st_mode));
+	errno = 0;
+	CHECK(getsockopt(number, SOL_SOCKET, SO_TYPE, &value, &size) == -1);
+	CHECK(errno == ENOTSOCK);
+	errno = 0;
+	CHECK(send(number, "x", 1, 0) == -1 && errno == ENOTSOCK);
+	errno = 0;
+	CHECK(sendto(number, "x", 1, 0, (struct sockaddr *)&echo, sizeof(echo)) ==
+	      -1);
+	CHECK(errno == ENOTSOCK);
+	CHECK(write(number, "held", 4) == 4);
+	n = pread(number, buf, sizeof(buf), 0);
+	CHECK(n == 4 && memcmp(buf, "held", 4) == 0);
+	CHECK(close(number) == 0);
+
+	/* A fresh covered socket at the reused number works through the real
+	 * broker with completely empty state: no peer and none of the closed
+	 * socket's shadow options. */
+	fresh = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fresh >= 0);
+	CHECK(dup2(fresh, number) == number);
+	CHECK(close(fresh) == 0);
+	check_udp_endpoint(number);
+	size = sizeof(value);
+	CHECK(getsockopt(number, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0);
+	CHECK(size == sizeof(value) && value == 0);
+	CHECK(sendto(number, "reuse-after", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 11);
+	udp_wait_readable(number);
+	CHECK(recv(number, buf, sizeof(buf), 0) == 11 &&
+	      memcmp(buf, "reuse-after", 11) == 0);
+	CHECK(close(number) == 0);
+
+	CHECK(count_fds() == baseline);
+}
+
 /* MSG_DONTWAIT (11.7): per-call nonblocking receive and send that works with
  * and without O_NONBLOCK, never changes the descriptor flags, and leaves a
  * queued datagram untouched. Without the flag a blocking socket waits. */
@@ -2507,6 +2585,8 @@ int main(int argc, char **argv) {
 		udp_threads();
 	} else if (!strcmp(mode, "udp-reuse")) {
 		udp_reuse();
+	} else if (!strcmp(mode, "udp-reuse2")) {
+		udp_reuse2(host, port);
 	} else if (!strcmp(mode, "udp-dup")) {
 		udp_dup();
 	} else if (!strcmp(mode, "udp-close")) {
