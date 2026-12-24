@@ -289,6 +289,15 @@ func (p *proxy) tunneledChunks() [][]byte {
 	return slices.Clone(p.tunneled)
 }
 
+// targetCount reports how many CONNECT/SOCKS4 requests the mock served. An
+// unsupported-chain UDP test asserts zero: the broker must reject the
+// configuration before dialing any proxy hop (Stage 5.4).
+func (p *proxy) targetCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.targets)
+}
+
 // relayDatagrams returns a snapshot of every datagram the UDP relays
 // exchanged so far.
 func (p *proxy) relayDatagrams() []relayDatagram {
@@ -845,7 +854,8 @@ func proxyLine(kind string, p *proxy, credentials string) string {
 	return entry
 }
 
-func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]byte, error) {
+func runClient(t *testing.T, conf, mode, host, port string, quiet bool,
+	extraEnv ...string) ([]byte, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "pxy.yaml")
 	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
@@ -853,7 +863,12 @@ func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path, client, mode, host, port)
+	argv := []string{launcher}
+	if quiet {
+		argv = append(argv, "--quiet")
+	}
+	argv = append(argv, "--file", path, client, mode, host, port)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = append(cleanEnv(), extraEnv...)
 	out, err := cmd.CombinedOutput()
 	if err == nil && !strings.Contains(string(out), "OK") {
@@ -870,6 +885,18 @@ func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]
 		}
 	}
 	return out, err
+}
+
+func invoke(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]byte, error) {
+	t.Helper()
+	return runClient(t, conf, mode, host, port, true, extraEnv...)
+}
+
+// invokeLoud is invoke without --quiet: the launcher keeps the broker's
+// warnings on stderr, so tests can pin their exact shape (Stages 15.9/16.4).
+func invokeLoud(t *testing.T, conf, mode, host, port string, extraEnv ...string) ([]byte, error) {
+	t.Helper()
+	return runClient(t, conf, mode, host, port, false, extraEnv...)
 }
 
 func TestProtocols(t *testing.T) {
@@ -2263,9 +2290,15 @@ func TestUDPProxyAuthFail(t *testing.T) {
 	echo := localUDPEcho(t)
 	p := mockProxyMode(t, "socks5", "", "user", "pass", false, mockFailAuth)
 	conf := "proxies:\n" + proxyLine("socks5", p, "user pass")
-	if out, err := invoke(t, conf, "udp-noecho", "127.0.0.1", echo.port); err != nil {
+	// Stage 16.4: run without --quiet and pin the same datagram-drop
+	// diagnostic shape the dead proxy and refused-ASSOCIATE failures
+	// produce, so the signaling stays consistent across failure classes.
+	out, err := invokeLoud(t, conf, "udp-noecho", "127.0.0.1", echo.port)
+	if err != nil {
 		t.Fatalf("UDP auth-failure client: %v\n%s", err, out)
 	}
+	assertDatagramDropLog(t, out, net.JoinHostPort("127.0.0.1", echo.port),
+		p.address, "SOCKS5 authentication failed (status 1)")
 	failures := p.waitAuthFailures(t, 1)
 	if !failures[0] {
 		t.Fatal("mock rejected an authentication without the client offering credentials")
@@ -2291,9 +2324,14 @@ func TestUDPProxyAssociateFail(t *testing.T) {
 	backend := echo(t)
 	udpEcho := localUDPEcho(t)
 	p := mockProxyMode(t, "socks5", "", "", "", false, mockFailAssociate)
-	if out, err := invoke(t, proxyUDPConf(p), "udp-noecho", "127.0.0.1", udpEcho.port); err != nil {
+	// Stage 16.4: the refused ASSOCIATE logs the same datagram-drop
+	// diagnostic shape as every other proxy-route failure class.
+	out, err := invokeLoud(t, proxyUDPConf(p), "udp-noecho", "127.0.0.1", udpEcho.port)
+	if err != nil {
 		t.Fatalf("UDP associate-failure client: %v\n%s", err, out)
 	}
+	assertDatagramDropLog(t, out, net.JoinHostPort("127.0.0.1", udpEcho.port),
+		p.address, "SOCKS5 UDP ASSOCIATE failed with REP 5")
 	requests := p.waitSocks5Requests(t, 1)
 	if len(requests) != 1 {
 		t.Fatalf("mock observed %d SOCKS5 requests, want the one refused association", len(requests))
@@ -2317,6 +2355,27 @@ func TestUDPProxyAssociateFail(t *testing.T) {
 	}
 }
 
+// assertDatagramDropLog pins the broker's datagram-drop diagnostic for one
+// proxied datagram (Stage 5, Stage 16.4 error-signaling consistency): every
+// proxy-route failure class — dead proxy, rejected authentication, refused
+// UDP ASSOCIATE, unsupported chain — logs the same `[pxy] datagram failed`
+// warning carrying the error text, the effective destination, the proxy route
+// and the configured proxy addresses, never payload bytes or credentials.
+func assertDatagramDropLog(t *testing.T, out []byte, destination, proxies, wantErr string) {
+	t.Helper()
+	for _, want := range []string{
+		"[pxy] datagram failed",
+		wantErr,
+		"destination=" + destination,
+		"route=proxy",
+		"proxy=" + proxies,
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("datagram log %q missing %q", out, want)
+		}
+	}
+}
+
 func TestUDPNoDirectFallbackWithDeadProxy(t *testing.T) {
 	// Stage 15.9 negative control: with a single dead SOCKS5 proxy — a
 	// loopback port nothing listens on — and no localnet/localname rule, the
@@ -2328,39 +2387,215 @@ func TestUDPNoDirectFallbackWithDeadProxy(t *testing.T) {
 	// accepted) and the echo never records one.
 	echo := localUDPEcho(t)
 	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
-	path := filepath.Join(t.TempDir(), "pxy.yaml")
-	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
-		t.Fatal(err)
-	}
 	// Without --quiet the broker logs every dropped datagram with its route:
 	// the log pins that the datagram was handed to the proxy route and
 	// dropped there instead of being sent to the reachable echo directly.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, launcher, "--file", path,
-		client, "udp-noecho", "127.0.0.1", echo.port)
-	cmd.Env = cleanEnv()
-	out, err := cmd.CombinedOutput()
+	out, err := invokeLoud(t, conf, "udp-noecho", "127.0.0.1", echo.port)
 	if err != nil {
 		t.Fatalf("UDP dead-proxy client: %v\n%s", err, out)
 	}
-	for _, want := range []string{
-		"[pxy] datagram failed",
-		"destination=" + net.JoinHostPort("127.0.0.1", echo.port),
-		"route=proxy",
-		"proxy=127.0.0.1:1",
-		"connection refused",
-	} {
-		if !strings.Contains(string(out), want) {
-			t.Fatalf("datagram log %q missing %q", out, want)
-		}
-	}
+	assertDatagramDropLog(t, out, net.JoinHostPort("127.0.0.1", echo.port),
+		"127.0.0.1:1", "connection refused")
 	// The client has spent its whole bounded receive window (udp-noecho: the
 	// send accepted, receives only EAGAIN) since queueing the datagram, so a
 	// direct fallback would have delivered it long ago. The echo must have
 	// recorded nothing.
 	if records := echo.records(); len(records) != 0 {
 		t.Fatalf("echo received %d datagrams despite the dead proxy", len(records))
+	}
+}
+
+func TestUDPUnsupportedChain(t *testing.T) {
+	// Stage 6.4/16.4: UDP proxying requires exactly one SOCKS5 hop
+	// (chain.UDPAssociate: "UDP proxying requires a single SOCKS5 proxy").
+	// http, socks4 and multi-hop chains pass generic config validation but
+	// cannot carry UDP ASSOCIATE, so the broker rejects the first proxied
+	// datagram inside ensureRelay() — before dialing any proxy, as the
+	// untouched live mocks prove — and drops it on the proxy route with the
+	// same diagnostic as every other proxy-route failure (no direct
+	// fallback, no hang). The udp-noecho client pins the app-visible side:
+	// the send stays locally accepted and its bounded receive window only
+	// ever sees EAGAIN, so the association also stayed alive across the
+	// failed relay setup. Every proxy in every chain is live, so the drop
+	// is attributable to the chain shape alone, not to reachability.
+	echo := localUDPEcho(t)
+	destination := net.JoinHostPort("127.0.0.1", echo.port)
+	wantErr := "UDP proxying requires a single SOCKS5 proxy"
+	httpMock := mockProxy(t, "http", "", "", "", false)
+	socks4Mock := mockProxy(t, "socks4", "", "", "", false)
+	firstSocks5 := mockProxy(t, "socks5", "", "", "", false)
+	secondSocks5 := mockProxy(t, "socks5", "", "", "", false)
+	for _, tc := range []struct {
+		name    string
+		conf    string
+		proxies string
+		mocks   []*proxy
+	}{
+		{"http-single", "proxies:\n" + proxyLine("http", httpMock, ""),
+			httpMock.address, []*proxy{httpMock}},
+		{"socks4-single", "proxies:\n" + proxyLine("socks4", socks4Mock, ""),
+			socks4Mock.address, []*proxy{socks4Mock}},
+		{"socks5-then-socks5",
+			"proxies:\n" + proxyLine("socks5", firstSocks5, "") +
+				proxyLine("socks5", secondSocks5, ""),
+			firstSocks5.address + "," + secondSocks5.address,
+			[]*proxy{firstSocks5, secondSocks5}},
+		{"http-then-socks5",
+			"proxies:\n" + proxyLine("http", httpMock, "") +
+				proxyLine("socks5", firstSocks5, ""),
+			httpMock.address + "," + firstSocks5.address,
+			[]*proxy{httpMock, firstSocks5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := invokeLoud(t, tc.conf, "udp-noecho", "127.0.0.1", echo.port)
+			if err != nil {
+				t.Fatalf("UDP unsupported-chain client: %v\n%s", err, out)
+			}
+			assertDatagramDropLog(t, out, destination, tc.proxies, wantErr)
+			// The datagram never reached the reachable echo directly and
+			// no proxy was ever contacted for the unsupported chain.
+			if records := echo.records(); len(records) != 0 {
+				t.Fatalf("echo received %d datagrams despite the unsupported chain", len(records))
+			}
+			for _, p := range tc.mocks {
+				if n := p.targetCount(); n != 0 {
+					t.Fatalf("mock %s served %d proxy requests despite the unsupported chain",
+						p.address, n)
+				}
+			}
+		})
+	}
+}
+
+// brokerPID finds the launcher's internal broker child for the given client
+// PID: the launcher exec'd into the client program, so the broker process —
+// started with PXY_INTERNAL_BROKER in its environment — is the surviving
+// child of the client's PID.
+func brokerPID(t *testing.T, clientPID int) *os.Process {
+	t.Helper()
+	const marker = "PXY_INTERNAL_BROKER="
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				continue
+			}
+			stat, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
+			if err != nil {
+				continue
+			}
+			// The comm field may contain spaces and parentheses; after its
+			// closing parenthesis the fields are state, ppid, ... .
+			_, after, ok := strings.Cut(string(stat), ") ")
+			if !ok {
+				continue
+			}
+			fields := strings.Fields(after)
+			if len(fields) < 2 {
+				continue
+			}
+			ppid, err := strconv.Atoi(fields[1])
+			if err != nil || ppid != clientPID {
+				continue
+			}
+			environ, err := os.ReadFile("/proc/" + entry.Name() + "/environ")
+			if err != nil || !bytes.Contains(environ, []byte(marker)) {
+				continue
+			}
+			process, err := os.FindProcess(pid)
+			if err != nil {
+				continue
+			}
+			return process
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("internal broker child of PID %d not found", clientPID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestUDPBrokerDeath(t *testing.T) {
+	// Stage 5.3 planned verification (16.4): the broker dies while an
+	// activated association is open. The client activates its covered
+	// socket, signals "activated" on stdout and blocks on one stdin byte;
+	// the test then kills the launcher's internal broker child (SIGKILL, as
+	// on a crash) and releases the client. The covered receive maps the
+	// broker endpoint's EOF to ECONNRESET, a repeated receive stays there,
+	// the next send fails locally with EPIPE/ECONNRESET instead of
+	// re-associating or falling back, and a fresh covered socket() fails
+	// closed with ECONNREFUSED against the dead broker's stale listener
+	// path. The reachable echo never records a datagram.
+	echo := localUDPEcho(t)
+	conf := "proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--file", path,
+		client, "udp-broker-death", "127.0.0.1", echo.port)
+	cmd.Env = cleanEnv()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	var out bytes.Buffer
+	activated := make(chan struct{})
+	var once sync.Once
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			out.WriteString(scanner.Text())
+			out.WriteString("\n")
+			if scanner.Text() == "activated" {
+				once.Do(func() { close(activated) })
+			}
+		}
+	}()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-activated:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatalf("client never activated its association: %s", out.String())
+	}
+	broker := brokerPID(t, cmd.Process.Pid)
+	if err := broker.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	// The broker's descriptor teardown reaches the association as endpoint
+	// EOF; release the client to observe it and finish its pins.
+	if _, err := stdin.Write([]byte{'x'}); err != nil {
+		t.Fatal(err)
+	}
+	stdin.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		t.Fatalf("client did not exit after the broker died: %s", out.String())
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP broker-death client: %v\n%s", err, out.String())
+	}
+	if records := echo.records(); len(records) != 0 {
+		t.Fatalf("echo received %d datagrams despite the dead broker", len(records))
 	}
 }
 
@@ -2878,13 +3113,45 @@ func TestUDPShortBuffer(t *testing.T) {
 	})
 }
 
+// staleSocketPath leaves an unused Unix socket file at a fresh path: the
+// listener is closed without unlinking, so the path exists while nothing
+// listens on it — the Stage 5.3 "dead/removed listener or stale-path refusal"
+// case that connect() answers with ECONNREFUSED.
+func staleSocketPath(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stale.sock")
+	addr, err := net.ResolveUnixAddr("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestUDPSocketActivationRollback(t *testing.T) {
+	// Stage 5.3 broker-unavailable matrix through the real shim: a covered
+	// UDP socket() never hands out a native fallback when the broker is
+	// unreachable. PXY_SOCKET unset and a missing socket path fail with the
+	// direct rpc() errnos, and a stale socket file — bound once, its
+	// listener closed without unlinking, as after a broker crash — refuses
+	// the control connect with ECONNREFUSED. Every variant closes the
+	// native fd and installs no shim state (udp-socket-fail re-checks the
+	// fd table afterwards).
+	stale := staleSocketPath(t)
 	for _, tc := range []struct {
 		name, socket string
 		want         syscall.Errno
 	}{
 		{"unset", "", syscall.ECONNREFUSED},
 		{"missing", filepath.Join(t.TempDir(), "missing.sock"), syscall.ENOENT},
+		{"stale", stale, syscall.ECONNREFUSED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

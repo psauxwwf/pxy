@@ -2988,6 +2988,68 @@ static void udp_drop_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* The broker dies while the activated association is open (Stage 5.3 planned
+ * verification, 16.4): the test kills the broker process while this client
+ * waits on stdin, so the association has no datagram and no relay. The covered
+ * receive must map the broker endpoint's EOF to ECONNRESET within a bounded
+ * window (nothing was ever queued, so no datagram may arrive first), a
+ * repeated receive stays at ECONNRESET, and the next send fails with EPIPE or
+ * ECONNRESET instead of succeeding or falling back to a native socket. A fresh
+ * covered socket() then fails closed with ECONNREFUSED: the dead broker's
+ * listener path stays behind, connect() to the orphaned socket is refused and
+ * no native UDP socket is ever returned. The client prints "activated" once
+ * the association exists (the test kills the broker only then) and blocks on
+ * one stdin byte until the test releases it after the kill. */
+static void udp_broker_death(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	char buf[128];
+	struct timespec start;
+	ssize_t n;
+	int reset = 0;
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	printf("activated\n");
+	fflush(stdout);
+	char release;
+	CHECK(read(STDIN_FILENO, &release, 1) == 1);
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+	while (!reset) {
+		CHECK(udp_elapsed_ms(&start) < 5000);
+		errno = 0;
+		n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+		CHECK(n == -1);
+		if (errno == ECONNRESET) {
+			reset = 1;
+		} else {
+			CHECK(UDP_EAGAIN);
+		}
+		struct timespec pause = {0, 10 * 1000 * 1000L};
+		while (nanosleep(&pause, &pause) != 0 && errno == EINTR)
+			;
+	}
+	/* A repeated receive stays at ECONNRESET: the association is dead for
+	 * good (Stage 6.8), no re-association and no direct fallback. */
+	errno = 0;
+	CHECK(recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL) == -1);
+	CHECK(errno == ECONNRESET);
+	/* The next send fails locally instead of succeeding or switching fds
+	 * (Stage 5.3: EPIPE with MSG_NOSIGNAL, or ECONNRESET). */
+	errno = 0;
+	CHECK(sendto(fd, "after-death", 11, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == -1);
+	CHECK(errno == EPIPE || errno == ECONNRESET);
+	/* A fresh covered socket fails closed: the dead broker's stale listener
+	 * path refuses the control connect (Stage 5.3 matrix), so no native UDP
+	 * socket is handed out either. */
+	errno = 0;
+	CHECK(socket(AF_INET, SOCK_DGRAM, 0) == -1);
+	CHECK(errno == ECONNREFUSED);
+	CHECK(close(fd) == 0);
+}
+
 /* Stage 15.5: one connected covered socket across the full UDP ASSOCIATE
  * relay (config routes every destination through the SOCKS5 mock). connect()
  * commits the echo as the peer, getpeername reports the committed peer, a
@@ -3378,6 +3440,8 @@ int main(int argc, char **argv) {
 		udp_noecho_ops(host, port);
 	} else if (!strcmp(mode, "udp-drop")) {
 		udp_drop_ops(host, port);
+	} else if (!strcmp(mode, "udp-broker-death")) {
+		udp_broker_death(host, port);
 	} else if (!strcmp(mode, "udp-connected")) {
 		udp_connected_ops(host, port);
 	} else if (!strcmp(mode, "udp-unconnected")) {
