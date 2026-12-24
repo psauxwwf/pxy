@@ -7718,6 +7718,230 @@ static void test_tcp_connect_fcntl_failure_preserves_fd(void) {
   fake_tcp_broker_stop(&broker);
 }
 
+/* Stage 3.5/12.8: a hook pins (fd, generation, object_id, obj), releases the
+ * table lock, and must revalidate before using the pinned identity for I/O or
+ * applying/committing state. The fake real_* seams below retarget the covered
+ * fd to a different covered socket object at deterministic points inside the
+ * hooked calls: during send autobind (between pin and frame write), after the
+ * kernel timeout probe (between pin and shadow commit), and at receive entry
+ * (before the endpoint read). Before revalidation these deliver an old-object
+ * frame to the new object's endpoint or commit old-object state after dup2. */
+struct retarget_hook_state {
+  int target;
+  int source;
+  int armed;
+  int triggered;
+};
+
+static struct retarget_hook_state test_retarget_hook;
+static int (*test_saved_real_bind)(int, const struct sockaddr *, socklen_t);
+static int (*test_saved_real_getsockopt)(int, int, int, void *, socklen_t *);
+static ssize_t (*test_saved_real_recvfrom)(int, void *, size_t, int,
+                                           struct sockaddr *, socklen_t *);
+
+static void test_retarget_now(void) {
+  int saved = errno;
+  if (test_retarget_hook.armed) {
+    test_retarget_hook.armed = 0;
+    test_retarget_hook.triggered = 1;
+    CHECK(dup2(test_retarget_hook.source, test_retarget_hook.target) ==
+          test_retarget_hook.target);
+  }
+  errno = saved;
+}
+
+static int test_retarget_bind_seam(int fd, const struct sockaddr *addr,
+                                   socklen_t len) {
+  if (fd != test_retarget_hook.target)
+    test_retarget_now();
+  return test_saved_real_bind(fd, addr, len);
+}
+
+static int test_retarget_getsockopt_seam(int fd, int level, int optname,
+                                         void *optval, socklen_t *optlen) {
+  int result = test_saved_real_getsockopt(fd, level, optname, optval, optlen);
+  int saved = errno;
+  test_retarget_now();
+  errno = saved;
+  return result;
+}
+
+static ssize_t test_retarget_recvfrom_seam(int fd, void *buf, size_t len,
+                                           int flags, struct sockaddr *addr,
+                                           socklen_t *addrlen) {
+  if (fd == test_retarget_hook.target)
+    test_retarget_now();
+  return test_saved_real_recvfrom(fd, buf, len, flags, addr, addrlen);
+}
+
+static void test_pinned_ref_revalidation_retarget(void) {
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  /* Direct identity check: the pinned tuple stops being valid as soon as the
+   * fd number is retargeted to another covered object, even though the old
+   * object stays alive through its pin and any duplicate. */
+  {
+    int sv[2], tv[2];
+    struct pxy_fd_ref ref;
+    struct pxy_socket *obj_a, *obj_b;
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tv) == 0);
+    obj_a = install_covered_endpoint(sv[1]);
+    obj_b = install_covered_endpoint(tv[1]);
+    CHECK(pxy_table_pin(tv[1], &ref) == 1);
+    CHECK(ref.obj == obj_b && pxy_fd_ref_valid(&ref));
+    CHECK(dup2(sv[1], tv[1]) == tv[1]);
+    CHECK(!pxy_fd_ref_valid(&ref));
+    pxy_fd_ref_unpin(&ref);
+    CHECK(slot_snapshot(tv[1]).obj == obj_a);
+    CHECK(close(tv[1]) == 0 && close(sv[1]) == 0);
+    CHECK(real_close(sv[0]) == 0 && real_close(tv[0]) == 0);
+  }
+
+  /* Send: retarget during the automatic-bind reservation path, after the pin
+   * and before the frame write. The send must fail EBADF and the frame built
+   * from the old object's peer must not enter the new object's endpoint, nor
+   * may the old object commit a reservation it never queued for. */
+  {
+    int sa[2], sb[2], keep_a;
+    struct pxy_socket *obj_a, *obj_b;
+    struct sockaddr_in peer_a, peer_b, got;
+    socklen_t len;
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sa) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sb) == 0);
+    obj_a = install_covered_endpoint(sa[1]);
+    obj_b = install_covered_endpoint(sb[1]);
+    make_addr(&peer_a, "192.0.2.11", 1111);
+    make_addr(&peer_b, "192.0.2.22", 2222);
+    connect_test_socket(obj_a, &peer_a);
+    connect_test_socket(obj_b, &peer_b);
+    keep_a = dup(sa[1]);
+    CHECK(keep_a >= 0);
+
+    test_retarget_hook = (struct retarget_hook_state){
+        .target = sa[1], .source = sb[1], .armed = 1};
+    test_saved_real_bind = real_bind;
+    real_bind = test_retarget_bind_seam;
+    errno = 0;
+    CHECK(send(sa[1], "old", 3, 0) == -1 && errno == EBADF);
+    real_bind = test_saved_real_bind;
+    CHECK(test_retarget_hook.triggered && !test_retarget_hook.armed);
+    expect_endpoint_empty(sa[0]);
+    expect_endpoint_empty(sb[0]);
+
+    memset(&got, 0, sizeof(got));
+    len = sizeof(got);
+    CHECK(getsockname(keep_a, (struct sockaddr *)&got, &len) == 0);
+    CHECK(got.sin_family == AF_INET && got.sin_port == 0 &&
+          got.sin_addr.s_addr == htonl(INADDR_ANY));
+    len = sizeof(got);
+    CHECK(getpeername(keep_a, (struct sockaddr *)&got, &len) == 0);
+    CHECK(memcmp(&got, &peer_a, sizeof(got)) == 0);
+    len = sizeof(got);
+    CHECK(getpeername(sa[1], (struct sockaddr *)&got, &len) == 0);
+    CHECK(memcmp(&got, &peer_b, sizeof(got)) == 0);
+
+    CHECK(close(keep_a) == 0 && close(sa[1]) == 0 && close(sb[1]) == 0);
+    CHECK(real_close(sa[0]) == 0 && real_close(sb[0]) == 0);
+  }
+
+  /* setsockopt(SO_RCVTIMEO): retarget after the kernel probe and before the
+   * shadow commit. The call must fail EBADF without recording the applied
+   * timeout on either the old or the new object. */
+  {
+    int ta[2], tb[2], keep_a, value;
+    struct timeval tv = {0, 123000}, got;
+    socklen_t len;
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ta) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tb) == 0);
+    CHECK(install_covered_endpoint(ta[1]) != NULL);
+    CHECK(install_covered_endpoint(tb[1]) != NULL);
+    keep_a = dup(ta[1]);
+    CHECK(keep_a >= 0);
+
+    test_retarget_hook = (struct retarget_hook_state){
+        .target = ta[1], .source = tb[1], .armed = 1};
+    test_saved_real_getsockopt = real_getsockopt;
+    real_getsockopt = test_retarget_getsockopt_seam;
+    errno = 0;
+    CHECK(setsockopt(ta[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1 &&
+          errno == EBADF);
+    real_getsockopt = test_saved_real_getsockopt;
+    CHECK(test_retarget_hook.triggered && !test_retarget_hook.armed);
+
+    len = sizeof(got);
+    CHECK(getsockopt(keep_a, SOL_SOCKET, SO_RCVTIMEO, &got, &len) == 0);
+    CHECK(len == sizeof(got) && got.tv_sec == 0 && got.tv_usec == 0);
+    len = sizeof(got);
+    CHECK(getsockopt(ta[1], SOL_SOCKET, SO_RCVTIMEO, &got, &len) == 0);
+    CHECK(len == sizeof(got) && got.tv_sec == 0 && got.tv_usec == 0);
+    /* The new object at ta[1] still reports its own logical identity. */
+    len = sizeof(value);
+    CHECK(getsockopt(ta[1], SOL_SOCKET, SO_TYPE, &value, &len) == 0);
+    CHECK(len == sizeof(value) && value == SOCK_DGRAM);
+
+    CHECK(close(keep_a) == 0 && close(ta[1]) == 0 && close(tb[1]) == 0);
+    CHECK(real_close(ta[0]) == 0 && real_close(tb[0]) == 0);
+  }
+
+  /* Receive: retarget at receive entry, before the endpoint read. The frame
+   * queued on the new object's endpoint must not be reported through the old
+   * object's state; MSG_PEEK leaves it queued for the new descriptor. */
+  {
+    int ra[2], rb[2];
+    struct pxy_socket *obj_a, *obj_b;
+    struct sockaddr_in src_b, got;
+    socklen_t gotlen;
+    unsigned char frame[64], buf[32];
+    size_t flen;
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ra) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, rb) == 0);
+    obj_a = install_covered_endpoint(ra[1]);
+    obj_b = install_covered_endpoint(rb[1]);
+    (void)obj_a;
+    (void)obj_b;
+    make_addr(&src_b, "192.0.2.99", 9999);
+    flen = make_response_frame(frame, &src_b, "from-b", 6, 0, 0);
+    send_test_record(rb[0], frame, flen);
+
+    test_retarget_hook = (struct retarget_hook_state){
+        .target = ra[1], .source = rb[1], .armed = 1};
+    test_saved_real_recvfrom = real_recvfrom;
+    real_recvfrom = test_retarget_recvfrom_seam;
+    memset(buf, 0xCC, sizeof(buf));
+    memset(&got, 0xAA, sizeof(got));
+    gotlen = sizeof(got);
+    errno = 0;
+    CHECK(recvfrom(ra[1], buf, sizeof(buf), MSG_PEEK, (struct sockaddr *)&got,
+                   &gotlen) == -1 &&
+          errno == EBADF);
+    real_recvfrom = test_saved_real_recvfrom;
+    CHECK(test_retarget_hook.triggered && !test_retarget_hook.armed);
+    CHECK(buf[0] == 0xCC && buf[1] == 0xCC);
+    CHECK(gotlen == sizeof(got));
+    for (size_t i = 0; i < sizeof(got); i++)
+      CHECK(((unsigned char *)&got)[i] == 0xAA);
+    CHECK(gotlen == sizeof(got));
+
+    memset(buf, 0, sizeof(buf));
+    memset(&got, 0, sizeof(got));
+    gotlen = sizeof(got);
+    CHECK(recvfrom(ra[1], buf, sizeof(buf), 0, (struct sockaddr *)&got,
+                   &gotlen) == 6);
+    CHECK(memcmp(buf, "from-b", 6) == 0);
+    CHECK(gotlen == sizeof(got) && got.sin_family == AF_INET &&
+          got.sin_port == src_b.sin_port &&
+          got.sin_addr.s_addr == src_b.sin_addr.s_addr);
+
+    CHECK(close(ra[1]) == 0 && close(rb[1]) == 0);
+    CHECK(real_close(ra[0]) == 0 && real_close(rb[0]) == 0);
+  }
+
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
 int main(int argc, char **argv) {
   initialize();
   CHECK(real_sendmsg != NULL);
@@ -7807,6 +8031,7 @@ int main(int argc, char **argv) {
   test_kernel_filter_fork_parent_reconnect();
   test_tcp_connect_flags();
   test_tcp_connect_fcntl_failure_preserves_fd();
+  test_pinned_ref_revalidation_retarget();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

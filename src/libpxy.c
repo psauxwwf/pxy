@@ -225,7 +225,11 @@ static void pxy_socket_finish_activation(struct pxy_socket *obj, int success);
 static int pxy_table_pin(int fd, struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
 static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref)
     PXY_INTERNAL_UNUSED;
+static int pxy_fd_ref_check(const struct pxy_fd_ref *ref)
+    PXY_INTERNAL_UNUSED;
 static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) PXY_INTERNAL_UNUSED;
+static int pxy_fd_ref_reject(struct pxy_fd_ref *ref, int error)
+    PXY_INTERNAL_UNUSED;
 /* Begin/finish-close serialization (Stage 3.5/10.7/12.5): begin marks a
  * covered slot CLOSING under table.lock and counts the in-flight close
  * (1 = claimed, 0 = nothing live to close, -1 = a close is already in flight
@@ -247,6 +251,32 @@ static void pxy_udp_autobind_commit(struct pxy_socket *obj, int reservation,
     PXY_INTERNAL_UNUSED;
 static void pxy_udp_autobind_discard(int reservation) PXY_INTERNAL_UNUSED;
 static int pxy_udp_detach_kernel_filter(int fd) PXY_INTERNAL_UNUSED;
+/* Non-revalidating test helpers layered over the pinned *_ref variants. */
+static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
+                                    const void *payload, size_t payload_len,
+                                    int flags, const struct sockaddr *addr,
+                                    socklen_t addrlen) PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len, int flags,
+                                    struct sockaddr *addr,
+                                    socklen_t *addrlen) PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_sendmsg_message(int fd, struct pxy_socket *obj,
+                                       const struct msghdr *msg, int flags)
+    PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
+                                       struct msghdr *msg, int flags)
+    PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_read_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len) PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_write_message(int fd, struct pxy_socket *obj,
+                                     const void *buf, size_t len)
+    PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_readv_message(int fd, struct pxy_socket *obj,
+                                     const struct iovec *iov, int iovcnt)
+    PXY_INTERNAL_UNUSED;
+static ssize_t pxy_udp_writev_message(int fd, struct pxy_socket *obj,
+                                      const struct iovec *iov, int iovcnt)
+    PXY_INTERNAL_UNUSED;
 
 /* A covered socket is an IPv4 datagram socket with protocol 0 or UDP.
  * SOCK_NONBLOCK/SOCK_CLOEXEC are flags in the socket() type argument, not part
@@ -701,6 +731,23 @@ static int pxy_fd_ref_valid(const struct pxy_fd_ref *ref) {
   return valid;
 }
 
+/* Revalidate an optional pinned reference before using its fd/object identity
+ * to read state, perform I/O or apply a result. Internal callers that operate
+ * on a test-local object pass NULL and skip the table check. On success the
+ * caller's errno is preserved; a stale or retargeted slot fails with EBADF. */
+static int pxy_fd_ref_check(const struct pxy_fd_ref *ref) {
+  int saved;
+  if (!ref)
+    return 0;
+  saved = errno;
+  if (pxy_fd_ref_valid(ref)) {
+    errno = saved;
+    return 0;
+  }
+  errno = EBADF;
+  return -1;
+}
+
 static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) {
   struct pxy_socket *obj;
   int free_obj = 0;
@@ -718,6 +765,15 @@ static void pxy_fd_ref_unpin(struct pxy_fd_ref *ref) {
   if (free_obj)
     pxy_socket_free(obj);
   errno = saved;
+}
+
+/* Unpin after an explicit rejection (ENOSYS/EOPNOTSUPP): a retargeted slot
+ * reports EBADF instead of attributing the rejection to the new object. */
+static int pxy_fd_ref_reject(struct pxy_fd_ref *ref, int error) {
+  int valid = pxy_fd_ref_valid(ref);
+  pxy_fd_ref_unpin(ref);
+  errno = valid ? error : EBADF;
+  return -1;
 }
 
 /* True while a close() has claimed fd and its kernel close is still running
@@ -1285,10 +1341,11 @@ static int pxy_udp_destination_is_broadcast(const struct sockaddr_in *sin) {
  * before auto-bind or queueing, matching Linux. Success returns the user
  * payload length, never the IPC frame length (zero for an empty datagram);
  * local write errors such as EAGAIN/EMSGSIZE/EPIPE are returned unchanged. */
-static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
-                                    const void *payload, size_t payload_len,
-                                    int flags, const struct sockaddr *addr,
-                                    socklen_t addrlen) {
+static ssize_t pxy_udp_send_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                        struct pxy_socket *obj,
+                                        const void *payload, size_t payload_len,
+                                        int flags, const struct sockaddr *addr,
+                                        socklen_t addrlen) {
   const int supported = PXY_UDP_SEND_FLAGS;
   struct sockaddr_in peer;
   struct sockaddr_in autobind_name;
@@ -1299,6 +1356,8 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
   int connected;
   int autobind_fd = -1;
   int saved;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1308,6 +1367,8 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
     return -1;
   }
   if (!dest || dest_len == 0) {
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     pthread_mutex_lock(&obj->lock);
     connected = obj->state == PXY_SOCKET_CONNECTED && obj->connected;
     if (connected)
@@ -1326,6 +1387,8 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
   if (pxy_udp_destination_is_broadcast(
           (const struct sockaddr_in *)dest)) {
     int broadcast;
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     pthread_mutex_lock(&obj->lock);
     broadcast = obj->options.broadcast;
     pthread_mutex_unlock(&obj->lock);
@@ -1340,17 +1403,42 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
    * error (2.4), and the record is committed below only when the frame was
    * actually queued, so a failed send closes the reservation and leaves
    * 0.0.0.0:0 without a reservation (2.5 rollback). */
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (pxy_udp_autobind_begin(obj, &autobind_fd, &autobind_name) < 0)
     return -1;
+  /* The reservation/autobind path releases obj->lock and may race with a
+   * dup2/dup3 retarget: revalidate before writing the frame so a frame built
+   * from this object's peer never enters another object's Unix endpoint. */
+  if (pxy_fd_ref_check(ref) < 0) {
+    pxy_udp_autobind_discard(autobind_fd);
+    return -1;
+  }
   if (pxy_udp_send_frame(fd, frame, frame_len, flags & MSG_DONTWAIT) < 0) {
     saved = errno;
+    if (pxy_fd_ref_check(ref) < 0) {
+      pxy_udp_autobind_discard(autobind_fd);
+      return -1;
+    }
     pxy_udp_autobind_discard(autobind_fd);
     errno = saved;
+    return -1;
+  }
+  if (pxy_fd_ref_check(ref) < 0) {
+    pxy_udp_autobind_discard(autobind_fd);
     return -1;
   }
   if (autobind_fd >= 0)
     pxy_udp_autobind_commit(obj, autobind_fd, &autobind_name);
   return (ssize_t)payload_len;
+}
+
+static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
+                                    const void *payload, size_t payload_len,
+                                    int flags, const struct sockaddr *addr,
+                                    socklen_t addrlen) {
+  return pxy_udp_send_message_ref(NULL, fd, obj, payload, payload_len, flags,
+                                  addr, addrlen);
 }
 
 /* Read one complete broker -> application frame (Stage 4.4/4.5/11.4/11.9)
@@ -1387,18 +1475,28 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
                               unsigned char *frame, size_t frame_cap,
                               int flags, struct pxy_udp_datagram *out)
     PXY_INTERNAL_UNUSED;
-static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
-                              unsigned char *frame, size_t frame_cap,
-                              int flags, struct pxy_udp_datagram *out) {
+static int pxy_udp_recv_frame_ref(const struct pxy_fd_ref *ref, int fd,
+                                  struct pxy_socket *obj, unsigned char *frame,
+                                  size_t frame_cap, int flags,
+                                  struct pxy_udp_datagram *out)
+    PXY_INTERNAL_UNUSED;
+static int pxy_udp_recv_frame_ref(const struct pxy_fd_ref *ref, int fd,
+                                  struct pxy_socket *obj, unsigned char *frame,
+                                  size_t frame_cap, int flags,
+                                  struct pxy_udp_datagram *out) {
   struct sockaddr_in peer = {0};
   int peer_synthetic = 0;
   int connected = 0;
   int kernel_filter = 0;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!frame || frame_cap < UDP_FRAME_HEADER_SIZE || !out) {
     errno = EINVAL;
     return -1;
   }
   if (obj) {
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     pthread_mutex_lock(&obj->lock);
     connected = obj->state == PXY_SOCKET_CONNECTED && obj->connected;
     if (connected) {
@@ -1417,15 +1515,31 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
      * convention is implemented later from out->payload_len. */
     int read_flags = (flags & (MSG_DONTWAIT | MSG_PEEK)) | MSG_TRUNC;
     ssize_t n;
+    int n_errno;
     struct sockaddr_in source;
     int malformed, filtered = 0;
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     for (;;) {
       n = real_recvfrom(fd, frame, frame_cap, read_flags, NULL, NULL);
-      if (n < 0 && errno == EINTR)
+      if (n < 0 && errno == EINTR) {
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
         continue;
+      }
       break;
     }
-    if (n < 0)
+    if (n < 0) {
+      n_errno = errno;
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
+      errno = n_errno;
+      return -1;
+    }
+    /* A blocking read may have been retargeted while waiting: revalidate
+     * before parsing or returning the frame under the pinned object's filter
+     * and source state. */
+    if (pxy_fd_ref_check(ref) < 0)
       return -1;
     if (n == 0) {
       errno = ECONNRESET;
@@ -1454,20 +1568,35 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
          * stall when another reader consumed it first, and a blocking wait
          * would then swallow the next (possibly valid) frame. The caller's
          * MSG_DONTWAIT still decides whether the following peek waits. */
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
         for (;;) {
           ssize_t discard =
               real_recvfrom(fd, frame, frame_cap, MSG_DONTWAIT, NULL, NULL);
-          if (discard < 0 && errno == EINTR)
+          if (discard < 0 && errno == EINTR) {
+            if (pxy_fd_ref_check(ref) < 0)
+              return -1;
             continue;
+          }
           break;
         }
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
       }
       continue;
     }
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     out->source = source;
     out->payload_len = (size_t)n - UDP_FRAME_HEADER_SIZE;
     return 0;
   }
+}
+
+static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
+                              unsigned char *frame, size_t frame_cap,
+                              int flags, struct pxy_udp_datagram *out) {
+  return pxy_udp_recv_frame_ref(NULL, fd, obj, frame, frame_cap, flags, out);
 }
 
 /* Receive one covered UDP datagram (Stage 11.4) and copy its payload to the
@@ -1484,20 +1613,24 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
  * NULL buf with zero len is valid; NULL buf with non-zero len fails EFAULT
  * before reading. Success returns the user payload length (0 for an empty
  * datagram), never the 8-byte IPC header. */
-static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
-                                    size_t len, int flags,
-                                    struct sockaddr *addr,
-                                    socklen_t *addrlen)
+static ssize_t pxy_udp_recv_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                        struct pxy_socket *obj, void *buf,
+                                        size_t len, int flags,
+                                        struct sockaddr *addr,
+                                        socklen_t *addrlen)
     PXY_INTERNAL_UNUSED;
-static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
-                                    size_t len, int flags,
-                                    struct sockaddr *addr,
-                                    socklen_t *addrlen) {
+static ssize_t pxy_udp_recv_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                        struct pxy_socket *obj, void *buf,
+                                        size_t len, int flags,
+                                        struct sockaddr *addr,
+                                        socklen_t *addrlen) {
   const int supported = PXY_UDP_RECV_FLAGS;
   unsigned char frame[UDP_FRAME_HEADER_SIZE + UDP_MAX_DATAGRAM];
   struct pxy_udp_datagram datagram;
   size_t copied;
   socklen_t capacity = 0;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1517,7 +1650,12 @@ static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
     }
     capacity = *addrlen;
   }
-  if (pxy_udp_recv_frame(fd, obj, frame, sizeof(frame), flags, &datagram) < 0)
+  if (pxy_udp_recv_frame_ref(ref, fd, obj, frame, sizeof(frame), flags,
+                             &datagram) < 0)
+    return -1;
+  /* Do not expose the received payload/source if the fd was retargeted while
+   * the frame was being read or skipped. */
+  if (pxy_fd_ref_check(ref) < 0)
     return -1;
   copied = datagram.payload_len < len ? datagram.payload_len : len;
   if (copied > 0)
@@ -1533,6 +1671,14 @@ static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
   if (flags & MSG_TRUNC)
     return (ssize_t)datagram.payload_len;
   return (ssize_t)copied;
+}
+
+static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len, int flags,
+                                    struct sockaddr *addr,
+                                    socklen_t *addrlen) {
+  return pxy_udp_recv_message_ref(NULL, fd, obj, buf, len, flags, addr,
+                                  addrlen);
 }
 
 /* Covered UDP sendmsg/recvmsg (Stage 11.5) layered over the send/recv helpers.
@@ -1556,10 +1702,14 @@ static ssize_t pxy_udp_recv_message(int fd, struct pxy_socket *obj, void *buf,
  * sizeof(struct sockaddr_in). msg_flags is replaced with 0 plus MSG_TRUNC
  * when the datagram was truncated; MSG_CTRUNC is never reported. With input
  * MSG_TRUNC the full datagram length is returned, otherwise the copied length. */
-static ssize_t pxy_udp_sendmsg_message(int fd, struct pxy_socket *obj,
-                                       const struct msghdr *msg, int flags) {
+static ssize_t pxy_udp_sendmsg_message_ref(const struct pxy_fd_ref *ref,
+                                           int fd, struct pxy_socket *obj,
+                                           const struct msghdr *msg,
+                                           int flags) {
   unsigned char payload[UDP_MAX_PAYLOAD];
   size_t total = 0, offset = 0;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1603,16 +1753,24 @@ static ssize_t pxy_udp_sendmsg_message(int fd, struct pxy_socket *obj,
     memcpy(payload + offset, msg->msg_iov[i].iov_base, len);
     offset += len;
   }
-  return pxy_udp_send_message(fd, obj, payload, total, flags,
-                              (const struct sockaddr *)msg->msg_name,
-                              msg->msg_namelen);
+  return pxy_udp_send_message_ref(ref, fd, obj, payload, total, flags,
+                                  (const struct sockaddr *)msg->msg_name,
+                                  msg->msg_namelen);
 }
 
-static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
-                                       struct msghdr *msg, int flags) {
+static ssize_t pxy_udp_sendmsg_message(int fd, struct pxy_socket *obj,
+                                       const struct msghdr *msg, int flags) {
+  return pxy_udp_sendmsg_message_ref(NULL, fd, obj, msg, flags);
+}
+
+static ssize_t pxy_udp_recvmsg_message_ref(const struct pxy_fd_ref *ref,
+                                           int fd, struct pxy_socket *obj,
+                                           struct msghdr *msg, int flags) {
   unsigned char payload[UDP_MAX_DATAGRAM];
   size_t capacity = 0, copied, offset = 0;
   ssize_t full;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1640,11 +1798,13 @@ static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
     else
       capacity += len;
   }
-  full = pxy_udp_recv_message(
-      fd, obj, payload, capacity, flags | MSG_TRUNC,
+  full = pxy_udp_recv_message_ref(
+      ref, fd, obj, payload, capacity, flags | MSG_TRUNC,
       msg->msg_name ? (struct sockaddr *)msg->msg_name : NULL,
       msg->msg_name ? &msg->msg_namelen : NULL);
   if (full < 0)
+    return -1;
+  if (pxy_fd_ref_check(ref) < 0)
     return -1;
   copied = (size_t)full < capacity ? (size_t)full : capacity;
   if (copied > 0) {
@@ -1670,6 +1830,11 @@ static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
                                              : capacity);
 }
 
+static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
+                                       struct msghdr *msg, int flags) {
+  return pxy_udp_recvmsg_message_ref(NULL, fd, obj, msg, flags);
+}
+
 /* Covered UDP read/write and readv/writev (Stage 11.6) layered over the
  * datagram send/recv helpers. read/write behave as recv/send without addresses:
  * connected sockets use the committed default peer and connected filter, while
@@ -1682,31 +1847,50 @@ static ssize_t pxy_udp_recvmsg_message(int fd, struct pxy_socket *obj,
  * > IOV_MAX counts with EINVAL and a NULL iov with a non-zero count with
  * EFAULT, skip empty iovec elements, and gather/scatter multiple iovecs while
  * preserving one user datagram per call. */
-static ssize_t pxy_udp_read_message(int fd, struct pxy_socket *obj, void *buf,
-                                    size_t len) {
+static ssize_t pxy_udp_read_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                        struct pxy_socket *obj, void *buf,
+                                        size_t len) {
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
   }
   if (len == 0)
     return 0;
-  return pxy_udp_recv_message(fd, obj, buf, len, 0, NULL, NULL);
+  return pxy_udp_recv_message_ref(ref, fd, obj, buf, len, 0, NULL, NULL);
 }
 
-static ssize_t pxy_udp_write_message(int fd, struct pxy_socket *obj,
-                                     const void *buf, size_t len) {
+static ssize_t pxy_udp_read_message(int fd, struct pxy_socket *obj, void *buf,
+                                    size_t len) {
+  return pxy_udp_read_message_ref(NULL, fd, obj, buf, len);
+}
+
+static ssize_t pxy_udp_write_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                         struct pxy_socket *obj,
+                                         const void *buf, size_t len) {
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
   }
-  return pxy_udp_send_message(fd, obj, buf, len, 0, NULL, 0);
+  return pxy_udp_send_message_ref(ref, fd, obj, buf, len, 0, NULL, 0);
 }
 
-static ssize_t pxy_udp_readv_message(int fd, struct pxy_socket *obj,
-                                     const struct iovec *iov, int iovcnt) {
+static ssize_t pxy_udp_write_message(int fd, struct pxy_socket *obj,
+                                     const void *buf, size_t len) {
+  return pxy_udp_write_message_ref(NULL, fd, obj, buf, len);
+}
+
+static ssize_t pxy_udp_readv_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                         struct pxy_socket *obj,
+                                         const struct iovec *iov, int iovcnt) {
   unsigned char payload[UDP_MAX_DATAGRAM];
   size_t capacity = 0, copied, offset = 0;
   ssize_t full;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1728,8 +1912,11 @@ static ssize_t pxy_udp_readv_message(int fd, struct pxy_socket *obj,
   }
   if (capacity == 0)
     return 0;
-  full = pxy_udp_recv_message(fd, obj, payload, capacity, 0, NULL, NULL);
+  full = pxy_udp_recv_message_ref(ref, fd, obj, payload, capacity, 0, NULL,
+                                  NULL);
   if (full < 0)
+    return -1;
+  if (pxy_fd_ref_check(ref) < 0)
     return -1;
   copied = (size_t)full;
   for (int i = 0; i < iovcnt && copied > 0; i++) {
@@ -1748,10 +1935,19 @@ static ssize_t pxy_udp_readv_message(int fd, struct pxy_socket *obj,
   return full;
 }
 
-static ssize_t pxy_udp_writev_message(int fd, struct pxy_socket *obj,
-                                      const struct iovec *iov, int iovcnt) {
+static ssize_t pxy_udp_readv_message(int fd, struct pxy_socket *obj,
+                                     const struct iovec *iov, int iovcnt) {
+  return pxy_udp_readv_message_ref(NULL, fd, obj, iov, iovcnt);
+}
+
+static ssize_t pxy_udp_writev_message_ref(const struct pxy_fd_ref *ref, int fd,
+                                          struct pxy_socket *obj,
+                                          const struct iovec *iov,
+                                          int iovcnt) {
   unsigned char payload[UDP_MAX_PAYLOAD];
   size_t total = 0, offset = 0;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1785,7 +1981,12 @@ static ssize_t pxy_udp_writev_message(int fd, struct pxy_socket *obj,
     memcpy(payload + offset, iov[i].iov_base, len);
     offset += len;
   }
-  return pxy_udp_send_message(fd, obj, payload, total, 0, NULL, 0);
+  return pxy_udp_send_message_ref(ref, fd, obj, payload, total, 0, NULL, 0);
+}
+
+static ssize_t pxy_udp_writev_message(int fd, struct pxy_socket *obj,
+                                      const struct iovec *iov, int iovcnt) {
+  return pxy_udp_writev_message_ref(NULL, fd, obj, iov, iovcnt);
 }
 
 /* Copy a logical IPv4 name to the caller with the Linux getsockname/
@@ -1819,9 +2020,12 @@ static int pxy_udp_copy_name(const struct sockaddr_in *src,
  * connect(AF_UNSPEC), so the name is stable across them (an INADDR_ANY bind
  * keeps reporting 0.0.0.0 even while connected). The shim never invents an
  * address or port here. */
-static int pxy_udp_getsockname(struct pxy_socket *obj, struct sockaddr *addr,
+static int pxy_udp_getsockname(const struct pxy_fd_ref *ref,
+                               struct pxy_socket *obj, struct sockaddr *addr,
                                socklen_t *addrlen) {
   struct sockaddr_in local;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1829,6 +2033,8 @@ static int pxy_udp_getsockname(struct pxy_socket *obj, struct sockaddr *addr,
   pthread_mutex_lock(&obj->lock);
   local = obj->shadow_local;
   pthread_mutex_unlock(&obj->lock);
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   return pxy_udp_copy_name(&local, addr, addrlen);
 }
 
@@ -1840,10 +2046,13 @@ static int pxy_udp_getsockname(struct pxy_socket *obj, struct sockaddr *addr,
  * (the ENOTCONN check precedes the argument checks, as in the kernel).
  * While connected the committed sockaddr_in is reported; a later reconnect
  * atomically replaces it. */
-static int pxy_udp_getpeername(struct pxy_socket *obj, struct sockaddr *addr,
+static int pxy_udp_getpeername(const struct pxy_fd_ref *ref,
+                               struct pxy_socket *obj, struct sockaddr *addr,
                                socklen_t *addrlen) {
   struct sockaddr_in peer;
   int connected;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1853,6 +2062,8 @@ static int pxy_udp_getpeername(struct pxy_socket *obj, struct sockaddr *addr,
   if (connected)
     peer = obj->peer;
   pthread_mutex_unlock(&obj->lock);
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!connected) {
     errno = ENOTCONN;
     return -1;
@@ -1904,10 +2115,14 @@ static int pxy_udp_copy_option(const void *value, size_t valuesize,
  * level, including all IPPROTO_IP and multicast options, fail explicitly
  * with ENOPROTOOPT instead of returning or silently accepting Unix-endpoint
  * values. */
-static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
+static int pxy_udp_getsockopt(const struct pxy_fd_ref *ref,
+                              struct pxy_socket *obj, int fd, int level,
                               int optname, void *optval, socklen_t *optlen) {
   int value;
   struct timeval timeout;
+  int saved;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -1916,18 +2131,26 @@ static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
     switch (optname) {
     case SO_TYPE:
       value = SOCK_DGRAM;
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
       return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
     case SO_DOMAIN:
       value = AF_INET;
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
       return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
     case SO_PROTOCOL:
       value = IPPROTO_UDP;
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
       return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
     case SO_ERROR:
       pthread_mutex_lock(&obj->lock);
       value = obj->options.pending_error;
       obj->options.pending_error = 0;
       pthread_mutex_unlock(&obj->lock);
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
       return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
     case SO_REUSEADDR:
     case SO_REUSEPORT:
@@ -1942,6 +2165,8 @@ static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
       else
         value = obj->options.broadcast;
       pthread_mutex_unlock(&obj->lock);
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
       return pxy_udp_copy_option(&value, sizeof(value), optval, optlen);
     case SO_RCVTIMEO:
     case SO_SNDTIMEO:
@@ -1949,6 +2174,8 @@ static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
       timeout = optname == SO_RCVTIMEO ? obj->options.rcvtimeo
                                        : obj->options.sndtimeo;
       pthread_mutex_unlock(&obj->lock);
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
       return pxy_udp_copy_option(&timeout, sizeof(timeout), optval, optlen);
     case SO_SNDBUF:
     case SO_RCVBUF:
@@ -1958,7 +2185,18 @@ static int pxy_udp_getsockopt(struct pxy_socket *obj, int fd, int level,
         errno = ENOSYS;
         return -1;
       }
-      return real_getsockopt(fd, level, optname, optval, optlen);
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
+      if (real_getsockopt(fd, level, optname, optval, optlen) < 0) {
+        saved = errno;
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
+        errno = saved;
+        return -1;
+      }
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
+      return 0;
     }
   }
   errno = ENOPROTOOPT;
@@ -1998,12 +2236,16 @@ static int pxy_udp_bool_option(const void *optval, socklen_t optlen,
   return 0;
 }
 
-static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
+static int pxy_udp_setsockopt(const struct pxy_fd_ref *ref,
+                              struct pxy_socket *obj, int fd, int level,
                               int optname, const void *optval,
                               socklen_t optlen) {
   struct timeval applied;
   socklen_t applied_len = sizeof(applied);
   int value;
+  int saved;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!obj) {
     errno = EBADF;
     return -1;
@@ -2016,9 +2258,27 @@ static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
         errno = ENOSYS;
         return -1;
       }
-      if (real_setsockopt(fd, level, optname, optval, optlen) < 0)
+      if (pxy_fd_ref_check(ref) < 0)
         return -1;
-      if (real_getsockopt(fd, level, optname, &applied, &applied_len) < 0)
+      if (real_setsockopt(fd, level, optname, optval, optlen) < 0) {
+        saved = errno;
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
+        errno = saved;
+        return -1;
+      }
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
+      if (real_getsockopt(fd, level, optname, &applied, &applied_len) < 0) {
+        saved = errno;
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
+        errno = saved;
+        return -1;
+      }
+      /* The endpoint calls may have raced a dup2/dup3 retarget: only record
+       * the applied timeout on the pinned object if the slot still names it. */
+      if (pxy_fd_ref_check(ref) < 0)
         return -1;
       pthread_mutex_lock(&obj->lock);
       if (optname == SO_RCVTIMEO)
@@ -2033,7 +2293,18 @@ static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
         errno = ENOSYS;
         return -1;
       }
-      return real_setsockopt(fd, level, optname, optval, optlen);
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
+      if (real_setsockopt(fd, level, optname, optval, optlen) < 0) {
+        saved = errno;
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
+        errno = saved;
+        return -1;
+      }
+      if (pxy_fd_ref_check(ref) < 0)
+        return -1;
+      return 0;
     case SO_REUSEADDR:
     case SO_REUSEPORT:
     case SO_BROADCAST:
@@ -2041,6 +2312,8 @@ static int pxy_udp_setsockopt(struct pxy_socket *obj, int fd, int level,
        * endpoint; the 2.4 bind/automatic-bind path must apply these
        * recorded fields to the hidden reservation socket it creates. */
       if (pxy_udp_bool_option(optval, optlen, &value) < 0)
+        return -1;
+      if (pxy_fd_ref_check(ref) < 0)
         return -1;
       pthread_mutex_lock(&obj->lock);
       if (optname == SO_REUSEADDR)
@@ -2579,11 +2852,13 @@ fail:
  * the original shadow bind and reservation. Argument and kernel failures
  * leave the previous state unchanged, close any new reservation socket and
  * never record a partial bind. */
-static int pxy_udp_bind(struct pxy_socket *obj, const struct sockaddr *addr,
-                        socklen_t len) {
+static int pxy_udp_bind(const struct pxy_fd_ref *ref, struct pxy_socket *obj,
+                        const struct sockaddr *addr, socklen_t len) {
   struct sockaddr_in requested, recorded;
   struct pxy_socket_options options;
   int fd, saved;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!addr) {
     errno = EFAULT;
     return -1;
@@ -2599,6 +2874,8 @@ static int pxy_udp_bind(struct pxy_socket *obj, const struct sockaddr *addr,
     return -1;
   }
   memcpy(&requested, addr, sizeof(requested));
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   pthread_mutex_lock(&obj->lock);
   if (pxy_udp_bind_recorded_locked(obj)) {
     pthread_mutex_unlock(&obj->lock);
@@ -2619,6 +2896,8 @@ static int pxy_udp_bind(struct pxy_socket *obj, const struct sockaddr *addr,
   if (obj->state == PXY_SOCKET_CREATED)
     obj->state = PXY_SOCKET_BOUND;
   pthread_mutex_unlock(&obj->lock);
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   return 0;
 }
 
@@ -2931,13 +3210,16 @@ static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
  * state, peer and kernel filter unchanged. The first successful IPv4 connect
  * also records the automatic 0.0.0.0:ephemeral bind (2.5); its failure fails
  * the connect with the bind error and commits no peer (2.4/2.5 rollback). */
-static int pxy_udp_connect(struct pxy_socket *obj, int fd,
+static int pxy_udp_connect(const struct pxy_fd_ref *ref,
+                           struct pxy_socket *obj, int fd,
                            const struct sockaddr *addr, socklen_t len) {
   struct sockaddr_in peer;
   struct sockaddr_in autobind_name;
   int autobind_fd = -1;
   int peer_synthetic;
   int saved;
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (!addr) {
     errno = EFAULT;
     return -1;
@@ -2949,12 +3231,16 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
   }
   if (addr->sa_family == AF_UNSPEC) {
     saved = errno;
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     pthread_mutex_lock(&obj->lock);
     if (obj->kernel_filter) {
       if (pxy_udp_detach_kernel_filter(fd) < 0 &&
           !(obj->shared_filter && errno == ENODATA)) {
         saved = errno;
         pthread_mutex_unlock(&obj->lock);
+        if (pxy_fd_ref_check(ref) < 0)
+          return -1;
         errno = saved;
         return -1;
       }
@@ -2967,6 +3253,8 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
     obj->peer_synthetic = 0;
     obj->kernel_filter = 0;
     pthread_mutex_unlock(&obj->lock);
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     errno = saved;
     return 0;
   }
@@ -2989,6 +3277,8 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
    * leaves state, peer, filter and reservation untouched. */
   if (pxy_udp_destination_is_broadcast(&peer)) {
     int broadcast;
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     pthread_mutex_lock(&obj->lock);
     broadcast = obj->options.broadcast;
     pthread_mutex_unlock(&obj->lock);
@@ -3004,8 +3294,14 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
    * connect with the bind error and leaves the previous state and peer
    * unchanged (2.4/2.5 rollback), while the record itself is committed only
    * once the peer commit below has succeeded. */
+  if (pxy_fd_ref_check(ref) < 0)
+    return -1;
   if (pxy_udp_autobind_begin(obj, &autobind_fd, &autobind_name) < 0)
     return -1;
+  if (pxy_fd_ref_check(ref) < 0) {
+    pxy_udp_autobind_discard(autobind_fd);
+    return -1;
+  }
   pthread_mutex_lock(&obj->lock);
   if (obj->shared_filter) {
     /* The shared endpoint cannot hold a per-process BPF filter. Detach a
@@ -3025,6 +3321,8 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
     saved = errno;
     pthread_mutex_unlock(&obj->lock);
     pxy_udp_autobind_discard(autobind_fd);
+    if (pxy_fd_ref_check(ref) < 0)
+      return -1;
     errno = saved;
     return -1;
   }
@@ -3034,6 +3332,10 @@ static int pxy_udp_connect(struct pxy_socket *obj, int fd,
   obj->connected = 1;
   obj->kernel_filter = obj->shared_filter ? 0 : 1;
   pthread_mutex_unlock(&obj->lock);
+  if (pxy_fd_ref_check(ref) < 0) {
+    pxy_udp_autobind_discard(autobind_fd);
+    return -1;
+  }
   if (autobind_fd >= 0)
     pxy_udp_autobind_commit(obj, autobind_fd, &autobind_name);
   return 0;
@@ -3052,7 +3354,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      int udp_result = pxy_udp_connect(ref.obj, fd, addr, len);
+      int udp_result = pxy_udp_connect(&ref, ref.obj, fd, addr, len);
       int udp_saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = udp_saved;
@@ -3124,7 +3426,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      result = pxy_udp_bind(ref.obj, addr, len);
+      result = pxy_udp_bind(&ref, ref.obj, addr, len);
       saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3143,8 +3445,8 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_send_message(fd, ref.obj, buf, len, flags, addr,
-                                            addrlen);
+      ssize_t result = pxy_udp_send_message_ref(&ref, fd, ref.obj, buf, len,
+                                                flags, addr, addrlen);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3163,7 +3465,7 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
       return -1;
     if (pinned > 0) {
       ssize_t result =
-          pxy_udp_send_message(fd, ref.obj, buf, len, flags, NULL, 0);
+          pxy_udp_send_message_ref(&ref, fd, ref.obj, buf, len, flags, NULL, 0);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3182,8 +3484,8 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result =
-          pxy_udp_recv_message(fd, ref.obj, buf, len, flags, addr, addrlen);
+      ssize_t result = pxy_udp_recv_message_ref(
+          &ref, fd, ref.obj, buf, len, flags, addr, addrlen);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3201,8 +3503,8 @@ ssize_t recv(int fd, void *buf, size_t len, int flags) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result =
-          pxy_udp_recv_message(fd, ref.obj, buf, len, flags, NULL, NULL);
+      ssize_t result = pxy_udp_recv_message_ref(
+          &ref, fd, ref.obj, buf, len, flags, NULL, NULL);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3220,7 +3522,8 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_sendmsg_message(fd, ref.obj, msg, flags);
+      ssize_t result =
+          pxy_udp_sendmsg_message_ref(&ref, fd, ref.obj, msg, flags);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3238,7 +3541,8 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_recvmsg_message(fd, ref.obj, msg, flags);
+      ssize_t result =
+          pxy_udp_recvmsg_message_ref(&ref, fd, ref.obj, msg, flags);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3263,9 +3567,7 @@ int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
   }
   return real_sendmmsg(fd, msgvec, vlen, flags);
@@ -3280,9 +3582,7 @@ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
   }
   return real_recvmmsg(fd, msgvec, vlen, flags, timeout);
@@ -3309,9 +3609,7 @@ int shutdown(int fd, int how) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = EOPNOTSUPP;
-      return -1;
+      return pxy_fd_ref_reject(&ref, EOPNOTSUPP);
     }
   }
   return real_shutdown(fd, how);
@@ -3326,17 +3624,13 @@ ssize_t splice(int fd_in, off64_t *off_in, int fd_out, off64_t *off_out,
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
     pinned = pxy_table_pin(fd_out, &ref);
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
   }
   return real_splice(fd_in, off_in, fd_out, off_out, len, flags);
@@ -3350,17 +3644,13 @@ ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
     pinned = pxy_table_pin(in_fd, &ref);
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
   }
   return real_sendfile(out_fd, in_fd, offset, count);
@@ -3374,17 +3664,13 @@ ssize_t sendfile64(int out_fd, int in_fd, off64_t *offset, size_t count) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
     pinned = pxy_table_pin(in_fd, &ref);
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      pxy_fd_ref_unpin(&ref);
-      errno = ENOSYS;
-      return -1;
+      return pxy_fd_ref_reject(&ref, ENOSYS);
     }
   }
   return real_sendfile64(out_fd, in_fd, offset, count);
@@ -3398,7 +3684,7 @@ ssize_t read(int fd, void *buf, size_t len) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_read_message(fd, ref.obj, buf, len);
+      ssize_t result = pxy_udp_read_message_ref(&ref, fd, ref.obj, buf, len);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3416,7 +3702,7 @@ ssize_t write(int fd, const void *buf, size_t len) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_write_message(fd, ref.obj, buf, len);
+      ssize_t result = pxy_udp_write_message_ref(&ref, fd, ref.obj, buf, len);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3434,7 +3720,8 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_readv_message(fd, ref.obj, iov, iovcnt);
+      ssize_t result =
+          pxy_udp_readv_message_ref(&ref, fd, ref.obj, iov, iovcnt);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3452,7 +3739,8 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      ssize_t result = pxy_udp_writev_message(fd, ref.obj, iov, iovcnt);
+      ssize_t result =
+          pxy_udp_writev_message_ref(&ref, fd, ref.obj, iov, iovcnt);
       int saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3478,7 +3766,7 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      result = pxy_udp_getsockname(ref.obj, addr, addrlen);
+      result = pxy_udp_getsockname(&ref, ref.obj, addr, addrlen);
       saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3497,7 +3785,7 @@ int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      result = pxy_udp_getpeername(ref.obj, addr, addrlen);
+      result = pxy_udp_getpeername(&ref, ref.obj, addr, addrlen);
       saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3522,8 +3810,8 @@ int getsockopt(int fd, int level, int optname, void *optval,
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      result =
-          pxy_udp_getsockopt(ref.obj, fd, level, optname, optval, optlen);
+      result = pxy_udp_getsockopt(&ref, ref.obj, fd, level, optname, optval,
+                                  optlen);
       saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
@@ -3543,7 +3831,8 @@ int setsockopt(int fd, int level, int optname, const void *optval,
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      result = pxy_udp_setsockopt(ref.obj, fd, level, optname, optval, optlen);
+      result =
+          pxy_udp_setsockopt(&ref, ref.obj, fd, level, optname, optval, optlen);
       saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = saved;
