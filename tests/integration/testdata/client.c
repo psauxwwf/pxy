@@ -3880,6 +3880,16 @@ static void udp_hostname(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Check the resolved synthetic /8 prefix. Tests using a non-default
+ * dns.remote_subnet set the expected prefix in the environment; the default
+ * remains the standard 224/8 synthetic subnet. */
+static void check_synthetic_prefix(const char *numeric) {
+	const char *prefix = getenv("PXY_TEST_SYNTHETIC_PREFIX");
+	if (prefix == NULL)
+		prefix = "224.";
+	CHECK(strncmp(numeric, prefix, strlen(prefix)) == 0);
+}
+
 /* Stage 2.7/16.1: a connected socket whose committed peer is the synthetic
  * DNS address for a hostname. connect() stores the synthetic peer, send/write
  * go out as the original hostname, and the relay reports the echo's real
@@ -3902,7 +3912,7 @@ static void udp_connected_hostname(const char *host, const char *port) {
 	dest = *(struct sockaddr_in *)res->ai_addr;
 	freeaddrinfo(res);
 	CHECK(inet_ntop(AF_INET, &dest.sin_addr, numeric, sizeof(numeric)) != NULL);
-	CHECK(strncmp(numeric, "224.", 4) == 0);
+	check_synthetic_prefix(numeric);
 	CHECK(ntohs(dest.sin_port) == strtoul(port, NULL, 10));
 
 	fd = socket(AF_INET, SOCK_DGRAM, 0);

@@ -24,7 +24,7 @@ Outputs in `bin/`:
 
 - `pxy` — static Go launcher and broker with all embedded preload shims.
 - `libpxy.so.4` — native Linux C shim for the build host (used by local tests,
-  `task install` and smoke checks).
+  `task install` and e2e checks).
 - `_pxy` — zsh completion generated from Cobra, not maintained by hand.
 
 The launcher embeds five shims in `internal/shim/libs/debian10` through
@@ -54,7 +54,8 @@ task install                         # /usr/local; may require elevated privileg
 task install PREFIX="$HOME/.local"
 task install DESTDIR=/path/to/staging # package staging, not the runtime prefix
 task package                         # local archive, no publication
-task smoke                           # live curl / ident.me comparison; SOCKS5 at 127.0.0.1:1080
+task e2e-local                       # offline local rules/DNAT/UDP checks; no proxy/Internet needed
+task e2e                             # full e2e: local rules + TCP/HTTPS + DNS + UDP via SOCKS5
 task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
@@ -85,15 +86,20 @@ Task tasks, running the container as a non-root user:
 
 ```sh
 mkdir -p bin
-docker compose run --rm --build pxy
+env UID="$(id -u)" GID="$(id -g)" docker compose run --rm --build pxy
 ```
+
+`UID`/`GID` are passed explicitly because shells normally do not export them
+(and `UID` is readonly in POSIX shells); Compose cannot otherwise discover the
+host IDs. The bind mount requires the matching host UID/GID so the non-root
+container user can write `bin/`.
 
 ## Usage
 
 ```sh
 sudo pxy setup
-bin/pxy --write-config pxy.yaml
-bin/pxy --file pxy.yaml curl https://example.com
+bin/pxy --write-config ./pxy.local.yaml
+bin/pxy --file ./pxy.local.yaml curl https://example.com
 bin/pxy -q -f my.yaml ssh user@example.com
 bin/pxy -v
 ```
@@ -393,7 +399,10 @@ The application must retain access to the broker socket (e.g. across `chroot`).
 Internal re-execution uses `PXY_INTERNAL_BROKER` (socket path) or
 `PXY_INTERNAL_COMPLETION` (`zsh` or `context`), not CLI flags. These
 selectors are consumed and removed from the environment before running a mode
-or launching children; they are not user configuration options.
+or launching children; they are not user configuration options. The launcher
+also passes `PXY_INTERNAL_PROXY_DNS` (`0` or `1`) and
+`PXY_INTERNAL_REMOTE_SUBNET` (first octet) to the C shim for synthetic-DNS
+connected filtering; these are internal as well, not user configuration.
 
 ## Limitations and compatibility
 
@@ -564,37 +573,60 @@ access required. They cover authentication, mixed chains, dead proxies, remote
 DNS, `fork`/`exec`, concurrent calls, bypass/DNAT rules, descriptor flags,
 fail-closed behavior and broker cleanup.
 
-### Live smoke test
+### End-to-end test
 
 ```sh
-task smoke
-task smoke SMOKE_PROXY_HOST=127.0.0.1 SMOKE_PROXY_PORT=1080
-task smoke-local # offline subset; no external SOCKS proxy or Internet needed
+task e2e
+task e2e SMOKE_PROXY_HOST=127.0.0.1 SMOKE_PROXY_PORT=1080
+task e2e SMOKE_PROXY_USER=user SMOKE_PROXY_PASSWORD=secret
+task e2e-local # offline subset; no external SOCKS proxy or Internet needed
 ```
 
-`task smoke` builds the current code and first runs `smoke-local`:
+`task e2e` builds the current code, first runs `e2e-local`, and then runs
+`tests/smoke_e2e.py` against the configured SOCKS5 proxy (default
+`127.0.0.1:1080`).
 
-- Starts a Python `http.server` on a random IPv4 loopback port, serving a unique
-  response token, and reserves a separate non-listening port as a dead proxy.
-- Checks `localnet` with curl `--resolve`: matching CIDR/dotted-mask rules bypass
-  the dead proxy; absent rules, wrong networks and wrong ports must fail without
-  reaching the HTTP server.
-- Checks `localname` (hostname/domain exclusions) through Python's HTTP client:
-  exact and normalized names work, while absent/unrelated rules and a wildcard
-  for the bare parent must fail. No `localnet` rule is present in these cases.
-  Modern curl handles `localhost` internally, and `--resolve` also skips libc
-  DNS, so neither would test the actual hostname rule.
-- Verifies exact response bodies and HTTP hit counts, not just exit status.
-  The local server and temporary YAML files are cleaned up on exit.
+The offline stage starts a Python HTTP server and a UDP echo server on random
+IPv4 loopback ports, serving unique response tokens, and reserves a separate
+non-listening TCP port as a dead proxy:
 
-The live stage creates a separate YAML config and calls `https://ident.me` with
-curl directly, then through pxy and SOCKS5. Both must succeed and return
-different non-empty IPv4 addresses. The environment shortcut, curlrc and curl's
-own proxy settings are disabled so they cannot bypass the intended test path.
+- Checks `localnet` for TCP and UDP: matching CIDR/dotted-mask rules bypass the
+  dead proxy; absent rules, wrong networks and wrong ports must fail without
+  reaching the local server.
+- Checks `localname` through Python's clients: TCP exact and normalized names
+  and an exact UDP hostname work, while absent/unrelated rules and a wildcard
+  for the bare parent must fail. Modern curl handles `localhost` internally,
+  and `--resolve` also skips libc DNS, so neither would test the actual
+  hostname rule.
+- Checks TCP `dnat` rewriting to a local server, including the required follow-up
+  `localnet` match and a wrong-from-port negative control.
+- Verifies exact response bodies and hit counts, not just exit status. Local
+  servers and temporary YAML files are cleaned up on exit.
 
-Python 3 and curl are required for the smoke checks; the complete `task smoke`
-also requires Internet access and a running SOCKS5 proxy. `task smoke-local`
-works offline. Neither changes system DNS/hosts, uses namespaces, nor needs sudo.
+The live end-to-end stage creates a separate strict single-SOCKS5 YAML config
+with remote DNS enabled and checks all of the following through pxy:
+
+- `getaddrinfo("ident.me")` returns synthetic `224/8` addresses while direct
+  resolution returns real IPv4.
+- `https://ident.me` works directly and through pxy, both returning valid
+  non-empty external IPv4 addresses (they may be equal behind a shared NAT). A
+  dead-proxy negative control with the same curl request must fail, proving
+  requests actually use the configured proxy chain.
+- `pxy --resolve example.com` returns real A records through DNS-over-TCP and
+  the proxy chain, never synthetic broker addresses.
+- UDP DNS queries reach `1.1.1.1:53` as a literal destination and
+  `ns1.cloudflare.com:53` through synthetic remote DNS, using both connected
+  and unconnected sockets. DNS responses must have matching IDs, no error code,
+  and A records; hostname replies must report the real source IPv4 while
+  `getpeername()` keeps the synthetic committed peer.
+
+The environment shortcut, curlrc and curl's own proxy settings are disabled so
+they cannot bypass the intended test path. Python 3 and curl are required; the
+complete `task e2e` also requires Internet access and a running SOCKS5 proxy
+that supports TCP plus `UDP ASSOCIATE` relay to the public destinations above.
+Use `SMOKE_PROXY_USER`/`SMOKE_PROXY_PASSWORD` for an authenticated proxy.
+`task e2e-local` works offline. None of the checks changes system DNS/hosts,
+uses namespaces, or needs sudo.
 
 ## License
 

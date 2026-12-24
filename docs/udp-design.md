@@ -3855,6 +3855,28 @@ port preserves the incoming datagram port; a target with a port replaces it.
 A non-matching rule by source address or source port leaves both proxied and
 direct routes unchanged.
 
+Reply source mapping reverses DNAT for both routes before a broker-to-application
+frame is written (Stages 9.7 and 9.8). A reply source IPv4/port matches a rule
+when the IPv4 equals the rule's `to` address and the port equals its effective
+rewritten target port: `to`'s explicit port when non-zero; otherwise the rule's
+`from` port for a port-specific rule (`from` has a port), matching forward port
+preservation; or any port for an address-only rule with no target port. A match
+maps the source back to the rule's `from` address and its `from` port when
+non-zero, otherwise the reply port is preserved. This keeps an application's
+logical source (including an exact connected-peer match on the original `from`
+address and port) consistent with the destination it used, for example a request
+to `203.0.113.7:443` rewritten to `127.0.0.2:port` reports replies from
+`127.0.0.2:port` as `203.0.113.7:443`. Port-specific rules are checked before
+address-only rules regardless of declaration order, with declaration order
+breaking ties within each class, mirroring forward `Rewrite`. Because the broker
+is stateless with no per-flow request/reply correlation, when multiple rules
+share the same target address/port the first matching rule in that priority
+order wins; a reply cannot identify which rule rewrote its request. With no
+matching rule the reply source is unchanged. In `readRelay()`, reverse DNAT runs
+after the Stage 9.7 `responseIP()` mapping and only for a literal IPv4 reply
+source (including IPv4-mapped IPv6); a known hostname mapped to a synthetic IPv4
+keeps that synthetic source because hostname destinations bypass forward DNAT.
+
 `TestUDPDNATPortSpecificDirect` observes actual direct UDP delivery to a
 loopback target rewritten in address and port, for both an explicit application
 frame and the association's initial default. `TestUDPDNATAddressOnlyPreservesPort`
@@ -3871,13 +3893,28 @@ verifies that mismatching port and source address still reach the relay with
 the original destination, and that an unrelated direct destination remains
 direct.
 
-The tests use only loopback UDP sockets, a local mock SOCKS5 proxy and bounded
-read deadlines; they do not use external DNS or network. They observe outgoing
-datagrams and direct/proxy routing, not relay reply source selection, multiple
-mixed destinations in one association, or the future C shim. No implementation
-change was needed.
+The routing tests use only loopback UDP sockets, a local mock SOCKS5 proxy and
+bounded read deadlines; they do not use external DNS or network. They observe
+outgoing datagrams and direct/proxy routing, not multiple mixed destinations in
+one association or the C shim. No implementation change was needed for forward
+routing.
+
+Reverse DNAT reply-source mapping is implemented by `reverseDNAT()` in
+`internal/broker/udp.go`. `TestUDPDNATReverseDirectReplySource` proves a direct
+reply maps back to `from`/`from` port for a connected-style initial default and
+leaves a non-matching reply port unchanged. `TestUDPDNATReverseRelayReplySource`
+proves the same over the mock SOCKS5 relay for a literal IPv4 reply and leaves
+non-matching port and address unchanged. `TestUDPDNATReverseAddressOnlyPreservesPort`
+proves an address-only rule maps the target IPv4 back while preserving the reply
+port, including a different reply port. `TestUDPDNATReversePriorityAmbiguity`
+proves a port-specific rule wins over an earlier address-only rule for the same
+target, declaration order breaks ties, specific rules with no target port match
+only `from` port, and the first matching rule wins under a shared target.
+`TestUDPDNATReverseKeepsSyntheticHostnameReply` proves a known hostname's
+synthetic reply source is not reverse-mapped even when a DNAT target matches it.
 
 Verification with `LD_PRELOAD` unset and Go downloads disabled:
+`go test ./internal/broker -run 'TestUDPDNAT|TestUDPResponseIP|TestReadRelay' -count=1 -timeout=120s`,
 `go test ./internal/broker -run '^TestUDPDNAT' -count=1 -timeout=120s`,
 `go test ./internal/broker -run '^(TestUDPDNAT|TestDestinationOrdinaryIPv4|TestConnectOrdinaryIPv4DirectReply)' -count=20 -timeout=180s`,
 and the same selection with `-race` and `-count=20`.
@@ -4348,6 +4385,12 @@ this explicit mapping instead of the old common `0.0.0.0` fallback:
   that literal IPv4; other IPv6 literals (`::1`, `2001:db8::1`, ...) are
   unmappable and dropped.
 
+After `responseIP()`, `readRelay()` applies the Stage 8.5 reverse DNAT mapping
+to a literal IPv4 reply source (including an IPv4-mapped IPv6 literal) before
+writing the frame. A known hostname mapped to a synthetic IPv4 is not
+reverse-mapped: hostname destinations bypass forward DNAT, so the synthetic
+source stays unchanged even if a DNAT target happens to equal it.
+
 Dropping was chosen over allocating new synthetic addresses on the reply path
 because an unknown name or IPv6 sender has no established forward mapping:
 allocating one would risk colliding with real IPv4 sources or the configured
@@ -4384,17 +4427,21 @@ Verification with `LD_PRELOAD` unset:
 **Decision: the broker does not filter direct replies by the last destination,
 an association default destination, or a peer. `readDirect()` delivers every
 IPv4 datagram received on the association's direct UDP socket with its actual
-sender IPv4 and port in the broker-to-application frame header. Logical
-connected-peer filtering belongs to the C shim (Stage 11), which applies the
-Stage 2.7 contract to the source reported in the frame.**
+sender IPv4 and port in the broker-to-application frame header, except that a
+sender matching a Stage 8.5 reverse DNAT target is mapped back to the rule's
+`from` address/port. Logical connected-peer filtering belongs to the C shim
+(Stage 11), which applies the Stage 2.7 contract to the source reported in the
+frame.**
 
-The current `readDirect()` already implements this contract: it reads with
-`udp.ReadFromUDP()`, converts `src.IP.To4()` into the four-byte frame source
-(skipping non-IPv4 senders), copies `src.Port` into the frame port, and writes
-the unchanged payload with flags and reserved zero. It never compares the
-sender with the requested destination, the association's `defaultIP`/
-`defaultPort`, or any previously seen peer, and a mismatching source does not
-close the association.
+The current `readDirect()` reads with `udp.ReadFromUDP()`, converts
+`src.IP.To4()` into the four-byte frame source (skipping non-IPv4 senders),
+passes the source IPv4 and `src.Port` through `reverseDNAT()`, and writes the
+unchanged payload with flags and reserved zero. The reverse mapping is what
+makes a connected peer rewritten by DNAT still match the original logical peer;
+without a matching DNAT rule the sender is reported unchanged. It never filters
+by the requested destination, the association's `defaultIP`/`defaultPort`, or
+any previously seen peer, and a mismatching source does not close the
+association.
 
 This is intentional because:
 

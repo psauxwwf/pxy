@@ -39,8 +39,12 @@ func TestWriteDefault(t *testing.T) {
 		t.Fatalf("unexpected standard settings: %+v", c)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm()&0077 != 0 {
+	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("configuration must be private: %v %v", info, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 || entries[0].Name() != Filename {
+		t.Fatalf("unexpected leftover files: %v %v", entries, err)
 	}
 }
 
@@ -71,6 +75,45 @@ func TestWriteDefaultNeverOverwrites(t *testing.T) {
 	}
 	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dangling symlink target was created:", err)
+	}
+}
+
+func TestWriteDefaultCleansUpTempFilesOnRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, path string)
+	}{
+		{"file", func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("# existing\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"directory", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dangling symlink", func(t *testing.T, path string) {
+			if err := os.Symlink(filepath.Join(filepath.Dir(path), "missing"), path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, Filename)
+			tc.setup(t, path)
+			if err := WriteDefault(path); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("expected refusal to replace %s, got %v", path, err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != Filename {
+				t.Fatalf("unexpected leftover files: %v", entries)
+			}
+		})
 	}
 }
 

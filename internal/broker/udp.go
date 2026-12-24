@@ -532,6 +532,12 @@ func (a *udpAssociation) readRelay(udp *net.UDPConn, relay *net.UDPAddr) {
 		if !ok {
 			continue
 		}
+		// Reverse DNAT applies only to a literal IPv4 reply source. A known
+		// hostname maps to a synthetic IPv4, and hostname destinations bypass
+		// forward DNAT in destination(), so its synthetic source is kept.
+		if net.ParseIP(host).To4() != nil {
+			ip, port = a.server.reverseDNAT(ip, port)
+		}
 		a.writeResponse(ip, port, payload)
 	}
 }
@@ -549,7 +555,8 @@ func (a *udpAssociation) readDirect(udp *net.UDPConn) {
 		}
 		var out [4]byte
 		copy(out[:], ip)
-		a.writeResponse(out, src.Port, buf[:n])
+		out, port := a.server.reverseDNAT(out, src.Port)
+		a.writeResponse(out, port, buf[:n])
 	}
 }
 
@@ -591,6 +598,55 @@ func (s *Server) responseIP(host string) ([4]byte, bool) {
 	ip, ok := s.names[name]
 	s.mu.Unlock()
 	return ip, ok
+}
+
+// reverseDNAT maps a reply source IPv4 and port back through a configured DNAT
+// rule before it is written to the application frame (Stage 8.5). A rule's
+// rewritten target matches when the source IPv4 equals the rule's To address
+// and its port equals the effective rewritten port: ToPort when non-zero;
+// otherwise FromPort for a port-specific rule (FromPort != 0), because forward
+// Rewrite preserves that port; or any port for an address-only rule (both
+// ports zero), because forward Rewrite preserves the incoming port. A matching
+// source is mapped to the rule's From IPv4 and its FromPort when non-zero,
+// otherwise the reply port is preserved. Port-specific rules are checked before
+// address-only rules regardless of declaration order, with declaration order
+// deciding within each class, mirroring forward Rewrite. The broker is
+// stateless with no per-flow request/reply correlation, so when multiple rules
+// share the same target the first rule in this order wins. With no matching
+// rule the source is returned unchanged.
+func (s *Server) reverseDNAT(ip [4]byte, port int) ([4]byte, int) {
+	for _, specific := range []bool{true, false} {
+		for _, d := range s.config.DNATs {
+			if (d.FromPort != 0) != specific {
+				continue
+			}
+			to := net.ParseIP(d.To).To4()
+			if to == nil || [4]byte(to) != ip {
+				continue
+			}
+			switch {
+			case d.ToPort != 0:
+				if port != d.ToPort {
+					continue
+				}
+			case d.FromPort != 0:
+				if port != d.FromPort {
+					continue
+				}
+			}
+			from := net.ParseIP(d.From).To4()
+			if from == nil {
+				continue
+			}
+			var out [4]byte
+			copy(out[:], from)
+			if d.FromPort != 0 {
+				port = d.FromPort
+			}
+			return out, port
+		}
+	}
+	return ip, port
 }
 
 func socks5UDPDatagram(host string, port int, payload []byte) []byte {

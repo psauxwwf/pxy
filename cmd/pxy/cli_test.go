@@ -197,6 +197,36 @@ func TestWriteConfigInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestEmptyExplicitFileIsRejected(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.WriteDefault(configPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PXY_CONF_FILE", configPath)
+	for _, args := range [][]string{
+		{"--file", "", "curl"},
+		{"--file=", "curl"},
+		{"-f", "", "curl"},
+		{"--file=", "--resolve", "example.com"},
+		{"--file=", "--write-config", filepath.Join(t.TempDir(), "generated.yaml")},
+	} {
+		cmd := rootCmd()
+		called := false
+		cmd.RunE = func(_ *cobra.Command, _ []string) error {
+			called = true
+			return nil
+		}
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "--file requires a non-empty path") {
+			t.Fatalf("args %q: err = %v, want non-empty --file error", args, err)
+		}
+		if called {
+			t.Fatalf("args %q ran command instead of rejecting empty --file", args)
+		}
+	}
+}
+
 func TestDebugRequiresProgram(t *testing.T) {
 	for _, args := range [][]string{
 		{"--debug"},

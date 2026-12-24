@@ -47,7 +47,8 @@ func New() (*Trace, error) {
 // Command keeps LD_PRELOAD out of strace itself, applying it only to the tracee.
 // Decode only socket metadata: all other selected calls (including exec and
 // send/receive) use raw pointers/numbers, never argv, environment or payloads.
-func (t *Trace) Command(program string, args, environ []string) ([]string, []string) {
+// argv is the complete target argv, including argv[0], as passed to syscall.Exec.
+func (t *Trace) Command(program string, argv, environ []string) ([]string, []string) {
 	traceArgs := []string{t.Tracer, "-D", "-f", "-qq", "-ttt", "-T", "-yy", "-A", "-o", t.Path,
 		"-e", "trace=%network,%process,io_uring_setup,io_uring_enter,io_uring_register",
 		"-e", "raw=!socket,connect,bind,listen,accept,accept4,getsockname,getpeername,shutdown"}
@@ -59,7 +60,15 @@ func (t *Trace) Command(program string, args, environ []string) ([]string, []str
 			traceEnv = append(traceEnv, entry)
 		}
 	}
-	traceArgs = append(traceArgs, "--", program)
-	traceArgs = append(traceArgs, args...)
+	var argv0 string
+	if len(argv) > 0 {
+		argv0 = argv[0]
+	}
+	// Preserve the original invocation string instead of letting strace set
+	// argv[0] to the resolved program path.
+	traceArgs = append(traceArgs, "--argv0="+argv0, "--", program)
+	if len(argv) > 1 {
+		traceArgs = append(traceArgs, argv[1:]...)
+	}
 	return traceArgs, traceEnv
 }

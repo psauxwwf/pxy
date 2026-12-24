@@ -21,8 +21,6 @@ vars:
   GOARCH:
     sh: go env GOARCH
   LIB: libpxy.so.4
-  SMOKE_PROXY_HOST: 127.0.0.1
-  SMOKE_PROXY_PORT: "1080"
   REPO_NAME:
     sh: basename "{{.ROOT_DIR}}"
   STAGE: "{{.BIN}}/stage"
@@ -110,8 +108,8 @@ tasks:
         src/libpxy.c -shared -Wl,-soname,{{.LIB}} -ldl -o "{{.BIN}}/{{.LIB}}"
       - 'PXY_INTERNAL_COMPLETION=zsh "{{.APP_BIN}}" > "{{.BIN}}/_pxy"'
 
-  smoke-local:
-    desc: Check localnet/localname bypasses and negative controls against a local HTTP server
+  e2e-local:
+    desc: Check localnet/localname/DNAT/UDP bypasses and negative controls against local servers
     dir: "{{.ROOT_DIR}}"
     silent: true
     deps: [build]
@@ -120,39 +118,34 @@ tasks:
       PXY_SMOKE_LIB: "{{.BIN}}/{{.LIB}}"
     preconditions:
       - sh: command -v python3
-        msg: Install Python 3 before running the local HTTP smoke tests.
+        msg: Install Python 3 before running the local e2e tests.
       - sh: command -v curl
-        msg: Install curl before running the local HTTP smoke tests.
+        msg: Install curl before running the local e2e tests.
     cmds:
       - python3 tests/smoke_local.py
 
-  smoke:
-    desc: Check local rules, then compare ident.me IPv4 directly and through SOCKS5
+  e2e:
+    desc: End-to-end check through SOCKS5 for local rules, TCP/HTTPS, DNS and UDP
     dir: "{{.ROOT_DIR}}"
     silent: true
-    deps: [smoke-local]
+    deps: [e2e-local]
     preconditions:
       - sh: command -v curl
-        msg: Install curl before running the live smoke test.
+        msg: Install curl before running the live e2e test.
+      - sh: command -v python3
+        msg: Install Python 3 before running the live e2e test.
+    env:
+      PXY_SMOKE_LAUNCHER: "{{.APP_BIN}}"
+      PXY_SMOKE_LIB: "{{.BIN}}/{{.LIB}}"
+      # No global vars: process environment and CLI vars both resolve here.
+      # Task 3.x evaluates CLI arguments as templates, so pass a literal "{{"
+      # via the environment (or escape it as {{ "{{" }} in a CLI assignment).
+      PXY_SMOKE_PROXY_HOST: '{{.SMOKE_PROXY_HOST | default "127.0.0.1"}}'
+      PXY_SMOKE_PROXY_PORT: '{{.SMOKE_PROXY_PORT | default "1080"}}'
+      PXY_SMOKE_PROXY_USER: '{{.SMOKE_PROXY_USER | default ""}}'
+      PXY_SMOKE_PROXY_PASSWORD: '{{.SMOKE_PROXY_PASSWORD | default ""}}'
     cmds:
-      - |
-        set -eu
-        config=$(mktemp "${TMPDIR:-/tmp}/pxy-smoke.XXXXXX")
-        trap 'rm -f "$config"' EXIT
-        printf 'chain:\n  mode: strict\ndns:\n  proxy: true\nproxies:\n  - type: socks5\n    host: "%s"\n    port: %s\n' \
-          "{{.SMOKE_PROXY_HOST}}" "{{.SMOKE_PROXY_PORT}}" > "$config"
-        direct=$(env -u LD_PRELOAD curl --disable --noproxy '*' -4 --fail --silent --show-error \
-          --connect-timeout 10 --max-time 30 https://ident.me)
-        proxied=$(env -u LD_PRELOAD -u PXY_SOCKS5_HOST -u PXY_SOCKS5_PORT -u PXY_DNS \
-          PXY_LIB="{{.BIN}}/{{.LIB}}" \
-          "{{.APP_BIN}}" --quiet --file "$config" curl --disable --noproxy '*' -4 --fail --silent --show-error \
-          --connect-timeout 10 --max-time 30 https://ident.me)
-        printf 'Direct IPv4: %s\nProxied IPv4: %s\n' "$direct" "$proxied"
-        if [ -z "$direct" ] || [ -z "$proxied" ] || [ "$direct" = "$proxied" ]; then
-          printf '%s\n' 'FAIL: expected two non-empty, different IPv4 addresses.' >&2
-          exit 1
-        fi
-        printf '%s\n' 'PASS: curl used a different external IPv4 through pxy.'
+      - python3 tests/smoke_e2e.py
 
   install:
     desc: Install binaries, library, example config and shell completion

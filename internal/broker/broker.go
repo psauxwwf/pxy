@@ -244,6 +244,37 @@ type controlConn interface {
 	WriteMsgUnix([]byte, []byte, *net.UnixAddr) (int, int, error)
 }
 
+// requestTimeout computes the overall request deadline for a chain of proxies.
+// Each of the n = proxies+1 attempts may spend ConnectTimeout+n*ReadTimeout, so
+// the uncapped result is n*(ConnectTimeout+n*ReadTimeout). Arithmetic saturates
+// at one hour instead of overflowing time.Duration for large proxy counts.
+func requestTimeout(connectTimeout, readTimeout time.Duration, proxies int) time.Duration {
+	const limit = uint64(time.Hour)
+	satMul := func(a, b uint64) uint64 {
+		if a == 0 || b == 0 {
+			return 0
+		}
+		if a > limit/b {
+			return limit
+		}
+		return a * b
+	}
+	satAdd := func(a, b uint64) uint64 {
+		if a >= limit || b >= limit || a > limit-b {
+			return limit
+		}
+		return a + b
+	}
+	if proxies < 0 {
+		proxies = 0
+	}
+	n := uint64(proxies) + 1
+	connect := min(uint64(max(connectTimeout, 0)), limit)
+	read := min(uint64(max(readTimeout, 0)), limit)
+	attempt := satAdd(connect, satMul(n, read))
+	return time.Duration(satMul(n, attempt))
+}
+
 func (s *Server) handle(parent context.Context, conn controlConn) {
 	// Bound stalled/malformed clients separately from network timeouts.
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -259,8 +290,7 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 	}
 	// Chain retries are bounded by the number of proxies. An overall timeout
 	// also bounds DNS resolution and makes shutdown independent of dead peers.
-	timeout := min((s.config.ConnectTimeout+time.Duration(len(s.config.Proxies)+1)*s.config.ReadTimeout)*
-		time.Duration(len(s.config.Proxies)+1), time.Hour)
+	timeout := requestTimeout(s.config.ConnectTimeout, s.config.ReadTimeout, len(s.config.Proxies))
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()

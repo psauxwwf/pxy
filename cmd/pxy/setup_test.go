@@ -86,6 +86,54 @@ func TestSetupPreservesExistingConfig(t *testing.T) {
 	}
 }
 
+func TestSetupRejectsNonRegularConfigPath(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, path string)
+	}{
+		{"directory", func(t *testing.T, path string) {
+			if err := os.MkdirAll(path, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink to directory", func(t *testing.T, path string) {
+			target := filepath.Join(filepath.Dir(path), "dir")
+			if err := os.Mkdir(target, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dangling symlink", func(t *testing.T, path string) {
+			if err := os.Symlink(filepath.Join(filepath.Dir(path), "missing"), path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			prefix := filepath.Join(root, "usr", "local")
+			libDir := filepath.Join(prefix, "lib")
+			configPath := filepath.Join(prefix, "etc", config.Filename)
+			if err := os.MkdirAll(filepath.Dir(configPath), 0755); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, configPath)
+			var out bytes.Buffer
+			if err := setupWithVersion(prefix, libDir, shim.Version{Major: 2, Minor: 31}, &out); err == nil {
+				t.Fatal("expected setup to fail for non-regular configuration path")
+			}
+			if strings.Contains(out.String(), "Kept existing configuration") {
+				t.Fatalf("non-regular path reported as existing config: %s", out.String())
+			}
+			if _, err := os.Lstat(configPath); err != nil {
+				t.Fatalf("configuration path changed: %v", err)
+			}
+		})
+	}
+}
+
 func TestSetupCommandRegistered(t *testing.T) {
 	oldPrefix, oldLibDir := prefix, libDir
 	t.Cleanup(func() { prefix, libDir = oldPrefix, oldLibDir })

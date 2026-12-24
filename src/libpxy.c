@@ -10,9 +10,11 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <limits.h>
+#include <linux/filter.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -154,6 +156,15 @@ struct pxy_socket {
   int peer_synthetic;              /* connected peer is a synthetic DNS answer;
                                     * proxied replies match by port only */
   int connected;                   /* invariant: state == PXY_SOCKET_CONNECTED */
+  int kernel_filter;               /* connected-peer BPF attached to the Unix
+                                    * endpoint; authoritative at admission,
+                                    * so recv skips shim re-filtering */
+  int has_shared_peer;             /* fork child inherited a kernel filter
+                                    * for this shared endpoint peer */
+  struct sockaddr_in shared_peer;  /* parent's peer at fork; keep matching in
+                                    * child-installed filters so parent still
+                                    * receives on its object copy */
+  int shared_synthetic;
   struct pxy_socket_options options;
 };
 
@@ -783,8 +794,17 @@ static void pxy_fork_parent(void) {
 }
 
 static void pxy_fork_child(void) {
-  for (size_t i = 0; i < table.nobjects; i++)
-    (void)pthread_mutex_init(&table.objects[i]->lock, NULL);
+  for (size_t i = 0; i < table.nobjects; i++) {
+    struct pxy_socket *obj = table.objects[i];
+    (void)pthread_mutex_init(&obj->lock, NULL);
+    /* The endpoint and its socket filter are shared with the parent; keep
+     * the parent's committed peer admissible in child-installed filters. */
+    if (obj->kernel_filter && obj->connected) {
+      obj->shared_peer = obj->peer;
+      obj->shared_synthetic = obj->peer_synthetic;
+      obj->has_shared_peer = 1;
+    }
+  }
   (void)pthread_mutex_init(&table.lock, NULL);
   pxy_internal_depth = 0;
 }
@@ -1036,42 +1056,125 @@ static int pxy_udp_send_frame(int fd, const unsigned char *frame,
 #define PXY_UDP_RECV_FLAGS                                                   \
   (MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC)
 
+/* Pure directed-broadcast test for one local AF_INET interface, in network byte
+ * order: dest must equal (address | ~netmask). A /32 has no host bits, and a
+ * /31 (RFC3021 point-to-point) has no broadcast address, so only masks with at
+ * least two host bits can produce a directed broadcast. This also avoids false
+ * positives on unicast addresses that merely end in .255. */
+static int pxy_udp_ipv4_is_directed_broadcast(uint32_t addr, uint32_t mask,
+                                               uint32_t dest)
+    PXY_INTERNAL_UNUSED;
+static int pxy_udp_ipv4_is_directed_broadcast(uint32_t addr, uint32_t mask,
+                                               uint32_t dest) {
+  uint32_t hostmask = ~mask;
+  if ((hostmask & (hostmask - 1u)) == 0)
+    return 0;
+  return dest == (addr | hostmask);
+}
+
+/* Interface snapshot for directed-broadcast detection. getifaddrs() opens a
+ * netlink socket and receives on it, which is both too costly for every
+ * send/connect and races with concurrent close()/dup2() fd-number churn; the
+ * immutable snapshot is loaded once and published atomically so readers need
+ * no locks (fork-safe). */
+struct pxy_broadcast_iface {
+  uint32_t addr;
+  uint32_t mask;
+};
+
+struct pxy_broadcast_snapshot {
+  size_t count;
+  struct pxy_broadcast_iface entries[];
+};
+
+static _Atomic(const struct pxy_broadcast_snapshot *) pxy_broadcast_ifaces;
+
+static struct pxy_broadcast_snapshot *pxy_udp_load_broadcast_snapshot(void) {
+  struct ifaddrs *ifs, *ifa;
+  struct pxy_broadcast_snapshot *snap;
+  size_t count = 0, i = 0;
+  int saved = errno;
+  unsigned int saved_depth = pxy_internal_depth;
+  pxy_internal_depth = saved_depth + 1;
+  if (getifaddrs(&ifs) != 0) {
+    pxy_internal_depth = saved_depth;
+    errno = saved;
+    return NULL;
+  }
+  for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
+    if (ifa->ifa_addr && ifa->ifa_netmask &&
+        ifa->ifa_addr->sa_family == AF_INET &&
+        ifa->ifa_netmask->sa_family == AF_INET)
+      count++;
+  }
+  snap = malloc(sizeof(*snap) + count * sizeof(snap->entries[0]));
+  if (snap) {
+    snap->count = count;
+    for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
+      const struct sockaddr_in *addr, *mask;
+      if (!ifa->ifa_addr || !ifa->ifa_netmask ||
+          ifa->ifa_addr->sa_family != AF_INET ||
+          ifa->ifa_netmask->sa_family != AF_INET)
+        continue;
+      addr = (const struct sockaddr_in *)ifa->ifa_addr;
+      mask = (const struct sockaddr_in *)ifa->ifa_netmask;
+      snap->entries[i].addr = addr->sin_addr.s_addr;
+      snap->entries[i].mask = mask->sin_addr.s_addr;
+      i++;
+    }
+  }
+  freeifaddrs(ifs);
+  pxy_internal_depth = saved_depth;
+  errno = saved;
+  return snap;
+}
+
 /* Linux requires SO_BROADCAST for a datagram addressed to a broadcast IPv4
- * destination (udp_sendmsg returns EACCES otherwise). The shim has no route
- * lookup, so it recognizes limited broadcast (255.255.255.255) unconditionally
- * and a directed broadcast when the address ends in .255 and equals
- * (local address | ~netmask) for some local AF_INET interface. The .255
- * prefilter is conservative (it skips rare /31-style broadcasts and avoids
- * polling interfaces for ordinary destinations), while the netmask comparison
- * prevents false positives on unicast addresses routed through another
- * network. If getifaddrs() fails only limited broadcast is recognized. */
+ * destination (udp_sendmsg and connect both return EACCES otherwise). The shim
+ * has no route lookup, so it recognizes limited broadcast (255.255.255.255)
+ * unconditionally and a directed broadcast when dest equals
+ * (local address | ~netmask) for some local AF_INET interface. The netmask
+ * comparison covers /25-/30 and shorter prefixes and prevents false positives
+ * on unicast addresses routed through another network. If getifaddrs() fails
+ * only limited broadcast is recognized. errno is preserved so probing does not
+ * change the result of callers that succeed. */
 static int pxy_udp_destination_is_broadcast(const struct sockaddr_in *sin)
     PXY_INTERNAL_UNUSED;
 static int pxy_udp_destination_is_broadcast(const struct sockaddr_in *sin) {
   uint32_t dest = sin->sin_addr.s_addr;
-  struct ifaddrs *ifs, *ifa;
+  const struct pxy_broadcast_snapshot *snap;
   int found = 0;
+  int saved = errno;
   if (dest == htonl(INADDR_BROADCAST))
     return 1;
-  if ((ntohl(dest) & 0xffu) != 0xffu)
+  snap = atomic_load_explicit(&pxy_broadcast_ifaces, memory_order_acquire);
+  if (!snap) {
+    struct pxy_broadcast_snapshot *loaded =
+        pxy_udp_load_broadcast_snapshot();
+    if (loaded) {
+      const struct pxy_broadcast_snapshot *expected = NULL;
+      if (atomic_compare_exchange_strong_explicit(
+              &pxy_broadcast_ifaces, &expected, loaded,
+              memory_order_acq_rel, memory_order_acquire)) {
+        snap = loaded;
+      } else {
+        free(loaded);
+        snap = expected;
+      }
+    }
+  }
+  if (!snap) {
+    errno = saved;
     return 0;
-  if (getifaddrs(&ifs) != 0)
-    return 0;
-  for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
-    const struct sockaddr_in *addr, *mask;
-    if (!ifa->ifa_addr || !ifa->ifa_netmask ||
-        ifa->ifa_addr->sa_family != AF_INET ||
-        ifa->ifa_netmask->sa_family != AF_INET)
-      continue;
-    addr = (const struct sockaddr_in *)ifa->ifa_addr;
-    mask = (const struct sockaddr_in *)ifa->ifa_netmask;
-    if (mask->sin_addr.s_addr != 0xffffffffu &&
-        dest == (addr->sin_addr.s_addr | ~mask->sin_addr.s_addr)) {
+  }
+  for (size_t i = 0; i < snap->count; i++) {
+    if (pxy_udp_ipv4_is_directed_broadcast(snap->entries[i].addr,
+                                           snap->entries[i].mask, dest)) {
       found = 1;
       break;
     }
   }
-  freeifaddrs(ifs);
+  errno = saved;
   return found;
 }
 
@@ -1167,11 +1270,16 @@ static ssize_t pxy_udp_send_message(int fd, struct pxy_socket *obj,
  * (frame above UDP_MAX_FRAME), or an oversized record beyond the read buffer.
  * The internal MSG_TRUNC makes the endpoint return the true record length so
  * an oversized record is detected instead of being silently truncated. A
- * connected socket skips frames whose source port does not match the committed
- * peer; it also requires the source IPv4 to match unless the peer is a
- * synthetic-DNS answer (Stage 2.7). With MSG_PEEK the returned valid frame stays
- * queued, but skipped malformed/filtered records are already consumed so they
- * cannot permanently hide the next valid datagram. EINTR is retried (on both
+ * connected socket whose Unix endpoint has no connected-peer BPF filter (direct
+ * unit tests that set obj->connected manually) skips frames whose source port
+ * does not match the committed peer; it also requires the source IPv4 to match
+ * unless the peer is a synthetic-DNS answer (Stage 2.7). With a kernel filter
+ * attached, admission filtering is authoritative and the shim does not
+ * re-filter: frames already queued before a reconnect/AF_UNSPEC keep their
+ * captured source and remain deliverable. With MSG_PEEK the returned valid
+ * frame stays queued, but skipped malformed/filtered records are already
+ * consumed so they cannot permanently hide the next valid datagram. EINTR is
+ * retried (on both
  * the read and peek-discard syscalls) so a signal never loses or duplicates a
  * frame; EAGAIN/EWOULDBLOCK and other local errors are returned unchanged. A
  * raw seqpacket EOF (0, also an unexpected zero-length record) is mapped to
@@ -1190,9 +1298,10 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
 static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
                               unsigned char *frame, size_t frame_cap,
                               int flags, struct pxy_udp_datagram *out) {
-  struct sockaddr_in peer;
+  struct sockaddr_in peer = {0};
   int peer_synthetic = 0;
   int connected = 0;
+  int kernel_filter = 0;
   if (!frame || frame_cap < UDP_FRAME_HEADER_SIZE || !out) {
     errno = EINVAL;
     return -1;
@@ -1203,6 +1312,7 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
     if (connected) {
       peer = obj->peer;
       peer_synthetic = obj->peer_synthetic;
+      kernel_filter = obj->kernel_filter;
     }
     pthread_mutex_unlock(&obj->lock);
   }
@@ -1236,7 +1346,7 @@ static int pxy_udp_recv_frame(int fd, struct pxy_socket *obj,
       memcpy(&source.sin_port, frame + 2, sizeof(source.sin_port));
       memcpy(&source.sin_addr.s_addr, frame + 4,
              sizeof(source.sin_addr.s_addr));
-      if (connected &&
+      if (connected && !kernel_filter &&
           (source.sin_port != peer.sin_port ||
            (!peer_synthetic &&
             source.sin_addr.s_addr != peer.sin_addr.s_addr)))
@@ -2480,29 +2590,165 @@ static void pxy_udp_autobind_discard(int reservation) {
   errno = saved;
 }
 
+/* Connected-peer admission filtering on the Unix SOCK_SEQPACKET endpoint
+ * (Stage 2.7/readiness). A classic BPF socket filter runs when the broker frame
+ * is enqueued, so non-matching datagrams never enter the queue and never signal
+ * POLLIN/select/epoll readiness. Frames already queued before attach or filter
+ * replacement stay queued and keep their captured source. Match the 8-byte
+ * frame header exactly like the shim: valid length, zero flags/reserved, peer
+ * port (numeric big-endian), and for literal peers the IPv4 address
+ * (network-order bytes as a big-endian u32); synthetic-DNS peers match the port
+ * only. The filter is installed/replaced by connect(IPv4) and detached by
+ * connect(AF_UNSPEC). */
+static int pxy_udp_install_kernel_filter(int fd,
+                                         const struct sockaddr_in *peer,
+                                         int peer_synthetic,
+                                         const struct sockaddr_in *shared_peer,
+                                         int shared_synthetic) {
+  struct sock_filter insns[20];
+  struct sock_fprog prog;
+  const struct sockaddr_in *peers[2] = {peer, shared_peer};
+  int synthetic[2] = {peer_synthetic, shared_synthetic};
+  unsigned int peers_count = shared_peer ? 2 : 1;
+  unsigned int peer_start[2], accept_jumps[4], fail_jumps[2][2];
+  unsigned int accept_count = 0, fail_count[2] = {0, 0};
+  unsigned int n = 0, accept, drop, p, i;
+  if (!real_setsockopt) {
+    errno = ENOSYS;
+    return -1;
+  }
+  insns[n++] =
+      (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0);
+  insns[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
+                                             UDP_FRAME_HEADER_SIZE, 0, 0);
+  insns[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K,
+                                             UDP_MAX_FRAME, 0, 0);
+  insns[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0);
+  insns[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0,
+                                             0);
+  insns[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 1);
+  insns[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0,
+                                             0);
+  for (p = 0; p < peers_count; p++) {
+    uint32_t port = (uint32_t)ntohs(peers[p]->sin_port);
+    peer_start[p] = n;
+    insns[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 2);
+    if (synthetic[p]) {
+      accept_jumps[accept_count++] = n;
+      fail_jumps[p][fail_count[p]++] = n;
+      insns[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                                                port, 0, 0);
+    } else {
+      fail_jumps[p][fail_count[p]++] = n;
+      insns[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                                                port, 0, 0);
+      insns[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 4);
+      accept_jumps[accept_count++] = n;
+      fail_jumps[p][fail_count[p]++] = n;
+      insns[n++] = (struct sock_filter)BPF_JUMP(
+          BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ntohl(peers[p]->sin_addr.s_addr),
+          0, 0);
+    }
+  }
+  accept = n;
+  insns[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0xffffffffu);
+  drop = n;
+  insns[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0);
+  /* Header checks: valid length/zero flags/zero reserved continue, else drop. */
+  insns[1].jf = (uint8_t)(drop - 2);
+  insns[2].jt = (uint8_t)(drop - 3);
+  insns[4].jf = (uint8_t)(drop - 5);
+  insns[6].jf = (uint8_t)(drop - 7);
+  for (p = 0; p < peers_count; p++) {
+    unsigned int fail_target = p + 1 < peers_count ? peer_start[p + 1] : drop;
+    for (i = 0; i < fail_count[p]; i++) {
+      unsigned int idx = fail_jumps[p][i];
+      insns[idx].jt = 0;
+      insns[idx].jf = (uint8_t)(fail_target - (idx + 1));
+    }
+  }
+  for (i = 0; i < accept_count; i++) {
+    unsigned int idx = accept_jumps[i];
+    insns[idx].jt = (uint8_t)(accept - (idx + 1));
+  }
+  prog.len = (unsigned short)n;
+  prog.filter = insns;
+  if (real_setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog,
+                      (socklen_t)sizeof(prog)) < 0)
+    return -1;
+  return 0;
+}
+
+static int pxy_udp_detach_kernel_filter(int fd) {
+  int dummy = 0;
+  if (!real_setsockopt) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_setsockopt(fd, SOL_SOCKET, SO_DETACH_FILTER, &dummy,
+                         (socklen_t)sizeof(dummy));
+}
+
 /* Stage 2.7 synthetic-DNS connected filter. The launcher passes dns.proxy and
- * remote_subnet through internal environment selectors so the shim can mark a
- * connected synthetic-DNS peer at connect() time, never per packet. Missing or
- * invalid selectors keep the exact IPv4+port filter. */
-static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
+ * remote_subnet through internal environment selectors once for the target
+ * process (before exec), so the shim snapshots and parses both when the shared
+ * library loads rather than on every connect(). Applications may clear or
+ * unset their environment before connecting, so re-reading getenv() later
+ * would lose the classification. Missing or invalid selectors keep the exact
+ * IPv4+port filter. The parsed state is a single atomic int: -2 until the
+ * constructor (or lazy fallback) runs, -1 when disabled/invalid, otherwise the
+ * enabled synthetic /8 prefix (0..255). Storing one value keeps reads lock-free,
+ * thread-safe and fork-safe. */
+#define PXY_SYNTHETIC_DNS_UNINITIALIZED (-2)
+static _Atomic int pxy_synthetic_dns_state =
+    ATOMIC_VAR_INIT(PXY_SYNTHETIC_DNS_UNINITIALIZED);
+
+static int pxy_udp_parse_synthetic_dns(void) {
   const char *proxy = getenv("PXY_INTERNAL_PROXY_DNS");
   const char *subnet = getenv("PXY_INTERNAL_REMOTE_SUBNET");
   unsigned int value = 224;
   if (!proxy || proxy[0] != '1' || proxy[1] != '\0')
-    return 0;
+    return -1;
   if (subnet && subnet[0] != '\0') {
     unsigned int n = 0;
     int digits = 0;
     for (const char *p = subnet; *p; p++) {
       if (*p < '0' || *p > '9' || ++digits > 3)
-        return 0;
+        return -1;
       n = n * 10u + (unsigned int)(*p - '0');
     }
     if (n > 255)
-      return 0;
+      return -1;
     value = n;
   }
-  return (ntohl(peer->sin_addr.s_addr) >> 24) == value;
+  return (int)value;
+}
+
+/* Refresh the snapshot from the internal environment selectors. The library
+ * constructor calls this at load; the internal C frame tests call it directly
+ * after changing the environment. */
+static void pxy_udp_synthetic_dns_refresh(void) {
+  atomic_store_explicit(&pxy_synthetic_dns_state,
+                        pxy_udp_parse_synthetic_dns(), memory_order_release);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor)) static void pxy_udp_synthetic_dns_init(void) {
+  pxy_udp_synthetic_dns_refresh();
+}
+#endif
+
+static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
+  int state =
+      atomic_load_explicit(&pxy_synthetic_dns_state, memory_order_acquire);
+  if (state == PXY_SYNTHETIC_DNS_UNINITIALIZED) {
+    /* Fallback when no constructor ran (e.g. unusual loader environments). */
+    pxy_udp_synthetic_dns_refresh();
+    state = atomic_load_explicit(&pxy_synthetic_dns_state, memory_order_acquire);
+  }
+  if (state < 0)
+    return 0;
+  return (ntohl(peer->sin_addr.s_addr) >> 24) == (unsigned int)state;
 }
 
 /* Local connect() state transition for an early-activated covered UDP socket
@@ -2511,17 +2757,22 @@ static int pxy_udp_peer_is_synthetic_dns(const struct sockaddr_in *peer) {
  * arguments and atomically commits the default peer in shim state; it never
  * sends a broker RPC and does not promise synchronous proxy/config validation.
  * Outgoing frames always carry their destination explicitly. AF_UNSPEC clears
- * the peer/filter and never touches the association or queued datagrams. All
- * failures leave the previous logical state and peer unchanged. The first
- * successful IPv4 connect also records the automatic 0.0.0.0:ephemeral bind
- * (2.5); its failure fails the connect with the bind error and commits no
- * peer (2.4/2.5 rollback). */
-static int pxy_udp_connect(struct pxy_socket *obj,
+ * the peer/filter (detaching the kernel connected-peer BPF) and never touches
+ * the association or queued datagrams. All failures, including a failed
+ * setsockopt attach/detach or bind reservation, leave the previous logical
+ * state, peer and kernel filter unchanged. The first successful IPv4 connect
+ * also records the automatic 0.0.0.0:ephemeral bind (2.5); its failure fails
+ * the connect with the bind error and commits no peer (2.4/2.5 rollback). */
+static int pxy_udp_connect(struct pxy_socket *obj, int fd,
                            const struct sockaddr *addr, socklen_t len) {
   struct sockaddr_in peer;
+  struct sockaddr_in shared_peer = {0};
   struct sockaddr_in autobind_name;
   int autobind_fd = -1;
   int peer_synthetic;
+  int shared_synthetic = 0;
+  int has_shared = 0;
+  int saved;
   if (!addr) {
     errno = EFAULT;
     return -1;
@@ -2532,14 +2783,25 @@ static int pxy_udp_connect(struct pxy_socket *obj,
     return -1;
   }
   if (addr->sa_family == AF_UNSPEC) {
+    saved = errno;
     pthread_mutex_lock(&obj->lock);
+    if (obj->kernel_filter) {
+      if (pxy_udp_detach_kernel_filter(fd) < 0) {
+        saved = errno;
+        pthread_mutex_unlock(&obj->lock);
+        errno = saved;
+        return -1;
+      }
+    }
     if (obj->state == PXY_SOCKET_CONNECTED) {
       obj->state = PXY_SOCKET_DISCONNECTED;
       obj->connected = 0;
       memset(&obj->peer, 0, sizeof(obj->peer));
     }
     obj->peer_synthetic = 0;
+    obj->kernel_filter = 0;
     pthread_mutex_unlock(&obj->lock);
+    errno = saved;
     return 0;
   }
   if (addr->sa_family != AF_INET) {
@@ -2555,6 +2817,20 @@ static int pxy_udp_connect(struct pxy_socket *obj,
     errno = EINVAL;
     return -1;
   }
+  /* Like the send path, connecting to a broadcast destination requires the
+   * shadow SO_BROADCAST option; Linux connect() returns EACCES without it.
+   * Validate before the automatic bind and kernel-filter attach so a failure
+   * leaves state, peer, filter and reservation untouched. */
+  if (pxy_udp_destination_is_broadcast(&peer)) {
+    int broadcast;
+    pthread_mutex_lock(&obj->lock);
+    broadcast = obj->options.broadcast;
+    pthread_mutex_unlock(&obj->lock);
+    if (!broadcast) {
+      errno = EACCES;
+      return -1;
+    }
+  }
   peer_synthetic = pxy_udp_peer_is_synthetic_dns(&peer);
   /* 2.5: the first successful IPv4 connect automatically binds 0.0.0.0:0 on
    * the hidden reservation socket when no bind is recorded. The reservation
@@ -2565,10 +2841,25 @@ static int pxy_udp_connect(struct pxy_socket *obj,
   if (pxy_udp_autobind_begin(obj, &autobind_fd, &autobind_name) < 0)
     return -1;
   pthread_mutex_lock(&obj->lock);
+  has_shared = obj->has_shared_peer;
+  if (has_shared) {
+    shared_peer = obj->shared_peer;
+    shared_synthetic = obj->shared_synthetic;
+  }
+  if (pxy_udp_install_kernel_filter(
+          fd, &peer, peer_synthetic, has_shared ? &shared_peer : NULL,
+          shared_synthetic) < 0) {
+    saved = errno;
+    pthread_mutex_unlock(&obj->lock);
+    pxy_udp_autobind_discard(autobind_fd);
+    errno = saved;
+    return -1;
+  }
   obj->peer = peer;
   obj->peer_synthetic = peer_synthetic;
   obj->state = PXY_SOCKET_CONNECTED;
   obj->connected = 1;
+  obj->kernel_filter = 1;
   pthread_mutex_unlock(&obj->lock);
   if (autobind_fd >= 0)
     pxy_udp_autobind_commit(obj, autobind_fd, &autobind_name);
@@ -2588,7 +2879,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
     if (pinned < 0)
       return -1;
     if (pinned > 0) {
-      int udp_result = pxy_udp_connect(ref.obj, addr, len);
+      int udp_result = pxy_udp_connect(ref.obj, fd, addr, len);
       int udp_saved = errno;
       pxy_fd_ref_unpin(&ref);
       errno = udp_saved;

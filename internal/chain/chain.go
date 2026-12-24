@@ -136,10 +136,26 @@ func readSOCKS5Address(conn net.Conn, atyp byte) (string, int, error) {
 	return host, int(binary.BigEndian.Uint16(b)), nil
 }
 
+// targetError marks a Tunnel failure attributable to the CONNECT target (the
+// next proxy hop or the final destination) rather than to a handshake or
+// authentication failure of the current proxy. Dial uses this distinction to
+// drop only the hop responsible for the failure.
+type targetError struct{ err error }
+
+func (e *targetError) Error() string { return e.err.Error() }
+func (e *targetError) Unwrap() error { return e.err }
+
+func targetFailure(err error) error { return &targetError{err: err} }
+
+func isTargetFailure(err error) bool {
+	var te *targetError
+	return errors.As(err, &te)
+}
+
 // Tunnel performs exactly one handshake without reading any payload bytes.
 func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.Duration) error {
 	if len(host) == 0 || len(host) > 255 || strings.ContainsAny(host, "\x00\r\n") {
-		return fmt.Errorf("invalid destination hostname")
+		return targetFailure(fmt.Errorf("invalid destination hostname"))
 	}
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return err
@@ -166,8 +182,16 @@ func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.D
 			header = append(header, b[0])
 			if strings.HasSuffix(string(header), "\r\n\r\n") {
 				status := strings.Fields(strings.SplitN(string(header), "\r\n", 2)[0])
-				if len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/1.") || status[1] != "200" {
+				if len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/1.") {
 					return fmt.Errorf("HTTP CONNECT denied")
+				}
+				if status[1] != "200" {
+					// 407 is an authentication failure of this proxy; other
+					// non-200 statuses are failures to reach the target.
+					if status[1] == "407" {
+						return fmt.Errorf("HTTP CONNECT denied")
+					}
+					return targetFailure(fmt.Errorf("HTTP CONNECT denied"))
 				}
 				return nil
 			}
@@ -192,8 +216,11 @@ func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.D
 		if err != nil {
 			return err
 		}
-		if reply[0] != 0 || reply[1] != 90 {
+		if reply[0] != 0 {
 			return fmt.Errorf("SOCKS4 CONNECT denied")
+		}
+		if reply[1] != 90 {
+			return targetFailure(fmt.Errorf("SOCKS4 CONNECT denied"))
 		}
 		return nil
 	case "socks5":
@@ -207,8 +234,11 @@ func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.D
 		if err != nil {
 			return err
 		}
-		if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
+		if reply[0] != 5 || reply[2] != 0 {
 			return fmt.Errorf("SOCKS5 CONNECT denied")
+		}
+		if reply[1] != 0 {
+			return targetFailure(fmt.Errorf("SOCKS5 CONNECT denied"))
 		}
 		_, _, err = readSOCKS5Address(conn, reply[3])
 		return err
@@ -433,26 +463,41 @@ func attempt(ctx context.Context, c config.Config, path []config.Proxy, host str
 		return nil, 0, err
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			stop()
+			conn.Close()
+		}
+	}()
 	for i, p := range path {
 		nextHost, nextPort := host, port
-		failed := -1
-		if i+1 < len(path) {
+		last := i+1 == len(path)
+		if !last {
 			nextHost, nextPort = path[i+1].Host, path[i+1].Port
-			failed = i + 1
 		}
 		if err := Tunnel(conn, p, nextHost, nextPort, c.ReadTimeout); err != nil {
-			conn.Close()
+			// A target failure is attributable to the next hop, or to the
+			// final destination for the last hop. Any other failure belongs to
+			// the current proxy's own handshake or connection.
+			failed := i
+			if isTargetFailure(err) {
+				if last {
+					failed = -1
+				} else {
+					failed = i + 1
+				}
+			}
 			return nil, failed, fmt.Errorf("%s: %w", p.Address(), err)
 		}
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		conn.Close()
 		return nil, -1, err
 	}
+	stop()
 	if err := ctx.Err(); err != nil {
-		conn.Close()
 		return nil, -1, err
 	}
+	handedOff = true
 	return conn, -1, nil
 }

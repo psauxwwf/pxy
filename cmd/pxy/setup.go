@@ -54,6 +54,13 @@ func setupWithVersion(prefix, libDir string, host shim.Version, stdout io.Writer
 	configPath := filepath.Join(etcDir, config.Filename)
 	if err := config.WriteDefault(configPath); err != nil {
 		if errors.Is(err, os.ErrExist) {
+			info, statErr := os.Stat(configPath)
+			if statErr != nil {
+				return fmt.Errorf("inspect existing configuration %q: %w", configPath, statErr)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("configuration path %q exists but is not a regular file", configPath)
+			}
 			if _, err := fmt.Fprintln(stdout, "Kept existing configuration", configPath); err != nil {
 				return err
 			}

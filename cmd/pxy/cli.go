@@ -57,6 +57,9 @@ func rootCmd() *cobra.Command {
 		DisableFlagsInUseLine: true,
 		CompletionOptions:     cobra.CompletionOptions{DisableDefaultCmd: true},
 		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("file") && opts.file == "" {
+				return fmt.Errorf("--file requires a non-empty path")
+			}
 			if cmd.Flags().Changed("write-config") {
 				if opts.writeConfig == "" {
 					return fmt.Errorf("--write-config requires a non-empty path")

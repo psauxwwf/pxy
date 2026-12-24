@@ -216,7 +216,7 @@ func launch(c config.Config, args []string, debug bool) error {
 		// strace -D becomes a separate grandchild tracer, while this process
 		// becomes the target. In particular the tracer must not become the
 		// existing broker's parent and wait on its own lifetime pipe.
-		traceArgs, traceEnv := trace.Command(program, args[1:], os.Environ())
+		traceArgs, traceEnv := trace.Command(program, args, os.Environ())
 		err = syscall.Exec(trace.Tracer, traceArgs, traceEnv)
 	} else {
 		err = syscall.Exec(program, args, os.Environ())
@@ -238,6 +238,8 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	// Consume internal selectors before any mode can spawn or exec children.
 	os.Unsetenv(internalBrokerEnv)
 	os.Unsetenv(internalCompletionEnv)
+	os.Unsetenv(internalProxyDNSEnv)
+	os.Unsetenv(internalRemoteSubnetEnv)
 	if socket != "" && completion != "" {
 		return errors.New("internal broker and completion modes cannot be combined")
 	}

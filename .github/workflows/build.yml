@@ -21,4 +21,5 @@ jobs:
       - name: Install binutils
         run: sudo apt-get update && sudo apt-get install -y binutils
       - run: task test
+      - run: task e2e-local
       - run: task package

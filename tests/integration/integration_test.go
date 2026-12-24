@@ -2155,6 +2155,65 @@ func TestUDPProxyDNSConnectedHostname(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+func TestUDPProxyDNSConnectedNonDefaultSubnet(t *testing.T) {
+	// A nonzero dns.remote_subnet reaches both the broker's synthetic resolver
+	// and the shim's load-time selector snapshot. The client asserts the
+	// expected synthetic prefix from PXY_TEST_SYNTHETIC_PREFIX while the
+	// default remains 224.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "127.0.0.1:"+echo.port, "", "", false)
+	conf := "dns: {proxy: true, remote_subnet: 225}\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-connected-hostname", "echo.invalid", echo.port,
+		"PXY_TEST_SYNTHETIC_PREFIX=225."); err != nil {
+		t.Fatalf("UDP connected hostname non-default subnet client: %v\n%s", err, out)
+	}
+	want := []string{"connected-send", "connected-write", "connected-source"}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	requests := p.waitSocks5Requests(t, 1)
+	if len(requests) != 1 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 1 association", len(requests))
+	}
+	if req := requests[0]; req.cmd != 3 || req.method != 0 || req.offered {
+		t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+	} else if _, port, err := net.SplitHostPort(req.dest); err != nil || port == "0" {
+		t.Fatalf("UDP ASSOCIATE request recorded destination %q, want a nonzero advertised client port", req.dest)
+	}
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	hostname := net.JoinHostPort("echo.invalid", echo.port)
+	outbound, inbound := relayedToward(datagrams, hostname)
+	if len(outbound) != len(want) || len(inbound) != 0 {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward %q, want %d and 0",
+			len(outbound), len(inbound), hostname, len(want))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+	}
+	domain := net.JoinHostPort("127.0.0.1", echo.port)
+	_, reply := relayedToward(datagrams, domain)
+	if len(reply) != len(want) {
+		t.Fatalf("relay recorded %d datagrams from the echo at %q, want %d", len(reply), domain, len(want))
+	}
+	for i, rec := range reply {
+		if rec.outbound || string(rec.payload) != want[i] {
+			t.Fatalf("relay returned reply %d = %q (outbound=%v), want %q", i, rec.payload, rec.outbound, want[i])
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
 func TestUDPProxyDNSDisabledRealIPv4Relay(t *testing.T) {
 	// Stage 16.2: dns.proxy: false never claims remote DNS. The client's
 	// getaddrinfo is answered Direct by the broker and falls through to the
@@ -2425,6 +2484,78 @@ func TestUDPDNATNonMatchKeepsOriginalDestination(t *testing.T) {
 	if got := rewritten.records(); len(got) != 0 {
 		t.Fatalf("DNAT rewrite target recorded %v after exit, want nothing", got)
 	}
+}
+
+// TestUDPDNATConnectedDirect proves a connected UDP socket whose committed
+// peer is the pre-DNAT address still receives replies through the C BPF
+// connected-peer filter: the broker rewrites the outgoing datagram to the
+// localnet echo on 127.0.0.2 and reverse-DNATs the reply source back to
+// 203.0.113.7:443 so the literal peer filter admits it. The direct route never
+// touches the mock proxy, which observes no association, relay or datagram.
+func TestUDPDNATConnectedDirect(t *testing.T) {
+	echo := localUDPEchoOn(t, "127.0.0.2")
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := fmt.Sprintf("dnat: [{from: '203.0.113.7:443', to: '127.0.0.2:%s'}]\n"+
+		"localnet: [{network: 127.0.0.2/32}]\nproxies:\n%s", echo.port, proxyLine("socks5", p, ""))
+	if out, err := invoke(t, conf, "udp-connected", "203.0.113.7", "443"); err != nil {
+		t.Fatalf("UDP DNAT connected direct client: %v\n%s", err, out)
+	}
+	want := []string{"relay-send", "relay-write"}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none for a direct rewritten destination", len(requests))
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d datagrams, want none for a direct rewritten destination", len(datagrams))
+	}
+	p.waitRelays(t, 0)
+}
+
+// TestUDPDNATConnectedProxied proves the same connected-peer BPF path through
+// the relay: the committed peer is the pre-DNAT 203.0.113.7:443 while the
+// relay forwards to the rewritten 127.0.0.1 echo, and reverse DNAT restores the
+// original source so the literal connected-peer filter admits every reply.
+// The mock sees one UDP ASSOCIATE whose relay carries both directions toward
+// the rewritten destination and closes after the client exits.
+func TestUDPDNATConnectedProxied(t *testing.T) {
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := fmt.Sprintf("dnat: [{from: '203.0.113.7:443', to: '127.0.0.1:%s'}]\nproxies:\n%s",
+		echo.port, proxyLine("socks5", p, ""))
+	if out, err := invoke(t, conf, "udp-connected", "203.0.113.7", "443"); err != nil {
+		t.Fatalf("UDP DNAT connected proxied client: %v\n%s", err, out)
+	}
+	want := []string{"relay-send", "relay-write"}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	assertUDPAssociateRequests(t, p, 1)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	if len(datagrams) != 2*len(want) {
+		t.Fatalf("relay recorded %d datagrams, want exactly %d", len(datagrams), 2*len(want))
+	}
+	relayedRound(t, datagrams, net.JoinHostPort("127.0.0.1", echo.port), want)
+	p.waitRelays(t, 0)
 }
 
 func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {

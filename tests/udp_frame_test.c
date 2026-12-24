@@ -5440,11 +5440,12 @@ static void exec_child_uncovered(int fd) {
   size_t frame_len = 0;
   struct sockaddr_in dest;
   const unsigned char payload[4] = {'h', 'd', 'r', '!'};
-  make_addr(&dest, "198.51.100.7", 1234);
+  make_addr(&dest, "192.0.2.7", 7001);
   CHECK_CHILD(pxy_udp_build_frame(frame, sizeof(frame),
                                   (const struct sockaddr *)&dest, sizeof(dest),
                                   payload, sizeof(payload),
                                   &frame_len) == 0);
+  frame[0] = 0; /* broker -> app frame: flags/reserved are zero */
   unsigned char buf[UDP_FRAME_HEADER_SIZE + 4];
   ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
   CHECK_CHILD(n == (ssize_t)frame_len);
@@ -5472,15 +5473,15 @@ static void test_exec_keeps_uncovered_fd(void) {
   make_addr(&peer, "192.0.2.7", 7001);
   CHECK(connect(sv[1], (struct sockaddr *)&peer, sizeof(peer)) == 0);
 
-  /* Queue one broker-format frame for the endpoint before the exec. */
+  /* Queue one broker-format frame from the committed peer before the exec. */
   unsigned char frame[UDP_FRAME_HEADER_SIZE + 4];
   size_t frame_len = 0;
-  struct sockaddr_in dest;
+  struct sockaddr_in dest = peer;
   const unsigned char payload[4] = {'h', 'd', 'r', '!'};
-  make_addr(&dest, "198.51.100.7", 1234);
   CHECK(pxy_udp_build_frame(frame, sizeof(frame),
                             (const struct sockaddr *)&dest, sizeof(dest),
                             payload, sizeof(payload), &frame_len) == 0);
+  frame[0] = 0; /* broker -> app frame: flags/reserved are zero */
   CHECK(real_send(sv[0], frame, frame_len, MSG_DONTWAIT) ==
         (ssize_t)frame_len);
 
@@ -6048,6 +6049,70 @@ static void test_autobind_on_send_and_rollback(void) {
   CHECK(count_objects() == objects_base);
 }
 
+/* Directed-broadcast detection: the pure interface helper recognizes /25 and
+ * /30 broadcasts (not just addresses ending in .255), skips /31 and /32 where
+ * there is no broadcast, and rejects unicast addresses that merely end in .255.
+ * The public detector keeps limited broadcast unconditional, preserves errno,
+ * and its getifaddrs branch matches an actual local interface broadcast. */
+static void test_broadcast_detection(void) {
+  struct sockaddr_in sin;
+  struct ifaddrs *ifs, *ifa;
+  const uint32_t addr25 = inet_addr("192.168.1.1");
+  const uint32_t mask25 = inet_addr("255.255.255.128");
+  const uint32_t mask30 = inet_addr("255.255.255.252");
+  const uint32_t mask31 = inet_addr("255.255.255.254");
+  const uint32_t mask32 = inet_addr("255.255.255.255");
+
+  CHECK(pxy_udp_ipv4_is_directed_broadcast(addr25, mask25,
+                                           inet_addr("192.168.1.127")));
+  CHECK(!pxy_udp_ipv4_is_directed_broadcast(addr25, mask25,
+                                            inet_addr("192.168.1.128")));
+  CHECK(!pxy_udp_ipv4_is_directed_broadcast(addr25, mask25,
+                                            inet_addr("192.168.1.255")));
+  CHECK(pxy_udp_ipv4_is_directed_broadcast(
+      inet_addr("10.0.0.1"), mask30, inet_addr("10.0.0.3")));
+  CHECK(!pxy_udp_ipv4_is_directed_broadcast(
+      inet_addr("10.0.0.0"), mask31, inet_addr("10.0.0.1")));
+  CHECK(!pxy_udp_ipv4_is_directed_broadcast(
+      inet_addr("10.0.0.1"), mask31, inet_addr("10.0.0.1")));
+  CHECK(!pxy_udp_ipv4_is_directed_broadcast(
+      inet_addr("10.0.0.1"), mask32, inet_addr("10.0.0.1")));
+
+  make_addr(&sin, "255.255.255.255", 1234);
+  errno = ENOENT;
+  CHECK(pxy_udp_destination_is_broadcast(&sin));
+  CHECK(errno == ENOENT);
+  make_addr(&sin, "192.0.2.44", 1234);
+  CHECK(!pxy_udp_destination_is_broadcast(&sin));
+
+  /* Dynamic interface discovery avoids hard-coding a host interface while
+   * still exercising the real getifaddrs directed-broadcast branch. */
+  CHECK(getifaddrs(&ifs) == 0);
+  for (ifa = ifs; ifa; ifa = ifa->ifa_next) {
+    const struct sockaddr_in *ifaddr, *ifmask;
+    uint32_t hostmask, bcast;
+    if (!ifa->ifa_addr || !ifa->ifa_netmask ||
+        ifa->ifa_addr->sa_family != AF_INET ||
+        ifa->ifa_netmask->sa_family != AF_INET)
+      continue;
+    ifaddr = (const struct sockaddr_in *)ifa->ifa_addr;
+    ifmask = (const struct sockaddr_in *)ifa->ifa_netmask;
+    hostmask = ~ifmask->sin_addr.s_addr;
+    if ((hostmask & (hostmask - 1u)) == 0)
+      continue;
+    bcast = ifaddr->sin_addr.s_addr | hostmask;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(1234);
+    sin.sin_addr.s_addr = bcast;
+    errno = ENOENT;
+    CHECK(pxy_udp_destination_is_broadcast(&sin));
+    CHECK(errno == ENOENT);
+    break;
+  }
+  freeifaddrs(ifs);
+}
+
 /* SO_BROADCAST is required on the covered send path (2.8/16.3): a broadcast
  * destination without the shadow option fails EACCES before auto-bind or
  * queueing, flags and argument validation still precede it, and with the
@@ -6128,6 +6193,89 @@ static void test_broadcast_send_requires_sockopt(void) {
   CHECK(count_objects() == objects_base);
 }
 
+/* connecting to a broadcast destination requires the shadow SO_BROADCAST
+ * option just like sending (Linux connect returns EACCES without it). The
+ * failure precedes auto-bind and filter commit, leaves state/peer/filter and
+ * reservation untouched, and a failed reconnect keeps the previous peer and
+ * kernel filter authoritative; setting the option lets connect succeed. */
+static void test_broadcast_connect_requires_sockopt(void) {
+  struct sockaddr_in bcast, unicast, got;
+  int sv[2], on = 1, off = 0;
+  struct pxy_socket *obj;
+  struct pollfd pfd;
+  unsigned char frame[64], buf[32];
+  size_t flen;
+  socklen_t len;
+  int slots_base = count_covered_slots();
+  size_t objects_base = count_objects();
+
+  make_addr(&bcast, "255.255.255.255", 4040);
+  make_addr(&unicast, "192.0.2.44", 4040);
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+
+  /* Unset SO_BROADCAST: EACCES before auto-bind, kernel filter or peer commit. */
+  errno = 0;
+  CHECK(connect(sv[1], (struct sockaddr *)&bcast, sizeof(bcast)) == -1);
+  CHECK(errno == EACCES);
+  CHECK(obj->state == PXY_SOCKET_CREATED && obj->connected == 0 &&
+        obj->kernel_filter == 0 && obj->reservation_fd == -1 &&
+        obj->reservation_bound == 0 && obj->shadow_local.sin_port == 0);
+  CHECK(obj->peer.sin_port == 0 && obj->peer.sin_addr.s_addr == 0);
+  len = sizeof(got);
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == -1 &&
+        errno == ENOTCONN);
+  expect_endpoint_empty(sv[0]);
+
+  /* With SO_BROADCAST set, connect succeeds and commits the broadcast peer,
+   * kernel filter and automatic bind without queueing a frame. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &on, sizeof(on)) == 0);
+  CHECK(connect(sv[1], (struct sockaddr *)&bcast, sizeof(bcast)) == 0);
+  CHECK(obj->state == PXY_SOCKET_CONNECTED && obj->connected == 1 &&
+        obj->kernel_filter == 1 && obj->reservation_fd >= 0 &&
+        obj->reservation_bound == 1);
+  CHECK(memcmp(&obj->peer, &bcast, sizeof(bcast)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0);
+  CHECK(len == sizeof(got) && memcmp(&got, &bcast, sizeof(got)) == 0);
+  expect_endpoint_empty(sv[0]);
+
+  /* Clear SO_BROADCAST: ordinary connect still works, then a broadcast
+   * reconnect fails EACCES and preserves the old unicast peer/filter. */
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_BROADCAST, &off, sizeof(off)) == 0);
+  CHECK(connect(sv[1], (struct sockaddr *)&unicast, sizeof(unicast)) == 0);
+  CHECK(obj->connected == 1 && obj->kernel_filter == 1 &&
+        memcmp(&obj->peer, &unicast, sizeof(unicast)) == 0);
+  int res_fd = obj->reservation_fd;
+  uint16_t res_port = obj->shadow_local.sin_port;
+  errno = 0;
+  CHECK(connect(sv[1], (struct sockaddr *)&bcast, sizeof(bcast)) == -1);
+  CHECK(errno == EACCES);
+  CHECK(obj->state == PXY_SOCKET_CONNECTED && obj->connected == 1 &&
+        obj->kernel_filter == 1 && obj->reservation_fd == res_fd &&
+        obj->shadow_local.sin_port == res_port &&
+        memcmp(&obj->peer, &unicast, sizeof(unicast)) == 0);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0 &&
+        memcmp(&got, &unicast, sizeof(got)) == 0);
+  flen = make_response_frame(frame, &bcast, "drop", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.fd = sv[1];
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+  flen = make_response_frame(frame, &unicast, "keep", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 4 &&
+        memcmp(buf, "keep", 4) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(count_covered_slots() == slots_base);
+  CHECK(count_objects() == objects_base);
+}
+
 /* Closing the last reference closes the reservation socket and releases the
  * reserved port: while A holds it, B is refused with EADDRINUSE; after A is
  * closed, C binds the same exact address/port. */
@@ -6164,11 +6312,11 @@ static void test_bind_teardown_releases_port(void) {
   CHECK(close(sv_c[0]) == 0);
 }
 
-/* Stage 2.7 synthetic-DNS connected filter: connect() snapshots the launcher's
- * internal ProxyDNS/subnet selectors and marks a peer inside the synthetic
- * subnet. A proxied reply whose IPv4 differs is accepted when the port matches,
- * a different port is still filtered, and literal peers keep exact IP+port
- * matching across AF_UNSPEC and reconnect. */
+/* Stage 2.7 synthetic-DNS connected filter: the library-load snapshot of the
+ * launcher's internal ProxyDNS/subnet selectors marks a peer inside the
+ * synthetic subnet. A proxied reply whose IPv4 differs is accepted when the
+ * port matches, a different port is still filtered, and literal peers keep
+ * exact IP+port matching across AF_UNSPEC and reconnect. */
 static void test_synthetic_dns_connected_filter(void) {
   int sv[2];
   struct sockaddr_in synth, real, wrong_port, literal, wrong_ip, got, src;
@@ -6181,6 +6329,7 @@ static void test_synthetic_dns_connected_filter(void) {
 
   CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
   CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  pxy_udp_synthetic_dns_refresh();
   CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
   obj = install_covered_endpoint(sv[1]);
   make_addr(&synth, "224.1.2.3", 4000);
@@ -6239,13 +6388,465 @@ static void test_synthetic_dns_connected_filter(void) {
 
   /* With ProxyDNS disabled the synthetic-subnet peer is filtered literally. */
   CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "0", 1) == 0);
+  pxy_udp_synthetic_dns_refresh();
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 0);
+
+  /* Unsetting both selectors disables synthetic matching too. */
+  CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
+  CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
+  pxy_udp_synthetic_dns_refresh();
   CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
   CHECK(obj->peer_synthetic == 0);
 
   CHECK(close(sv[1]) == 0);
   CHECK(real_close(sv[0]) == 0);
+}
+
+/* The library-load snapshot must survive the application removing or clearing
+ * its environment before connect(): set the selectors, refresh, unset/clear
+ * them, then connect to a synthetic peer and accept a port-only reply. */
+static void test_synthetic_dns_snapshot_survives_unset(void) {
+  int sv[2];
+  struct sockaddr_in synth, real;
+  struct pxy_socket *obj;
+  unsigned char frame[64], buf[32];
+  size_t flen;
+
+  CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  pxy_udp_synthetic_dns_refresh();
   CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
   CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
+  CHECK(clearenv() == 0);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&synth, "224.4.5.6", 4100);
+  make_addr(&real, "127.0.0.1", 4100);
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 1);
+
+  flen = make_response_frame(frame, &real, "snap", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 4);
+  CHECK(memcmp(buf, "snap", 4) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  pxy_udp_synthetic_dns_refresh();
+}
+
+/* A nonzero remote_subnet selector is honored: a 225/8 peer is synthetic and
+ * accepts a port-only reply, while a 224/8 peer stays a literal peer. */
+static void test_synthetic_dns_nondefault_subnet(void) {
+  int sv[2];
+  struct sockaddr_in synth, other_subnet, real;
+  struct pxy_socket *obj;
+  unsigned char frame[64], buf[32];
+  size_t flen;
+
+  CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "225", 1) == 0);
+  pxy_udp_synthetic_dns_refresh();
+  CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
+  CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&synth, "225.1.2.3", 4200);
+  make_addr(&other_subnet, "224.1.2.3", 4200);
+  make_addr(&real, "127.0.0.1", 4200);
+
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 1);
+  flen = make_response_frame(frame, &real, "225", 3, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 3);
+  CHECK(memcmp(buf, "225", 3) == 0);
+
+  CHECK(connect(sv[1], (struct sockaddr *)&other_subnet,
+                sizeof(other_subnet)) == 0);
+  CHECK(obj->peer_synthetic == 0);
+  flen = make_response_frame(frame, &real, "drop-wrong-ip", 13, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &other_subnet, "exact", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 5);
+  CHECK(memcmp(buf, "exact", 5) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  pxy_udp_synthetic_dns_refresh();
+}
+
+/* Kernel connected-peer BPF admission filtering: non-matching datagrams never
+ * enter the endpoint queue (no poll/select readiness, immediate EAGAIN),
+ * short/malformed frames are rejected at admission, and frames already queued
+ * before connect/reconnect/AF_UNSPEC remain deliverable with their captured
+ * source. */
+static void test_kernel_connected_filter_admission_and_queue(void) {
+  int sv[2];
+  struct sockaddr_in a, b, wrong_ip, wrong_port, src;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  struct pxy_socket *obj;
+  struct pollfd pfd;
+  unsigned char frame[64], buf[32];
+  socklen_t srclen;
+  size_t flen;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&a, "192.0.2.10", 5000);
+  make_addr(&b, "192.0.2.11", 5001);
+  make_addr(&wrong_ip, "192.0.2.11", 5000);
+  make_addr(&wrong_port, "192.0.2.10", 5001);
+
+  /* A frame queued while unconnected was already admitted before the filter
+   * change, so the initial connect keeps it with its captured source. */
+  flen = make_response_frame(frame, &b, "pre-connect", 11, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+  CHECK(obj->kernel_filter == 1 && obj->connected == 1 &&
+        obj->state == PXY_SOCKET_CONNECTED);
+  pfd.fd = sv[1];
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  memset(&src, 0, sizeof(src));
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 11);
+  CHECK(memcmp(buf, "pre-connect", 11) == 0);
+  CHECK(srclen == sizeof(struct sockaddr_in) && src.sin_port == b.sin_port &&
+        src.sin_addr.s_addr == b.sin_addr.s_addr);
+
+  /* Non-matching port and IP are discarded at admission: no POLLIN and
+   * MSG_DONTWAIT fails EAGAIN as if nothing arrived. */
+  flen = make_response_frame(frame, &wrong_port, "drop-port", 9, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &wrong_ip, "drop-ip", 7, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1 && IS_EAGAIN);
+
+  /* Short and malformed frames are also rejected before readiness; a valid
+   * peer frame raises POLLIN and is delivered with its source. */
+  memset(frame, 0, 7);
+  send_test_record(sv[0], frame, 7);
+  flen = make_response_frame(frame, &a, "bad-flags", 9, 1, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &a, "bad-res", 7, 0, 1);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+  flen = make_response_frame(frame, &a, "peer", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  memset(&src, 0, sizeof(src));
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 4);
+  CHECK(memcmp(buf, "peer", 4) == 0 && src.sin_port == a.sin_port &&
+        src.sin_addr.s_addr == a.sin_addr.s_addr);
+
+  /* A frame already queued from A survives reconnect to B and keeps A as its
+   * source even though the new filter is for B. */
+  flen = make_response_frame(frame, &a, "queued-old", 10, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == 0);
+  CHECK(obj->kernel_filter == 1 && obj->peer.sin_port == b.sin_port &&
+        obj->peer.sin_addr.s_addr == b.sin_addr.s_addr);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  memset(&src, 0, sizeof(src));
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 10);
+  CHECK(memcmp(buf, "queued-old", 10) == 0 && src.sin_port == a.sin_port &&
+        src.sin_addr.s_addr == a.sin_addr.s_addr);
+
+  /* New A frames are now filtered out; B frames are admitted. */
+  flen = make_response_frame(frame, &a, "new-a", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+  flen = make_response_frame(frame, &b, "fresh-b", 7, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 7);
+  CHECK(memcmp(buf, "fresh-b", 7) == 0 && src.sin_port == b.sin_port);
+
+  /* A queued B frame survives AF_UNSPEC detach; after disconnect any source
+   * is admitted again. */
+  flen = make_response_frame(frame, &b, "queued-b", 8, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  CHECK(obj->kernel_filter == 0 && obj->connected == 0);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  memset(&src, 0, sizeof(src));
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 8);
+  CHECK(memcmp(buf, "queued-b", 8) == 0 && src.sin_port == b.sin_port);
+  flen = make_response_frame(frame, &a, "after-unspec", 12, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 12);
+  CHECK(memcmp(buf, "after-unspec", 12) == 0 && src.sin_port == a.sin_port);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* Synthetic-DNS kernel filter matches the committed port only, so a reply
+ * from the real IPv4 with the same port is admitted and reported verbatim. */
+static void test_kernel_synthetic_port_only_filter(void) {
+  int sv[2];
+  struct sockaddr_in synth, real, wrong_port, src;
+  struct pxy_socket *obj;
+  struct pollfd pfd;
+  unsigned char frame[64], buf[32];
+  socklen_t srclen;
+  size_t flen;
+
+  CHECK(setenv("PXY_INTERNAL_PROXY_DNS", "1", 1) == 0);
+  CHECK(setenv("PXY_INTERNAL_REMOTE_SUBNET", "224", 1) == 0);
+  pxy_udp_synthetic_dns_refresh();
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&synth, "224.1.2.3", 4000);
+  make_addr(&real, "127.0.0.1", 4000);
+  make_addr(&wrong_port, "127.0.0.1", 4001);
+  CHECK(connect(sv[1], (struct sockaddr *)&synth, sizeof(synth)) == 0);
+  CHECK(obj->peer_synthetic == 1 && obj->kernel_filter == 1);
+
+  flen = make_response_frame(frame, &wrong_port, "drop", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.fd = sv[1];
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+
+  flen = make_response_frame(frame, &real, "port", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  memset(&src, 0, sizeof(src));
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 4);
+  CHECK(memcmp(buf, "port", 4) == 0 && src.sin_port == real.sin_port &&
+        src.sin_addr.s_addr == real.sin_addr.s_addr);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(unsetenv("PXY_INTERNAL_PROXY_DNS") == 0);
+  CHECK(unsetenv("PXY_INTERNAL_REMOTE_SUBNET") == 0);
+  pxy_udp_synthetic_dns_refresh();
+}
+
+static int (*test_saved_setsockopt)(int, int, int, const void *, socklen_t);
+static int test_fail_setsockopt_opt;
+
+static int test_fail_setsockopt(int fd, int level, int optname,
+                                const void *optval, socklen_t optlen) {
+  if (level == SOL_SOCKET && optname == test_fail_setsockopt_opt) {
+    errno = EPERM;
+    return -1;
+  }
+  return test_saved_setsockopt(fd, level, optname, optval, optlen);
+}
+
+/* setsockopt failure rollback: attach failure rolls back the automatic bind
+ * reservation and leaves the previous peer/filter intact; detach failure
+ * leaves the connected state and filter intact. */
+static void test_kernel_filter_failure_rollback(void) {
+  int sv[2];
+  struct sockaddr_in a, b, src, got;
+  struct { sa_family_t family; } unspec = {AF_UNSPEC};
+  struct pxy_socket *obj;
+  struct pollfd pfd;
+  unsigned char frame[64], buf[32];
+  socklen_t len, srclen;
+  size_t flen;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&a, "192.0.2.20", 6000);
+  make_addr(&b, "192.0.2.21", 6001);
+  test_saved_setsockopt = real_setsockopt;
+  test_fail_setsockopt_opt = SO_ATTACH_FILTER;
+  real_setsockopt = test_fail_setsockopt;
+
+  errno = 0;
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == -1);
+  CHECK(errno == EPERM);
+  CHECK(obj->state == PXY_SOCKET_CREATED && obj->connected == 0 &&
+        obj->kernel_filter == 0 && obj->reservation_fd == -1 &&
+        obj->shadow_local.sin_port == 0);
+  len = sizeof(got);
+  errno = 0;
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == -1 &&
+        errno == ENOTCONN);
+  flen = make_response_frame(frame, &b, "plain", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.fd = sv[1];
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 5 &&
+        memcmp(buf, "plain", 5) == 0);
+
+  /* A failed reconnect keeps the old A peer and filter authoritative. */
+  real_setsockopt = test_saved_setsockopt;
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+  CHECK(obj->kernel_filter == 1 && obj->connected == 1);
+  real_setsockopt = test_fail_setsockopt;
+  errno = 0;
+  CHECK(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == -1);
+  CHECK(errno == EPERM);
+  CHECK(obj->connected == 1 && obj->kernel_filter == 1 &&
+        obj->peer.sin_port == a.sin_port);
+  len = sizeof(got);
+  CHECK(getpeername(sv[1], (struct sockaddr *)&got, &len) == 0 &&
+        got.sin_port == a.sin_port);
+  flen = make_response_frame(frame, &b, "drop", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+  flen = make_response_frame(frame, &a, "keep-a", 6, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), 0) == 6 &&
+        memcmp(buf, "keep-a", 6) == 0);
+
+  /* A failed detach on AF_UNSPEC leaves the connected state and filter. */
+  test_fail_setsockopt_opt = SO_DETACH_FILTER;
+  errno = 0;
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == -1);
+  CHECK(errno == EPERM);
+  CHECK(obj->connected == 1 && obj->kernel_filter == 1 &&
+        obj->peer.sin_port == a.sin_port);
+  flen = make_response_frame(frame, &b, "drop2", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+  flen = make_response_frame(frame, &a, "keep2", 5, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 5);
+  CHECK(memcmp(buf, "keep2", 5) == 0);
+
+  real_setsockopt = test_saved_setsockopt;
+  CHECK(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == 0);
+  CHECK(obj->peer.sin_port == b.sin_port && obj->kernel_filter == 1);
+  CHECK(connect(sv[1], (struct sockaddr *)&unspec, sizeof(unspec)) == 0);
+  CHECK(obj->kernel_filter == 0 && obj->connected == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+}
+
+/* Direct logical connected filtering still works when no kernel filter is
+ * attached (tests that set obj.connected manually). */
+static void test_logical_connected_filter_fallback(void) {
+  int sv[2];
+  struct pxy_socket obj;
+  struct sockaddr_in src, other, got;
+  socklen_t gotlen;
+  unsigned char frame[64], buf[32];
+  size_t flen;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  init_test_socket(&obj);
+  make_addr(&src, "192.0.2.30", 7000);
+  make_addr(&other, "192.0.2.31", 7001);
+  obj.state = PXY_SOCKET_CONNECTED;
+  obj.connected = 1;
+  obj.peer = src;
+  obj.kernel_filter = 0;
+  flen = make_response_frame(frame, &other, "drop", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  flen = make_response_frame(frame, &src, "keep", 4, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  memset(&got, 0, sizeof(got));
+  gotlen = sizeof(got);
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), 0,
+                             (struct sockaddr *)&got, &gotlen) == 4);
+  CHECK(memcmp(buf, "keep", 4) == 0 && got.sin_port == src.sin_port &&
+        got.sin_addr.s_addr == src.sin_addr.s_addr);
+  errno = 0;
+  CHECK(pxy_udp_recv_message(sv[1], &obj, buf, sizeof(buf), MSG_DONTWAIT,
+                             NULL, NULL) == -1 &&
+        IS_EAGAIN);
+  destroy_test_socket(&obj);
+  CHECK(real_close(sv[0]) == 0 && real_close(sv[1]) == 0);
+}
+
+/* The endpoint and its kernel filter are shared across fork while shim peer
+ * state is copy-on-write: a child reconnect must keep the parent's committed
+ * peer admissible, and the child's new peer admissible until it exits. */
+static void test_kernel_filter_fork_shared_endpoint(void) {
+  int sv[2];
+  struct sockaddr_in a, b, src;
+  struct pxy_socket *obj;
+  struct pollfd pfd;
+  unsigned char frame[64], buf[32];
+  socklen_t srclen;
+  size_t flen;
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&a, "192.0.2.40", 8000);
+  make_addr(&b, "192.0.2.41", 8001);
+  CHECK(connect(sv[1], (struct sockaddr *)&a, sizeof(a)) == 0);
+  CHECK(obj->kernel_filter == 1);
+
+  alarm(60);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    CHECK_CHILD(connect(sv[1], (struct sockaddr *)&b, sizeof(b)) == 0);
+    flen = make_response_frame(frame, &b, "child-b", 7, 0, 0);
+    send_test_record(sv[0], frame, flen);
+    srclen = sizeof(src);
+    CHECK_CHILD(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                         &srclen) == 7);
+    CHECK_CHILD(memcmp(buf, "child-b", 7) == 0);
+    CHECK_CHILD(src.sin_port == b.sin_port);
+    _exit(42);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  alarm(0);
+
+  CHECK(obj->kernel_filter == 1 && obj->peer.sin_port == a.sin_port);
+  flen = make_response_frame(frame, &a, "parent-a", 8, 0, 0);
+  send_test_record(sv[0], frame, flen);
+  pfd.fd = sv[1];
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLIN);
+  srclen = sizeof(src);
+  CHECK(recvfrom(sv[1], buf, sizeof(buf), 0, (struct sockaddr *)&src,
+                 &srclen) == 8);
+  CHECK(memcmp(buf, "parent-a", 8) == 0 && src.sin_port == a.sin_port);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -6303,7 +6904,9 @@ int main(int argc, char **argv) {
   test_bind_reservation_socket_hidden();
   test_autobind_on_connect();
   test_autobind_on_send_and_rollback();
+  test_broadcast_detection();
   test_broadcast_send_requires_sockopt();
+  test_broadcast_connect_requires_sockopt();
   test_bind_teardown_releases_port();
   test_dup_shares_object();
   test_dup2_dup3_semantics();
@@ -6319,6 +6922,13 @@ int main(int argc, char **argv) {
   test_exec_keeps_uncovered_fd();
   test_exec_closes_cloexec_fd();
   test_synthetic_dns_connected_filter();
+  test_synthetic_dns_snapshot_survives_unset();
+  test_synthetic_dns_nondefault_subnet();
+  test_kernel_connected_filter_admission_and_queue();
+  test_kernel_synthetic_port_only_filter();
+  test_kernel_filter_failure_rollback();
+  test_logical_connected_filter_fallback();
+  test_kernel_filter_fork_shared_endpoint();
   printf("udp frame helper tests: ok\n");
   return 0;
 }

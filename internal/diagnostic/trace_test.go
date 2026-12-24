@@ -42,12 +42,12 @@ func TestTrace(t *testing.T) {
 	if err != nil || info.Mode().Perm()&0077 != 0 {
 		t.Fatalf("log must be private: %v %v", info, err)
 	}
-	args, env := trace.Command("/bin/example", []string{"--token", "sensitive"},
+	args, env := trace.Command("/bin/example", []string{"example", "--token", "sensitive"},
 		[]string{"PATH=/usr/bin", "LD_PRELOAD=/lib/shim.so /lib/other.so", "PXY_SOCKET=/tmp/broker.sock"})
 	if !reflect.DeepEqual(env, []string{"PATH=/usr/bin", "PXY_SOCKET=/tmp/broker.sock"}) {
 		t.Fatalf("tracer must not inherit LD_PRELOAD: %q", env)
 	}
-	if !reflect.DeepEqual(args[len(args)-4:], []string{"--", "/bin/example", "--token", "sensitive"}) {
+	if !reflect.DeepEqual(args[len(args)-5:], []string{"--argv0=example", "--", "/bin/example", "--token", "sensitive"}) {
 		t.Fatal("target argv changed:", args)
 	}
 	joined := strings.Join(args, "\n")
@@ -66,5 +66,28 @@ func TestTrace(t *testing.T) {
 		if !strings.Contains(string(header), want) {
 			t.Fatalf("missing %q in trace header: %s", want, header)
 		}
+	}
+}
+
+func TestTracePreservesInvocationArgv0(t *testing.T) {
+	trace := &Trace{Tracer: "/usr/bin/strace", Path: "/tmp/pxy-debug-test.log"}
+	for _, tc := range []struct {
+		name       string
+		program    string
+		invocation string
+		extraArgs  []string
+	}{
+		{"path lookup", "/usr/bin/busybox", "busybox", []string{"sh", "-c", "echo \"$0\""}},
+		{"relative path", "./bin/tool", "./bin/tool", []string{"--flag"}},
+		{"absolute path", "/opt/tool", "/opt/tool", []string{"--flag"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := append([]string{tc.invocation}, tc.extraArgs...)
+			args, _ := trace.Command(tc.program, argv, nil)
+			wantTail := append([]string{"--argv0=" + tc.invocation, "--", tc.program}, tc.extraArgs...)
+			if !reflect.DeepEqual(args[len(args)-len(wantTail):], wantTail) {
+				t.Fatalf("target invocation changed: %q", args)
+			}
+		})
 	}
 }
