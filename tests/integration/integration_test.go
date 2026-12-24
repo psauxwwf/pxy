@@ -992,12 +992,18 @@ func TestUDPEpoll(t *testing.T) {
 	// socket() is never stale and needs no re-add: the empty socket
 	// reports EPOLLOUT only, the echo reply wakes a blocking epoll_wait, a
 	// dup'd fd registered separately receives the same events, and an
-	// EPOLLET registration wakes once per arrival.
+	// EPOLLET registration wakes once per arrival. Stage 13.4 adds the
+	// edge semantics: the consumed edge re-arms (the next reply wakes) and
+	// the standard drain-until-EAGAIN loop consumes every queued reply,
+	// safe because one frame is one SEQPACKET record.
 	echo := localUDPEcho(t)
 	if out, err := invoke(t, directUDPConf(), "udp-epoll", "127.0.0.1", echo.port); err != nil {
 		t.Fatalf("UDP epoll client: %v\n%s", err, out)
 	}
-	waitUDPPayloads(t, echo, []string{"epoll-echo", "epoll-dup", "epoll-et"})
+	waitUDPPayloads(t, echo, []string{
+		"epoll-echo", "epoll-dup", "epoll-et", "epoll-et2",
+		"et-drain-1", "et-drain-2", "et-drain-3",
+	})
 }
 
 func TestUDPZeroPayload(t *testing.T) {

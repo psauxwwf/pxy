@@ -1818,9 +1818,14 @@ static void test_poll_select_readiness(void) {
  * while ADD of the same number fails with EEXIST and both numbers are
  * notified separately; a registration is released when the file's last
  * reference closes, so a reused fd number (12.8) carries no stale entry, DEL
- * through the reused number fails with ENOENT and a fresh ADD works. */
+ * through the reused number fails with ENOENT and a fresh ADD works. Stage
+ * 13.4 completes the readiness matrix: level-triggered reports one EPOLLIN
+ * per wait for any number of queued frames until drained, and EPOLLET is
+ * the kernel's own edge semantics on the endpoint (no interception, drain
+ * until EAGAIN; EPOLLEXCLUSIVE and other advanced epoll features stay
+ * outside the MVP, 2.8). */
 static void test_epoll_readiness(void) {
-  int sv[2], tv[2], ep, d, number;
+  int sv[2], tv[2], ep, d, number, queued;
   struct pxy_socket *obj, *fresh;
   struct sockaddr_in src;
   struct epoll_event ev[4];
@@ -1871,6 +1876,27 @@ static void test_epoll_readiness(void) {
   CHECK(ev[0].events == (uint32_t)EPOLLIN);
   CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 11);
   CHECK(memcmp(buf, "epoll-ready", 11) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 0);
+
+  /* Stage 13.4, level-triggered multi-frame: N queued frames are a single
+   * level, not one event per frame — every wait reports exactly one EPOLLIN
+   * while any datagram remains, and consuming one frame at a time keeps the
+   * level up until the queue drains, then falls silent. */
+  frame_len = make_response_frame(frame, &src, "lt-frame-1", 10, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  frame_len = make_response_frame(frame, &src, "lt-frame-2", 10, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].data.fd == number);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 10);
+  CHECK(memcmp(buf, "lt-frame-1", 10) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 10);
+  CHECK(memcmp(buf, "lt-frame-2", 10) == 0);
   CHECK(epoll_wait(ep, ev, 4, 0) == 0);
 
   /* A blocking epoll_wait wakes early when the fake broker writes a frame. */
@@ -2004,9 +2030,19 @@ static void test_epoll_readiness(void) {
   CHECK(real_close(tv[0]) == 0);
   CHECK(real_close(sv[0]) == 0);
 
-  /* EPOLLET, minimal (13.4 compares edge and level in detail): the
-   * edge-triggered registration wakes once per arrival and the consumed
-   * edge does not re-fire while the frame waits unread. */
+  /* Stage 13.4, edge-triggered: the design keeps epoll un-intercepted and
+   * declares EPOLLET supported through normal kernel endpoint semantics
+   * ("one notification per readiness transition"; EPOLLEXCLUSIVE and other
+   * advanced epoll features stay outside the MVP API matrix, 2.8), so what
+   * is pinned here is the kernel's own ET behavior on the covered
+   * SOCK_SEQPACKET endpoint. Because one frame is one readable record — no
+   * partial reads — the standard ET drain loop until EAGAIN never splits a
+   * datagram. Pinned: a multi-frame burst while no one waits arrives as
+   * exactly one edge; the consumed edge does not re-fire while frames wait
+   * unread; draining until EAGAIN consumes every queued frame in order;
+   * the next arrival after the drain produces a fresh edge; broker close
+   * is its own transition delivering one EPOLLIN|EPOLLHUP edge (the kernel
+   * reports HUP in ET too), consumed once. */
   CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
   obj = install_covered_endpoint(sv[1]);
   connect_test_socket(obj, &src);
@@ -2014,20 +2050,105 @@ static void test_epoll_readiness(void) {
   ev[0].data.fd = sv[1];
   CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &ev[0]) == 0);
   CHECK(epoll_wait(ep, ev, 4, 150) == 0);
-  frame_len = make_response_frame(frame, &src, "epoll-et", 8, 0, 0);
+  frame_len = make_response_frame(frame, &src, "et-first", 8, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  frame_len = make_response_frame(frame, &src, "et-second", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  frame_len = make_response_frame(frame, &src, "et-third", 8, 0, 0);
   send_test_record(sv[0], frame, frame_len);
   CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
   CHECK(ev[0].data.fd == sv[1]);
   CHECK(ev[0].events == (uint32_t)EPOLLIN);
   CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  /* The standard ET practice: drain until EAGAIN. */
   CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 8);
-  CHECK(memcmp(buf, "epoll-et", 8) == 0);
-  frame_len = make_response_frame(frame, &src, "epoll-et2", 9, 0, 0);
+  CHECK(memcmp(buf, "et-first", 8) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "et-second", 9) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 8);
+  CHECK(memcmp(buf, "et-third", 8) == 0);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  frame_len = make_response_frame(frame, &src, "et-later", 8, 0, 0);
   send_test_record(sv[0], frame, frame_len);
   CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
   CHECK(ev[0].events == (uint32_t)EPOLLIN);
-  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 9);
-  CHECK(memcmp(buf, "epoll-et2", 9) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 8);
+  CHECK(memcmp(buf, "et-later", 8) == 0);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  CHECK((ev[0].events & EPOLLIN) != 0 && (ev[0].events & EPOLLHUP) != 0);
+  CHECK((ev[0].events & EPOLLERR) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  errno = 0;
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(errno == ECONNRESET);
+  CHECK(close(sv[1]) == 0);
+
+  /* Stage 13.4, EPOLLOUT edge: write readiness follows the same kernel
+   * transition rules. The registration reports the initial writable state
+   * once, stays silent while the state does not change — writable or
+   * queue-full alike — and each full -> non-full transition (the fake
+   * broker draining the frames the covered socket sent) raises exactly one
+   * EPOLLOUT edge, on every such transition. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  connect_test_socket(obj, &src);
+  ev[0].events = EPOLLOUT | EPOLLET;
+  ev[0].data.fd = sv[1];
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &ev[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  CHECK(ev[0].data.fd == sv[1]);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  /* Fill the endpoint send queue through the covered socket (13.1
+   * backpressure): sends succeed while room remains, then EAGAIN. */
+  queued = 0;
+  for (;;) {
+    errno = 0;
+    if (send(sv[1], "f", 1, MSG_DONTWAIT) == 1) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  CHECK(queued > 0);
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  /* The peer draining the queue is the full -> non-full transition. */
+  for (int i = 0; i < queued; i++)
+    CHECK(real_recv(sv[0], buf, sizeof(buf), 0) >=
+          (ssize_t)UDP_FRAME_HEADER_SIZE);
+  errno = 0;
+  CHECK(real_recv(sv[0], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  CHECK(ev[0].data.fd == sv[1]);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  /* A second fill/drain cycle raises its own edge. */
+  queued = 0;
+  for (;;) {
+    errno = 0;
+    if (send(sv[1], "f", 1, MSG_DONTWAIT) == 1) {
+      queued++;
+      CHECK(queued < 100000);
+      continue;
+    }
+    CHECK(IS_EAGAIN);
+    break;
+  }
+  CHECK(queued > 0);
+  for (int i = 0; i < queued; i++)
+    CHECK(real_recv(sv[0], buf, sizeof(buf), 0) >=
+          (ssize_t)UDP_FRAME_HEADER_SIZE);
+  errno = 0;
+  CHECK(real_recv(sv[0], buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(IS_EAGAIN);
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
   CHECK(close(sv[1]) == 0);
   CHECK(real_close(sv[0]) == 0);
 

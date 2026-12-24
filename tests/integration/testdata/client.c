@@ -2100,7 +2100,9 @@ static void udp_poll_ops(const char *host, const char *port) {
  * never stale and needs no re-add. The empty socket reports EPOLLOUT only
  * and a bounded wait times out silent; the echo reply wakes a blocking
  * epoll_wait; a dup'd fd is a separate registration key that receives the
- * same events; an EPOLLET registration wakes once per arrival. */
+ * same events; an EPOLLET registration wakes once per arrival, re-arms
+ * after the frame is consumed, and feeds the standard drain-until-EAGAIN
+ * loop (13.4). */
 static void udp_epoll_ops(const char *host, const char *port) {
 	struct sockaddr_in echo =
 	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
@@ -2159,9 +2161,8 @@ static void udp_epoll_ops(const char *host, const char *port) {
 	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, d, NULL) == 0);
 	CHECK(close(d) == 0);
 
-	/* EPOLLET (minimal; 13.4 compares edge and level in detail): the
-	 * registration wakes once per arrival and the consumed edge does not
-	 * re-fire while the reply waits unread. */
+	/* EPOLLET (13.3): the registration wakes once per arrival and the
+	 * consumed edge does not re-fire while the reply waits unread. */
 	ev[0].events = EPOLLIN | EPOLLET;
 	ev[0].data.fd = fd;
 	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev[0]) == 0);
@@ -2174,6 +2175,63 @@ static void udp_epoll_ops(const char *host, const char *port) {
 	CHECK(epoll_wait(ep, ev, 4, 150) == 0);
 	n = recv(fd, buf, sizeof(buf), 0);
 	CHECK(n == 8 && memcmp(buf, "epoll-et", 8) == 0);
+
+	/* Stage 13.4, edge-triggered through the real broker: epoll stays
+	 * un-intercepted, so EPOLLET is the kernel's own edge semantics on the
+	 * endpoint — the design pins "one notification per readiness
+	 * transition" (EPOLLEXCLUSIVE and other advanced epoll features are
+	 * outside the MVP, 2.8). Consuming the frame re-arms the edge, so the
+	 * next reply wakes again, and because one frame is one SEQPACKET record
+	 * the standard drain-until-EAGAIN loop never splits a reply. */
+	CHECK(sendto(fd, "epoll-et2", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	do {
+		rc = epoll_wait(ep, ev, 4, 5000);
+	} while (rc < 0 && errno == EINTR);
+	CHECK(rc == 1 && ev[0].data.fd == fd && ev[0].events == EPOLLIN);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 9 && memcmp(buf, "epoll-et2", 9) == 0);
+
+	/* The drain loop: after every edge, read until EAGAIN, consuming all
+	 * replies queued so far; replies may trickle in one at a time or queue
+	 * up, so each wakeup drains what is there and the next arrival wakes
+	 * again. All three replies are delivered exactly once. */
+	{
+		const char *tags[3] = {"et-drain-1", "et-drain-2", "et-drain-3"};
+		int seen[3] = {0, 0, 0};
+		int total = 0;
+		for (int i = 0; i < 3; i++)
+			CHECK(sendto(fd, tags[i], 10, 0, (struct sockaddr *)&echo,
+			             sizeof(echo)) == 10);
+		while (total < 3) {
+			do {
+				rc = epoll_wait(ep, ev, 4, 5000);
+			} while (rc < 0 && errno == EINTR);
+			CHECK(rc == 1 && ev[0].data.fd == fd &&
+			      ev[0].events == EPOLLIN);
+			for (;;) {
+				int matched = 0;
+				n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+				if (n < 0) {
+					CHECK(errno == EAGAIN);
+					break;
+				}
+				for (int i = 0; i < 3; i++) {
+					if (n == 10 && memcmp(buf, tags[i], 10) == 0) {
+						CHECK(!seen[i]);
+						seen[i] = 1;
+						matched = 1;
+					}
+				}
+				CHECK(matched);
+				total++;
+			}
+		}
+		CHECK(total == 3);
+		errno = 0;
+		CHECK(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+		CHECK(errno == EAGAIN);
+	}
 
 	CHECK(close(fd) == 0);
 	CHECK(close(ep) == 0);
