@@ -268,6 +268,48 @@ PXY_DNS_SERVER=8.8.8.8 bin/pxy --file my.yaml --resolve example.com
 
 `PXY_DNS_SERVER` affects this helper only, not `dns.proxy`.
 
+### UDP
+
+Outgoing IPv4 UDP (`AF_INET`, `SOCK_DGRAM`) from dynamically linked
+applications is proxied through a single SOCKS5 proxy using `UDP ASSOCIATE`.
+UDP needs no extra configuration: the single `socks5` entry from `proxies`
+above serves TCP and UDP alike, including its optional
+`username`/`password`. Configuration takes structured entries, not proxy
+URLs — a `socks5://host:port` string is a parse error. Any other proxy
+configuration for UDP (`http`, `socks4`, `raw`, or more than one hop) fails
+with an explicit error instead of a direct fallback.
+
+The minimal single-SOCKS5 configuration for TCP and UDP:
+
+```yaml
+proxies:
+  - type: socks5
+    host: 127.0.0.1
+    port: 1080
+    # username: user
+    # password: "secret with spaces or # characters"
+```
+
+UDP destinations follow the same routing rules as TCP (`localnet`,
+`localname`, DNAT); with `dns.proxy: true`, names resolved through the broker
+are also usable as UDP destinations.
+
+Launch UDP applications through the launcher like any TCP client — it starts
+the broker and preloads the shim itself, so setting `LD_PRELOAD` manually is
+not sufficient:
+
+```sh
+bin/pxy --file pxy.yaml dig @1.1.1.1 example.com
+bin/pxy -q -f pxy.yaml nc -u 1.1.1.1 53
+```
+
+The implemented MVP covers outgoing IPv4 `SOCK_DGRAM` through that one
+`UDP ASSOCIATE` hop — connected and unconnected datagrams, including sockets
+that `bind()` first and send later. IPv6 UDP, UDP over multi-hop or non-SOCKS5
+chains and bind-only receive sockets are outside it;
+[`docs/udp-design.md`](docs/udp-design.md) records the exact scope, exceptions
+and error behavior.
+
 ## Architecture
 
 ```text
@@ -344,9 +386,10 @@ Traced descendants can keep the tracer/log active after the initial target exits
 ### General limitations
 
 - **Not a network sandbox or a universal traffic/DNS leak prevention tool.**
-  As before, only IPv4 TCP `connect` and the intercepted libc resolver APIs are
-  covered. UDP, raw sockets, direct syscalls, unhooked resolver APIs and IPv6
-  connections are not proxied; IPv6/UDP `connect` calls pass through unchanged.
+  Coverage is limited to intercepted libc calls: IPv4 TCP `connect`, the
+  intercepted resolver APIs and the IPv4 UDP operations described in this
+  document. Raw sockets, direct syscalls, unhooked resolver APIs and IPv6
+  connections are not proxied; IPv6 `connect` calls pass through unchanged.
 - **UDP MVP scope:** outgoing IPv4 `SOCK_DGRAM` through a single SOCKS5 proxy.
   A socket that only calls `bind()` and waits for incoming datagrams without
   any outgoing `connect()`/send is not supported; a socket that binds and then
