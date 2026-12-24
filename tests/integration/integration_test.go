@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -165,12 +166,54 @@ type proxy struct {
 	address string
 	mu      sync.Mutex
 	targets []string
+
+	// UDP ASSOCIATE relay tracking: every relay socket counts in openRelay for
+	// as long as it is open and its serving goroutine is registered in relays,
+	// so tests can assert that closing the TCP control connection closes the
+	// relay socket and stops the goroutine without leaving anything behind.
+	relays    sync.WaitGroup
+	openRelay atomic.Int32
 }
 
 func (p *proxy) seen(target string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return slices.Contains(p.targets, target)
+}
+
+// openRelays reports how many UDP ASSOCIATE relay sockets are currently open.
+func (p *proxy) openRelays() int {
+	return int(p.openRelay.Load())
+}
+
+// waitRelays waits until exactly n UDP relay sockets are open. With n == 0 it
+// then also waits for every relay goroutine to exit, so a relay socket or
+// goroutine that outlives its control connection fails the test instead of
+// leaking past it.
+func (p *proxy) waitRelays(t *testing.T, n int) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for p.openRelays() != n {
+		select {
+		case <-timer.C:
+			t.Fatalf("mock proxy has %d open UDP relays, want %d", p.openRelays(), n)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if n != 0 {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		p.relays.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatalf("mock proxy kept %d UDP relay goroutines alive with no relays open", p.openRelays())
+	}
 }
 
 func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) *proxy {
@@ -274,7 +317,8 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				}
 			}
 			header := make([]byte, 4)
-			if _, err := io.ReadFull(r, header); err != nil || header[0] != 5 || header[1] != 1 {
+			if _, err := io.ReadFull(r, header); err != nil || header[0] != 5 ||
+				(header[1] != 1 && header[1] != 3) {
 				return
 			}
 			var host string
@@ -301,6 +345,12 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 				return
 			}
 			target = net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(head))))
+			if header[1] == 3 {
+				// UDP ASSOCIATE: the control connection stays open for the
+				// lifetime of the association and no upstream is dialed.
+				p.udpAssociate(c, reject)
+				return
+			}
 			status := byte(0)
 			if reject {
 				status = 5
@@ -333,6 +383,104 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 		<-done
 	})
 	return p
+}
+
+// udpAssociate handles one SOCKS5 UDP ASSOCIATE request on a fresh control
+// connection (greeting and optional authentication already succeeded). It
+// binds a loopback UDP relay socket, replies with the wildcard BND.ADDR
+// convention from Stage 6.5 (a conforming client falls back to the proxy host
+// it dialed) and the real relay port, and relays encapsulated datagrams until
+// the TCP control connection closes: the relay socket is then closed, which
+// stops its serving goroutine, so nothing outlives the control connection.
+func (p *proxy) udpAssociate(c net.Conn, reject bool) {
+	if reject {
+		c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0}) // connection refused
+		return
+	}
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		c.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0}) // general SOCKS server failure
+		return
+	}
+	defer relay.Close()
+	port := relay.LocalAddr().(*net.UDPAddr).Port
+	// BND.ADDR stays 0.0.0.0 (Stage 6.5); BND.PORT is always the relay port.
+	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, byte(port >> 8), byte(port)}); err != nil {
+		return
+	}
+	p.relays.Add(1)
+	p.openRelay.Add(1)
+	go p.serveUDPRelay(relay)
+	// RFC 1928 sends no control data after the reply, so the association ends
+	// when the control connection does: read until EOF or the listen deadline
+	// elapses, then return and let the deferred Close stop the relay.
+	var buf [512]byte
+	for {
+		if _, err := c.Read(buf[:]); err != nil {
+			return
+		}
+	}
+}
+
+// serveUDPRelay exchanges datagrams for one UDP ASSOCIATE until the relay
+// socket is closed by the control-connection teardown. Datagrams from the
+// client endpoint, learned from the first datagram like an RFC 1928 server,
+// are decapsulated and forwarded to their IPv4 destination from the relay
+// socket; datagrams from any other endpoint are destination replies and are
+// encapsulated back to the client from the same relay socket, so their source
+// matches the endpoint the client was told to use.
+func (p *proxy) serveUDPRelay(relay *net.UDPConn) {
+	defer p.relays.Done()
+	defer p.openRelay.Add(-1)
+	buf := make([]byte, 65536)
+	var client *net.UDPAddr
+	for {
+		n, src, err := relay.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if src == nil {
+			continue
+		}
+		if client == nil {
+			client = src
+		} else if !src.IP.Equal(client.IP) || src.Port != client.Port {
+			udpRelayReply(relay, client, src, buf[:n])
+			continue
+		}
+		dst, payload, ok := udpRelayRequest(buf[:n])
+		if !ok {
+			continue // malformed datagram: dropped, the relay stays up
+		}
+		relay.WriteToUDP(payload, dst)
+	}
+}
+
+// udpRelayRequest parses the RFC 1928 UDP request header of a client datagram
+// (Stage 9): RSV and FRAG must be zero and only IPv4 destinations are relayed,
+// because the mock never resolves domain names. It returns the destination and
+// the unchanged payload.
+func udpRelayRequest(b []byte) (*net.UDPAddr, []byte, bool) {
+	if len(b) < 10 || b[0] != 0 || b[1] != 0 || b[2] != 0 || b[3] != 1 {
+		return nil, nil, false
+	}
+	return &net.UDPAddr{IP: net.IP(b[4:8]), Port: int(binary.BigEndian.Uint16(b[8:10]))}, b[10:], true
+}
+
+// udpRelayReply encapsulates one destination reply as a SOCKS5 UDP datagram
+// (RSV/FRAG zero, ATYP=1, the reply's source as DST.ADDR/DST.PORT) and sends
+// it to the client endpoint from the relay socket.
+func udpRelayReply(relay *net.UDPConn, client, from *net.UDPAddr, payload []byte) {
+	ip := from.IP.To4()
+	if ip == nil {
+		return // non-IPv4 reply sources have no encoding without DNS
+	}
+	frame := make([]byte, 10, 10+len(payload))
+	frame[3] = 1
+	copy(frame[4:8], ip)
+	binary.BigEndian.PutUint16(frame[8:10], uint16(from.Port))
+	frame = append(frame, payload...)
+	relay.WriteToUDP(frame, client)
 }
 
 func proxyLine(kind string, p *proxy, credentials string) string {
@@ -877,6 +1025,163 @@ func TestUDPEchoShutdown(t *testing.T) {
 	idle := localUDPEcho(t)
 	idle.Close()
 	idle.Close()
+}
+
+// proxyUDPConf routes every destination through the SOCKS5 mock: with no
+// localnet rule even loopback echo servers are proxied, so the datagram path
+// crosses a full UDP ASSOCIATE relay.
+func proxyUDPConf(p *proxy) string {
+	host, port, _ := net.SplitHostPort(p.address)
+	return fmt.Sprintf("proxies:\n  - {type: socks5, host: %s, port: %s}\n", host, port)
+}
+
+// startUDPSend launches the udp-send client against primary with alt as the
+// per-datagram override destination, returning the command, a release function
+// that closes the client's stdin (the client blocks on stdin after sending so
+// the test can hold its associations open) and the combined output buffer.
+func startUDPSend(t *testing.T, p *proxy, primary, alt *udpEchoServer) (*exec.Cmd, func(), *bytes.Buffer) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(proxyUDPConf(p)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path,
+		client, "udp-send", "127.0.0.1", primary.port)
+	cmd.Env = append(cleanEnv(), "PXY_TEST_UDP_ALT=127.0.0.1:"+alt.port)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			stdin.Close()
+		}
+	}
+	t.Cleanup(release)
+	return cmd, release, &out
+}
+
+// udpSendPrimaryPayloads lists the datagrams the udp-send client delivers to
+// its primary echo server; the per-datagram override datagram
+// ("explicit-override") is delivered to the alternate echo.
+var udpSendPrimaryPayloads = []string{
+	"unconn-sendto",
+	"unconn-flags",
+	"",
+	"connected-send",
+	"connected-flags",
+	"null-peer",
+	"zero-len-addr",
+	"after-override",
+	"still-primary",
+}
+
+func TestUDPProxyRelayEcho(t *testing.T) {
+	// Stage 15.2: the mock SOCKS5 answers UDP ASSOCIATE and relays datagrams
+	// end to end. With no localnet rule the loopback echo is proxied: the
+	// client runs its full send/receive sequence through the broker's relay
+	// and verifies every echo reply (its source mapped back to the echo
+	// address), the echo records every payload in send order from the mock's
+	// relay ports, and once the client and its broker control connections are
+	// gone, no relay socket or relay goroutine is left on the mock.
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	if out, err := invoke(t, proxyUDPConf(p), "udp-recv", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP relay echo client: %v\n%s", err, out)
+	}
+	want := []string{
+		"full-addr", "null-both", "null-addr", "null-len", "short-buffer",
+		"abcdefghij", "", "peekme", "unconn-recv", "connected-recv",
+		"connected-from", "",
+	}
+	records := waitUDPRecords(t, echo, len(want))
+	if len(records) != len(want) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != want[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, want[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayControlClose(t *testing.T) {
+	// Stage 15.2: a relay lives exactly as long as its TCP control connection.
+	// The client sends its datagrams through two held-open covered sockets and
+	// then blocks on stdin: both relay sockets stay open (a third, short-lived
+	// socket connected and closed before the block, and its relay is already
+	// gone), and the primary echo saw one distinct relay source port per
+	// association. Releasing the client exits the process, the broker drops
+	// both control connections, and the mock tears down both relays and their
+	// goroutines promptly.
+	primary := localUDPEcho(t)
+	alt := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	cmd, release, out := startUDPSend(t, p, primary, alt)
+	waitUDPPayloads(t, primary, udpSendPrimaryPayloads)
+	waitUDPPayloads(t, alt, []string{"explicit-override"})
+	relayPorts := make(map[int]bool)
+	for _, rec := range primary.records() {
+		if rec.from != nil && rec.from.Port != 0 {
+			relayPorts[rec.from.Port] = true
+		}
+	}
+	if len(relayPorts) != 2 {
+		t.Fatalf("primary echo saw relay source ports %v, want one per association", relayPorts)
+	}
+	p.waitRelays(t, 2)
+	release()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP send client: %v\n%s", err, out.String())
+	}
+	// Control EOF must close every relay socket and stop every relay
+	// goroutine: the open count returns to the pre-association baseline.
+	p.waitRelays(t, 0)
+}
+
+func TestUDPProxyRelayConcurrentAssociations(t *testing.T) {
+	// Stage 15.2: concurrent UDP ASSOCIATE clients each get their own relay on
+	// one mock. All four relay sockets (two held-open sending sockets per
+	// udp-send client) are open while both clients block; releasing the first
+	// client closes exactly its two relays on control EOF while the second
+	// client's relays stay open, and the second client still shuts down
+	// cleanly afterwards.
+	aPrimary, aAlt := localUDPEcho(t), localUDPEcho(t)
+	bPrimary, bAlt := localUDPEcho(t), localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	aCmd, aRelease, aOut := startUDPSend(t, p, aPrimary, aAlt)
+	bCmd, bRelease, bOut := startUDPSend(t, p, bPrimary, bAlt)
+	waitUDPPayloads(t, aPrimary, udpSendPrimaryPayloads)
+	waitUDPPayloads(t, aAlt, []string{"explicit-override"})
+	waitUDPPayloads(t, bPrimary, udpSendPrimaryPayloads)
+	waitUDPPayloads(t, bAlt, []string{"explicit-override"})
+	p.waitRelays(t, 4)
+	aRelease()
+	if err := aCmd.Wait(); err != nil {
+		t.Fatalf("first UDP send client: %v\n%s", err, aOut.String())
+	}
+	// Only the first client's two relays are gone; the second client's
+	// associations keep their relays.
+	p.waitRelays(t, 2)
+	bRelease()
+	if err := bCmd.Wait(); err != nil {
+		t.Fatalf("second UDP send client: %v\n%s", err, bOut.String())
+	}
+	p.waitRelays(t, 0)
 }
 
 func TestUDPSendAndSendto(t *testing.T) {
