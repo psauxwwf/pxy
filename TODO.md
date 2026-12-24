@@ -485,7 +485,7 @@ SOCKS5-сервером, поддерживающим UDP, например `127
   кодирования и разбора IPv4, hostname, пустого и предельного payload.
 - [x] 14.5. Проверить ошибки parser: короткий заголовок, неверные reserved,
   `FRAG`, `ATYP`, длину hostname и отсутствующий порт.
-- [ ] 14.6. Проверить `destination()` и UDP routing для direct, proxy,
+- [x] 14.6. Проверить `destination()` и UDP routing для direct, proxy,
   synthetic DNS, `localnet`, `localname` и `DNAT`.
 - [ ] 14.7. Проверить проверку источника relay, адрес источника ответа,
   несколько назначений и неожиданные ответы.
