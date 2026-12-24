@@ -639,6 +639,15 @@ func mockProxyMode(t *testing.T, kind, backend, user, password string, reject bo
 // outlives the control connection. In mockFailDrop mode the relay goroutine
 // itself closes the control connection abruptly after the first forwarded
 // datagram, simulating a proxy crash while the association is in use.
+//
+// The relay socket is closed only after a short grace period (Stage 16.3
+// hardening of the flaky concurrent-association count): when the client exits
+// right after its last send, destination replies may already sit in the relay
+// socket's receive queue, and an immediate close would discard them before
+// the serving goroutine records them — the observation store would then
+// permanently miss datagrams the exchange actually delivered. A real server
+// may drop those datagrams, but the mock's purpose is observation, so it
+// drains first.
 func (p *proxy) udpAssociate(c net.Conn, refuse bool) {
 	if refuse {
 		c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0}) // connection refused
@@ -649,7 +658,14 @@ func (p *proxy) udpAssociate(c net.Conn, refuse bool) {
 		c.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0}) // general SOCKS server failure
 		return
 	}
-	defer relay.Close()
+	defer func() {
+		// Grace period before closing: let the serving goroutine drain
+		// destination replies already queued in the socket (see the comment
+		// above). The drain loop itself is fast; the period only delays
+		// teardown, it never blocks datagram exchange.
+		time.Sleep(250 * time.Millisecond)
+		relay.Close()
+	}()
 	port := relay.LocalAddr().(*net.UDPAddr).Port
 	// BND.ADDR stays 0.0.0.0 (Stage 6.5); BND.PORT is always the relay port.
 	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, byte(port >> 8), byte(port)}); err != nil {
@@ -1245,7 +1261,20 @@ type udpEchoServer struct {
 
 func localUDPEcho(t *testing.T) *udpEchoServer {
 	t.Helper()
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	return localUDPEchoOn(t, "127.0.0.1")
+}
+
+// localUDPEchoOn starts the recording echo server bound to the given IPv4
+// loopback address (the whole 127/8 range resolves to the loopback interface)
+// with an ephemeral port, so DNAT tests can run echoes at several loopback
+// addresses at once.
+func localUDPEchoOn(t *testing.T, ip string) *udpEchoServer {
+	t.Helper()
+	addr, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.ListenUDP("udp4", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1400,21 +1429,22 @@ func proxyUDPConf(p *proxy) string {
 	return fmt.Sprintf("proxies:\n  - {type: socks5, host: %s, port: %s}\n", host, port)
 }
 
-// startUDPSend launches the udp-send client against primary with alt as the
-// per-datagram override destination, returning the command, a release function
-// that closes the client's stdin (the client blocks on stdin after sending so
-// the test can hold its associations open) and the combined output buffer.
-func startUDPSend(t *testing.T, p *proxy, primary, alt *udpEchoServer) (*exec.Cmd, func(), *bytes.Buffer) {
+// startUDPSend launches the udp-send client against the primary destination
+// host:port with alt as the per-datagram override destination under the given
+// configuration, returning the command, a release function that closes the
+// client's stdin (the client blocks on stdin after sending so the test can
+// hold its associations open) and the combined output buffer.
+func startUDPSend(t *testing.T, conf, host, port, alt string) (*exec.Cmd, func(), *bytes.Buffer) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "pxy.yaml")
-	if err := os.WriteFile(path, []byte(proxyUDPConf(p)), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path,
-		client, "udp-send", "127.0.0.1", primary.port)
-	cmd.Env = append(cleanEnv(), "PXY_TEST_UDP_ALT=127.0.0.1:"+alt.port)
+		client, "udp-send", host, port)
+	cmd.Env = append(cleanEnv(), "PXY_TEST_UDP_ALT="+alt)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1451,6 +1481,14 @@ var udpSendPrimaryPayloads = []string{
 	"still-primary",
 }
 
+// udpRecvPayloads lists the datagrams the udp-recv client delivers to the echo
+// server and waits for as replies, in send order.
+var udpRecvPayloads = []string{
+	"full-addr", "null-both", "null-addr", "null-len", "short-buffer",
+	"abcdefghij", "", "peekme", "unconn-recv", "connected-recv",
+	"connected-from", "",
+}
+
 func TestUDPProxyRelayEcho(t *testing.T) {
 	// Stage 15.2: the mock SOCKS5 answers UDP ASSOCIATE and relays datagrams
 	// end to end. With no localnet rule the loopback echo is proxied: the
@@ -1464,11 +1502,7 @@ func TestUDPProxyRelayEcho(t *testing.T) {
 	if out, err := invoke(t, proxyUDPConf(p), "udp-recv", "127.0.0.1", echo.port); err != nil {
 		t.Fatalf("UDP relay echo client: %v\n%s", err, out)
 	}
-	want := []string{
-		"full-addr", "null-both", "null-addr", "null-len", "short-buffer",
-		"abcdefghij", "", "peekme", "unconn-recv", "connected-recv",
-		"connected-from", "",
-	}
+	want := udpRecvPayloads
 	records := waitUDPRecords(t, echo, len(want))
 	if len(records) != len(want) {
 		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
@@ -1744,6 +1778,184 @@ func TestUDPLocalnameDirect(t *testing.T) {
 	p.waitRelays(t, 0)
 }
 
+// TestUDPLocalnetDirectRoute covers the 16.3 direct half of the localnet
+// rule against a fully reachable SOCKS5 mock: a localnet rule matching the
+// echo address must win over the configured proxy, so the whole udp-recv
+// send/receive sequence round-trips on the broker's direct socket, every
+// reply reports the echo's real address as its source (direct-socket
+// semantics, not a relay-rewritten one), and the mock observes nothing at
+// all — no UDP ASSOCIATE, no relay datagram, no open relay.
+func TestUDPLocalnetDirectRoute(t *testing.T) {
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := "localnet: [{network: 127.0.0.1/32}]\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-recv", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP localnet direct client: %v\n%s", err, out)
+	}
+	records := waitUDPRecords(t, echo, len(udpRecvPayloads))
+	if len(records) != len(udpRecvPayloads) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(udpRecvPayloads))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != udpRecvPayloads[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, udpRecvPayloads[i])
+		}
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram %d from unexpected source %v", i, rec.from)
+		}
+	}
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none for a localnet direct route", len(requests))
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d datagrams, want none for a localnet direct route", len(datagrams))
+	}
+	p.waitRelays(t, 0)
+}
+
+// TestUDPLocalnetNonMatchStillRelays covers the 16.3 non-bypass half of the
+// localnet rule: a rule that does not cover the destination (10/8 only, echo
+// on 127.0.0.1) must not enable a direct route even though the SOCKS5 mock is
+// fully reachable. The whole udp-recv sequence crosses the relay — the mock
+// observes both UDP ASSOCIATEs and every datagram in both directions in send
+// order, the echo is reached only from the mock's recorded relay ports, and
+// no relay outlives the client.
+func TestUDPLocalnetNonMatchStillRelays(t *testing.T) {
+	echo := localUDPEcho(t)
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := "localnet: [{network: 10.0.0.0/8}]\nproxies:\n" + proxyLine("socks5", p, "")
+	if out, err := invoke(t, conf, "udp-recv", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP localnet non-match client: %v\n%s", err, out)
+	}
+	records := waitUDPRecords(t, echo, len(udpRecvPayloads))
+	if len(records) != len(udpRecvPayloads) {
+		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(udpRecvPayloads))
+	}
+	for i, rec := range records {
+		if string(rec.payload) != udpRecvPayloads[i] {
+			t.Fatalf("echo received datagram %d = %q, want %q", i, rec.payload, udpRecvPayloads[i])
+		}
+	}
+	requests := p.waitSocks5Requests(t, 2)
+	if len(requests) != 2 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 2 associations", len(requests))
+	}
+	for _, req := range requests {
+		if req.cmd != 3 || req.method != 0 || req.offered {
+			t.Fatalf("unexpected UDP ASSOCIATE observation: %+v", req)
+		}
+	}
+	datagrams := p.waitRelayDatagrams(t, 2*len(udpRecvPayloads))
+	if len(datagrams) != 2*len(udpRecvPayloads) {
+		t.Fatalf("relay recorded %d datagrams, want exactly %d", len(datagrams), 2*len(udpRecvPayloads))
+	}
+	outbound, inbound := relayedToward(datagrams, net.JoinHostPort("127.0.0.1", echo.port))
+	if len(outbound) != len(udpRecvPayloads) || len(inbound) != len(udpRecvPayloads) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the echo, want %d each",
+			len(outbound), len(inbound), len(udpRecvPayloads))
+	}
+	for i, rec := range outbound {
+		if string(rec.payload) != udpRecvPayloads[i] {
+			t.Fatalf("relay forwarded datagram %d = %q, want %q", i, rec.payload, udpRecvPayloads[i])
+		}
+	}
+	// The relay-port attribution proves the datagram path: the source ports
+	// the echo observed are exactly the relay ports the mock recorded as the
+	// deliverers, so no datagram reached the echo by bypassing the relay.
+	seen := make(map[int]bool)
+	for _, rec := range records {
+		if rec.from == nil || !rec.from.IP.IsLoopback() || rec.from.Port == 0 {
+			t.Fatalf("echo received datagram from unexpected source %v", rec.from)
+		}
+		seen[rec.from.Port] = true
+	}
+	delivered := make(map[int]bool, len(outbound))
+	for _, rec := range outbound {
+		delivered[rec.relay] = true
+	}
+	if !maps.Equal(seen, delivered) {
+		t.Fatalf("echo saw relay source ports %v, mock recorded delivery from %v", seen, delivered)
+	}
+	p.waitRelays(t, 0)
+}
+
+// TestUDPDNATToLocalnetDirect covers the 16.3 direct half of DNAT: the rule
+// rewrites 203.0.113.7:443 to an echo bound at 127.0.0.2 and localnet is
+// evaluated against the rewritten address (8.5), so every datagram reaches
+// the rewritten destination direct although the original address is not
+// local. The override datagram addressed straight at 127.0.0.2 also goes
+// direct via localnet, the echo records all ten payloads, and the reachable
+// mock observes nothing at all — no association, no relay datagram.
+func TestUDPDNATToLocalnetDirect(t *testing.T) {
+	echo := localUDPEchoOn(t, "127.0.0.2")
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := fmt.Sprintf("dnat: [{from: '203.0.113.7:443', to: '127.0.0.2:%s'}]\n"+
+		"localnet: [{network: 127.0.0.2/32}]\nproxies:\n%s", echo.port, proxyLine("socks5", p, ""))
+	cmd, release, out := startUDPSend(t, conf, "203.0.113.7", "443", "127.0.0.2:"+echo.port)
+	want := append(slices.Clone(udpSendPrimaryPayloads), "explicit-override")
+	waitUDPPayloads(t, echo, want)
+	if requests := p.socks5Requests(); len(requests) != 0 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want none for a direct rewritten destination", len(requests))
+	}
+	if datagrams := p.relayDatagrams(); len(datagrams) != 0 {
+		t.Fatalf("mock relayed %d datagrams, want none for a direct rewritten destination", len(datagrams))
+	}
+	release()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP DNAT direct client: %v\n%s", err, out.String())
+	}
+	p.waitRelays(t, 0)
+}
+
+// TestUDPDNATNonMatchKeepsOriginalDestination covers the 16.3 non-bypass half
+// of DNAT: the rule matches the destination address but not its port, so no
+// rewrite happens and every datagram crosses the relay toward its ORIGINAL
+// destination — the mock records all payloads toward the original host:port,
+// the would-be rewrite target at 127.0.0.2 receives nothing (a rule that
+// ignored the port would visibly redirect there), and a matching localnet
+// rule stays out of the way because the echo network is not covered.
+func TestUDPDNATNonMatchKeepsOriginalDestination(t *testing.T) {
+	echo := localUDPEcho(t)
+	rewritten := localUDPEchoOn(t, "127.0.0.2")
+	p := mockProxy(t, "socks5", "", "", "", false)
+	conf := fmt.Sprintf("dnat: [{from: '127.0.0.1:443', to: '127.0.0.2:%s'}]\n"+
+		"localnet: [{network: 10.0.0.0/8}]\nproxies:\n%s", rewritten.port, proxyLine("socks5", p, ""))
+	cmd, release, out := startUDPSend(t, conf, "127.0.0.1", echo.port, "127.0.0.1:"+echo.port)
+	want := append(slices.Clone(udpSendPrimaryPayloads), "explicit-override")
+	waitUDPPayloads(t, echo, want)
+	datagrams := p.waitRelayDatagrams(t, 2*len(want))
+	if len(datagrams) != 2*len(want) {
+		t.Fatalf("relay recorded %d datagrams, want exactly %d", len(datagrams), 2*len(want))
+	}
+	original := net.JoinHostPort("127.0.0.1", echo.port)
+	outbound, inbound := relayedToward(datagrams, original)
+	if len(outbound) != len(want) || len(inbound) != len(want) {
+		t.Fatalf("relay recorded %d outbound and %d inbound datagrams toward the original destination, want %d each",
+			len(outbound), len(inbound), len(want))
+	}
+	slices.Sort(want)
+	if got := sortedPayloads(outbound); !slices.Equal(got, want) {
+		t.Fatalf("relay delivered %q toward the original destination, want %q", got, want)
+	}
+	if got := sortedPayloads(inbound); !slices.Equal(got, want) {
+		t.Fatalf("relay returned %q from the original destination, want %q", got, want)
+	}
+	if got := rewritten.records(); len(got) != 0 {
+		t.Fatalf("DNAT rewrite target recorded %+v, want nothing for a non-matching rule", got)
+	}
+	if requests := p.socks5Requests(); len(requests) != 2 {
+		t.Fatalf("mock observed %d SOCKS5 requests, want 2 associations", len(requests))
+	}
+	release()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("UDP DNAT non-match client: %v\n%s", err, out.String())
+	}
+	p.waitRelays(t, 0)
+	if got := rewritten.records(); len(got) != 0 {
+		t.Fatalf("DNAT rewrite target recorded %v after exit, want nothing", got)
+	}
+}
+
 func TestUDPUnknownSyntheticDatagramDrop(t *testing.T) {
 	// Stage 16.2: datagrams addressed to a synthetic-subnet address no
 	// lookup ever mapped (8.3). With dns.proxy: true the datagram is
@@ -1960,7 +2172,8 @@ func TestUDPProxyRelayControlClose(t *testing.T) {
 	primary := localUDPEcho(t)
 	alt := localUDPEcho(t)
 	p := mockProxy(t, "socks5", "", "", "", false)
-	cmd, release, out := startUDPSend(t, p, primary, alt)
+	cmd, release, out := startUDPSend(t, proxyUDPConf(p), "127.0.0.1", primary.port,
+		"127.0.0.1:"+alt.port)
 	waitUDPPayloads(t, primary, udpSendPrimaryPayloads)
 	waitUDPPayloads(t, alt, []string{"explicit-override"})
 	// Stage 15.8: the client-side payload checks would also pass for a
@@ -2204,8 +2417,10 @@ func TestUDPProxyRelayConcurrentAssociations(t *testing.T) {
 	aPrimary, aAlt := localUDPEcho(t), localUDPEcho(t)
 	bPrimary, bAlt := localUDPEcho(t), localUDPEcho(t)
 	p := mockProxy(t, "socks5", "", "", "", false)
-	aCmd, aRelease, aOut := startUDPSend(t, p, aPrimary, aAlt)
-	bCmd, bRelease, bOut := startUDPSend(t, p, bPrimary, bAlt)
+	aCmd, aRelease, aOut := startUDPSend(t, proxyUDPConf(p), "127.0.0.1", aPrimary.port,
+		"127.0.0.1:"+aAlt.port)
+	bCmd, bRelease, bOut := startUDPSend(t, proxyUDPConf(p), "127.0.0.1", bPrimary.port,
+		"127.0.0.1:"+bAlt.port)
 	waitUDPPayloads(t, aPrimary, udpSendPrimaryPayloads)
 	waitUDPPayloads(t, aAlt, []string{"explicit-override"})
 	waitUDPPayloads(t, bPrimary, udpSendPrimaryPayloads)
@@ -2358,11 +2573,7 @@ func TestUDPRecvAndRecvfrom(t *testing.T) {
 	// retained every payload the client sent, in send order (the client
 	// blocks on each echo reply before the next send), each from a loopback
 	// relay port.
-	want := []string{
-		"full-addr", "null-both", "null-addr", "null-len", "short-buffer",
-		"abcdefghij", "", "peekme", "unconn-recv", "connected-recv",
-		"connected-from", "",
-	}
+	want := udpRecvPayloads
 	records := waitUDPRecords(t, echo, len(want))
 	if len(records) != len(want) {
 		t.Fatalf("echo server recorded %d datagrams, want %d", len(records), len(want))
