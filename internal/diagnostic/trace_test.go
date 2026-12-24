@@ -57,4 +57,14 @@ func TestTrace(t *testing.T) {
 			t.Fatalf("missing %q: %q", want, args)
 		}
 	}
+	header, err := os.ReadFile(trace.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"broker is not traced", "UDP: connect/getsockname are shadow state",
+		"bind runs on a hidden reservation", "Broker routing/relay is untraced"} {
+		if !strings.Contains(string(header), want) {
+			t.Fatalf("missing %q in trace header: %s", want, header)
+		}
+	}
 }

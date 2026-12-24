@@ -430,6 +430,29 @@ exclusions, not necessarily leaks. Already-open/passed sockets, `io_uring` and
 other unobserved mechanisms need further analysis. The log does **not** give an
 automatic compatibility verdict, block connections or guarantee future behavior.
 
+For UDP the trace shows the shim-emulated calls of the application, never the
+network operations behind them. On a covered UDP descriptor `socket()` issues
+no `AF_INET` syscall: the visible lines are the shim's `AF_UNIX` control
+connection to `broker.sock` (the ASSOCIATE request) and the endpoint setup
+around it (`dup3`, `fcntl`). `connect()` changes shadow state only and makes
+no `connect` syscall; `getsockname()`/`getpeername()` are answered from shadow
+state with no syscall either. `bind()` never touches the endpoint fd: it
+appears in the trace only through the hidden reservation socket's own decoded
+`socket`/`bind` lines (plus its `setsockopt` reuse options and, for a zero
+port, `getsockname`) — including the automatic bind a first `connect()` or
+destination send performs. Datagram `sendto`/`sendmsg`/`recvfrom`/`recvmsg`
+are raw hex calls on the Unix endpoint: no payload or destination is decoded,
+and a successful send records only that a frame was queued toward the broker,
+not that it was routed or delivered.
+
+Everything the broker does is invisible in the trace: ASSOCIATE establishment,
+synthetic DNS reverse mapping, direct/proxy routing decisions, relay datagram
+forwarding, direct-route sends from broker-owned sockets, association loss and
+drop logging. Those failures surface as broker warnings on stderr (run without
+`--quiet`), e.g. `[pxy] datagram failed`, never in the strace log; the mock or
+real relay's traffic is the other place to observe it. A trace free of errors
+is therefore no evidence that any datagram reached its destination.
+
 Tracing adds overhead and can change timings, privilege handling and signal
 behavior. `strace -D` runs the tracer separately while the launcher process
 becomes the target, preserving its PID, parent relationship and exit status.
