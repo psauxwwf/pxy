@@ -1809,6 +1809,233 @@ static void test_poll_select_readiness(void) {
   alarm(0);
 }
 
+/* Stage 13.3: epoll is not intercepted, and under early activation (3.4) the
+ * covered fd is the final Unix endpoint from the moment socket() returns, so
+ * every epoll_ctl registration targets that endpoint, is never stale and
+ * needs no re-add; readiness is the kernel endpoint's own. Pinned kernel
+ * behavior (probe on Linux 7.3.10-200.fc44.x86_64): registrations are keyed
+ * by (open file description, fd number), so ADD of a dup'd number succeeds
+ * while ADD of the same number fails with EEXIST and both numbers are
+ * notified separately; a registration is released when the file's last
+ * reference closes, so a reused fd number (12.8) carries no stale entry, DEL
+ * through the reused number fails with ENOENT and a fresh ADD works. */
+static void test_epoll_readiness(void) {
+  int sv[2], tv[2], ep, d, number;
+  struct pxy_socket *obj, *fresh;
+  struct sockaddr_in src;
+  struct epoll_event ev[4];
+  unsigned char frame[64], buf[64];
+  size_t frame_len;
+  struct delayed_io job;
+  pthread_t thread;
+  long long started, waited;
+
+  alarm(30);
+
+  /* Registration at the earliest possible point: the endpoint is added to
+   * the epoll instance immediately after it comes to exist (the earliest a
+   * covered fd can be observed) and stays correct for its whole life. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&src, "203.0.113.9", 9000);
+  connect_test_socket(obj, &src);
+  number = sv[1];
+  CHECK((ep = epoll_create1(EPOLL_CLOEXEC)) >= 0);
+
+  /* Empty endpoint: exactly one event, EPOLLOUT only, no spurious
+   * readability. Level-triggered EPOLLOUT is reported on every wait while
+   * the endpoint can accept frames, so the bounded silent wait uses an
+   * EPOLLIN-only interest (the MOD also starts the re-registration checks
+   * below). */
+  ev[0].events = EPOLLIN | EPOLLOUT;
+  ev[0].data.fd = number;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, number, &ev[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].data.fd == number);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
+  ev[0].events = EPOLLIN;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, number, &ev[0]) == 0);
+  started = monotonic_ms();
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 100 && waited < 1000);
+
+  /* A queued broker frame raises EPOLLIN; level-triggered, every wait keeps
+   * reporting until the frame is consumed. */
+  frame_len = make_response_frame(frame, &src, "epoll-ready", 11, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].data.fd == number);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 11);
+  CHECK(memcmp(buf, "epoll-ready", 11) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 0);
+
+  /* A blocking epoll_wait wakes early when the fake broker writes a frame. */
+  job.fd = sv[0];
+  job.write = 1;
+  job.len = make_response_frame(job.frame, &src, "epoll-wake", 10, 0, 0);
+  job.delay_ms = 200;
+  CHECK(pthread_create(&thread, NULL, delayed_io_thread, &job) == 0);
+  started = monotonic_ms();
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  waited = monotonic_ms() - started;
+  CHECK(waited >= 150 && waited < 1500);
+  CHECK(ev[0].data.fd == number);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 10);
+  CHECK(memcmp(buf, "epoll-wake", 10) == 0);
+  CHECK(pthread_join(thread, NULL) == 0);
+
+  /* Re-registration: MOD widens the interest back to EPOLLIN|EPOLLOUT so
+   * write readiness returns; DEL removes the entry (a second DEL fails
+   * ENOENT) and ADD re-arms it. */
+  ev[0].events = EPOLLIN | EPOLLOUT;
+  ev[0].data.fd = number;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, number, &ev[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
+  frame_len = make_response_frame(frame, &src, "epoll-mod", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].events == (uint32_t)(EPOLLIN | EPOLLOUT));
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "epoll-mod", 9) == 0);
+  CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, number, NULL) == 0);
+  errno = 0;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, number, NULL) == -1 && errno == ENOENT);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 0);
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, number, &ev[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
+
+  /* Duplicated fds share the endpoint open file description: the dup'd
+   * number is a separate registration key, one frame is reported through
+   * both numbers, and removing the duplicate leaves the original working. */
+  CHECK((d = dup(number)) >= 0);
+  ev[0].events = EPOLLIN | EPOLLOUT;
+  ev[0].data.fd = d;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, d, &ev[0]) == 0);
+  errno = 0;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, number, &ev[0]) == -1 &&
+        errno == EEXIST);
+  frame_len = make_response_frame(frame, &src, "epoll-dup", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 2);
+  CHECK((ev[0].data.fd == number && ev[1].data.fd == d) ||
+        (ev[0].data.fd == d && ev[1].data.fd == number));
+  CHECK(ev[0].events == (uint32_t)(EPOLLIN | EPOLLOUT));
+  CHECK(ev[1].events == (uint32_t)(EPOLLIN | EPOLLOUT));
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "epoll-dup", 9) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 2);
+  CHECK(ev[0].events == (uint32_t)EPOLLOUT);
+  CHECK(ev[1].events == (uint32_t)EPOLLOUT);
+  CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, d, NULL) == 0);
+  frame_len = make_response_frame(frame, &src, "epoll-one", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].data.fd == number);
+  CHECK(ev[0].events == (uint32_t)(EPOLLIN | EPOLLOUT));
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "epoll-one", 9) == 0);
+  CHECK(close(d) == 0);
+
+  /* Broker close: EPOLLIN|EPOLLHUP while a frame is queued, level-triggered
+   * across waits, the frame is delivered first and the raw EOF maps to
+   * ECONNRESET on repeated receives (Stage 5.3). */
+  frame_len = make_response_frame(frame, &src, "epoll-hup", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(real_close(sv[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].data.fd == number);
+  CHECK((ev[0].events & EPOLLIN) != 0 && (ev[0].events & EPOLLHUP) != 0);
+  CHECK((ev[0].events & EPOLLERR) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK((ev[0].events & EPOLLIN) != 0 && (ev[0].events & EPOLLHUP) != 0);
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "epoll-hup", 9) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK((ev[0].events & EPOLLIN) != 0 && (ev[0].events & EPOLLHUP) != 0);
+  errno = 0;
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(errno == ECONNRESET);
+  errno = 0;
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == -1);
+  CHECK(errno == ECONNRESET);
+  CHECK(close(number) == 0);
+
+  /* Stage 12.8 fd-number reuse: the registration belongs to the endpoint's
+   * open file description and dies with its last close, so the new covered
+   * socket at the reused number starts unregistered: its frames do not fire
+   * the dead entry, DEL through the reused number fails ENOENT (the kernel
+   * looks up the new file), and a fresh ADD carries the new frames. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  make_addr(&src, "203.0.113.9", 9000);
+  connect_test_socket(obj, &src);
+  number = sv[1];
+  ev[0].events = EPOLLIN;
+  ev[0].data.fd = number;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, number, &ev[0]) == 0);
+  /* The replacement pair is created while the number is still taken. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, tv) == 0);
+  CHECK(close(number) == 0);
+  fresh = install_covered_endpoint(tv[1]);
+  connect_test_socket(fresh, &src);
+  CHECK(dup2(tv[1], number) == number);
+  frame_len = make_response_frame(frame, &src, "fresh-ep", 8, 0, 0);
+  send_test_record(tv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 200) == 0);
+  errno = 0;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, number, NULL) == -1 && errno == ENOENT);
+  ev[0].events = EPOLLIN | EPOLLOUT;
+  ev[0].data.fd = number;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, number, &ev[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+  CHECK(ev[0].data.fd == number);
+  CHECK(ev[0].events == (uint32_t)(EPOLLIN | EPOLLOUT));
+  CHECK(recv(number, buf, sizeof(buf), MSG_DONTWAIT) == 8);
+  CHECK(memcmp(buf, "fresh-ep", 8) == 0);
+  CHECK(close(number) == 0);
+  CHECK(close(tv[1]) == 0);
+  CHECK(real_close(tv[0]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* EPOLLET, minimal (13.4 compares edge and level in detail): the
+   * edge-triggered registration wakes once per arrival and the consumed
+   * edge does not re-fire while the frame waits unread. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  obj = install_covered_endpoint(sv[1]);
+  connect_test_socket(obj, &src);
+  ev[0].events = EPOLLIN | EPOLLET;
+  ev[0].data.fd = sv[1];
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &ev[0]) == 0);
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  frame_len = make_response_frame(frame, &src, "epoll-et", 8, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  CHECK(ev[0].data.fd == sv[1]);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 8);
+  CHECK(memcmp(buf, "epoll-et", 8) == 0);
+  frame_len = make_response_frame(frame, &src, "epoll-et2", 9, 0, 0);
+  send_test_record(sv[0], frame, frame_len);
+  CHECK(epoll_wait(ep, ev, 4, 2000) == 1);
+  CHECK(ev[0].events == (uint32_t)EPOLLIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 9);
+  CHECK(memcmp(buf, "epoll-et2", 9) == 0);
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  CHECK(close(ep) == 0);
+
+  alarm(0);
+}
+
 /* Zero-length datagrams: send(NULL, 0), sendto(NULL, 0) and sendmsg with no
  * or empty iovecs each produce one 8-byte frame, and every receive API
  * returns 0 for it (never EOF/EAGAIN) while keeping queue order. read() and
@@ -4934,6 +5161,7 @@ int main(int argc, char **argv) {
   test_dontwait_independent_of_nonblock();
   test_nonblock_contract();
   test_poll_select_readiness();
+  test_epoll_readiness();
   test_zero_length_datagrams();
   test_short_buffer_keeps_next_datagram();
   test_unsupported_flags_rejected_before_io();

@@ -985,6 +985,21 @@ func TestUDPPoll(t *testing.T) {
 	waitUDPPayloads(t, echo, []string{"poll-echo", "poll-select"})
 }
 
+func TestUDPEpoll(t *testing.T) {
+	// Stage 13.3 through the real broker: epoll is not intercepted either,
+	// and under early activation the fd is the final Unix endpoint from
+	// the moment socket() returns, so a registration made right after
+	// socket() is never stale and needs no re-add: the empty socket
+	// reports EPOLLOUT only, the echo reply wakes a blocking epoll_wait, a
+	// dup'd fd registered separately receives the same events, and an
+	// EPOLLET registration wakes once per arrival.
+	echo := localUDPEcho(t)
+	if out, err := invoke(t, directUDPConf(), "udp-epoll", "127.0.0.1", echo.port); err != nil {
+		t.Fatalf("UDP epoll client: %v\n%s", err, out)
+	}
+	waitUDPPayloads(t, echo, []string{"epoll-echo", "epoll-dup", "epoll-et"})
+}
+
 func TestUDPZeroPayload(t *testing.T) {
 	echo := localUDPEcho(t)
 	if out, err := invoke(t, directUDPConf(), "udp-zero", "127.0.0.1", echo.port); err != nil {

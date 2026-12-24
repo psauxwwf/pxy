@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -2093,6 +2094,91 @@ static void udp_poll_ops(const char *host, const char *port) {
 	CHECK(close(fd) == 0);
 }
 
+/* Stage 13.3 with the real broker: epoll is not intercepted either, and
+ * under early activation the fd is the final Unix endpoint from the moment
+ * socket() returns, so a registration made immediately after socket() is
+ * never stale and needs no re-add. The empty socket reports EPOLLOUT only
+ * and a bounded wait times out silent; the echo reply wakes a blocking
+ * epoll_wait; a dup'd fd is a separate registration key that receives the
+ * same events; an EPOLLET registration wakes once per arrival. */
+static void udp_epoll_ops(const char *host, const char *port) {
+	struct sockaddr_in echo =
+	    udp_addr(host, (unsigned short)strtoul(port, NULL, 10));
+	struct epoll_event ev[4];
+	char buf[64];
+	int fd, ep, d, nfds, rc;
+	ssize_t n;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	CHECK(fd >= 0);
+	check_udp_endpoint(fd);
+	CHECK((ep = epoll_create1(EPOLL_CLOEXEC)) >= 0);
+
+	/* Registration at the earliest possible point: the empty endpoint
+	 * reports EPOLLOUT only, and an EPOLLIN-only wait stays silent. */
+	ev[0].events = EPOLLIN | EPOLLOUT;
+	ev[0].data.fd = fd;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev[0]) == 0);
+	CHECK(epoll_wait(ep, ev, 4, 0) == 1);
+	CHECK(ev[0].data.fd == fd && ev[0].events == EPOLLOUT);
+	ev[0].events = EPOLLIN;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev[0]) == 0);
+	CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+
+	/* The echo reply wakes a blocking wait for the receive. */
+	CHECK(sendto(fd, "epoll-echo", 10, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 10);
+	do {
+		rc = epoll_wait(ep, ev, 4, 5000);
+	} while (rc < 0 && errno == EINTR);
+	CHECK(rc == 1 && ev[0].data.fd == fd && (ev[0].events & EPOLLIN));
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 10 && memcmp(buf, "epoll-echo", 10) == 0);
+
+	/* A dup'd fd registered separately receives the same events beside the
+	 * original number; removing the duplicate leaves the original working.
+	 * Both interests are EPOLLIN only, so nothing is pending at ADD time
+	 * and the wake is the reply's arrival, not write readiness. */
+	CHECK((d = dup(fd)) >= 0);
+	ev[0].events = EPOLLIN;
+	ev[0].data.fd = d;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, d, &ev[0]) == 0);
+	errno = 0;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev[0]) == -1 && errno == EEXIST);
+	CHECK(sendto(fd, "epoll-dup", 9, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 9);
+	do {
+		nfds = epoll_wait(ep, ev, 4, 5000);
+	} while (nfds < 0 && errno == EINTR);
+	CHECK(nfds == 2);
+	CHECK((ev[0].data.fd == fd && ev[1].data.fd == d) ||
+	      (ev[0].data.fd == d && ev[1].data.fd == fd));
+	CHECK(ev[0].events == EPOLLIN && ev[1].events == EPOLLIN);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 9 && memcmp(buf, "epoll-dup", 9) == 0);
+	CHECK(epoll_ctl(ep, EPOLL_CTL_DEL, d, NULL) == 0);
+	CHECK(close(d) == 0);
+
+	/* EPOLLET (minimal; 13.4 compares edge and level in detail): the
+	 * registration wakes once per arrival and the consumed edge does not
+	 * re-fire while the reply waits unread. */
+	ev[0].events = EPOLLIN | EPOLLET;
+	ev[0].data.fd = fd;
+	CHECK(epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev[0]) == 0);
+	CHECK(sendto(fd, "epoll-et", 8, 0, (struct sockaddr *)&echo,
+	             sizeof(echo)) == 8);
+	do {
+		rc = epoll_wait(ep, ev, 4, 5000);
+	} while (rc < 0 && errno == EINTR);
+	CHECK(rc == 1 && ev[0].data.fd == fd && ev[0].events == EPOLLIN);
+	CHECK(epoll_wait(ep, ev, 4, 150) == 0);
+	n = recv(fd, buf, sizeof(buf), 0);
+	CHECK(n == 8 && memcmp(buf, "epoll-et", 8) == 0);
+
+	CHECK(close(fd) == 0);
+	CHECK(close(ep) == 0);
+}
+
 /* MSG_PEEK (11.7): the next datagram is returned with its source without
  * being consumed, so repeated peeks and the following receive all see the
  * same data. Short buffers, MSG_TRUNC and zero-length datagrams follow the
@@ -2782,6 +2868,8 @@ int main(int argc, char **argv) {
 		udp_nonblock_ops(host, port);
 	} else if (!strcmp(mode, "udp-poll")) {
 		udp_poll_ops(host, port);
+	} else if (!strcmp(mode, "udp-epoll")) {
+		udp_epoll_ops(host, port);
 	} else if (!strcmp(mode, "udp-zero")) {
 		udp_zero_ops(host, port);
 	} else if (!strcmp(mode, "udp-short")) {
