@@ -423,20 +423,27 @@ func UDPAssociate(ctx context.Context, c config.Config, client *net.UDPAddr) (*U
 func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn, error) {
 	candidates := append([]config.Proxy(nil), c.Proxies...)
 	var lastErr error
+loop:
 	for len(candidates) > 0 {
 		var path []config.Proxy
+		var pathIdx []int
 		switch c.Mode {
-		case "strict":
-			path = candidates[:min(c.ChainLen, len(candidates))]
-		case "dynamic":
-			path = candidates[:min(c.ChainLen, len(candidates))]
+		case "strict", "dynamic":
+			n := min(c.ChainLen, len(candidates))
+			path = candidates[:n]
+			pathIdx = make([]int, n)
+			for i := range pathIdx {
+				pathIdx[i] = i
+			}
 		case "random":
 			if len(candidates) < c.ChainLen {
-				break
+				break loop
 			}
 			order := rand.Perm(len(candidates))
 			path = make([]config.Proxy, c.ChainLen)
+			pathIdx = make([]int, c.ChainLen)
 			for i := range path {
+				pathIdx[i] = order[i]
 				path[i] = candidates[order[i]]
 			}
 		default:
@@ -450,13 +457,8 @@ func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn
 		if c.Mode == "strict" || failed < 0 || ctx.Err() != nil {
 			return nil, err
 		}
-		bad := path[failed]
-		for i, p := range candidates {
-			if p == bad {
-				candidates = append(candidates[:i], candidates[i+1:]...)
-				break
-			}
-		}
+		i := pathIdx[failed]
+		candidates = append(candidates[:i], candidates[i+1:]...)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("not enough proxies")

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -440,4 +441,97 @@ func TestDialDynamicRespectsChainLenAndReplenishes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestDialRandomInsufficientCandidatesAfterFailure ensures a random chain that
+// drops a failed proxy but no longer has ChainLen candidates stops retrying and
+// reports the last attempt error instead of attempting an empty path.
+func TestDialRandomInsufficientCandidatesAfterFailure(t *testing.T) {
+	targetSrv := startTCPServer(t, handleEcho)
+	brokenSrv := startTCPServer(t, handleBrokenSocks5Handshake)
+	workingSrv := startTCPServer(t, handleForwardSocks5)
+	brokenHost, brokenPort := brokenSrv.hostPort()
+	workingHost, workingPort := workingSrv.hostPort()
+	targetHost, targetPort := targetSrv.hostPort()
+
+	c := dialTestConfig(
+		config.Proxy{Type: "socks5", Host: brokenHost, Port: brokenPort},
+		config.Proxy{Type: "socks5", Host: workingHost, Port: workingPort},
+	)
+	c.Mode = "random"
+	c.ChainLen = 2
+
+	_, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err == nil {
+		t.Fatal("Dial succeeded through a broken random chain")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "chain unavailable") {
+		t.Fatalf("error = %q, want chain unavailable", msg)
+	}
+	if strings.Contains(msg, "empty proxy chain") {
+		t.Fatalf("error = %q, must not report empty proxy chain", msg)
+	}
+	brokenAddr := net.JoinHostPort(brokenHost, strconv.Itoa(brokenPort))
+	if !strings.Contains(msg, brokenAddr) {
+		t.Fatalf("error = %q, want last proxy error mentioning %s", msg, brokenAddr)
+	}
+}
+
+func TestDialRandomInitialInsufficientCandidates(t *testing.T) {
+	targetSrv := startTCPServer(t, handleEcho)
+	workingSrv := startTCPServer(t, handleForwardSocks5)
+	workingHost, workingPort := workingSrv.hostPort()
+	targetHost, targetPort := targetSrv.hostPort()
+
+	c := dialTestConfig(config.Proxy{Type: "socks5", Host: workingHost, Port: workingPort})
+	c.Mode = "random"
+	c.ChainLen = 2
+
+	_, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err == nil {
+		t.Fatal("Dial succeeded with too few random candidates")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "chain unavailable") || !strings.Contains(msg, "not enough proxies") {
+		t.Fatalf("error = %q, want chain unavailable wrapping not enough proxies", msg)
+	}
+	if got := workingSrv.count.Load(); got != 0 {
+		t.Fatalf("working proxy connections = %d, want 0", got)
+	}
+}
+
+// TestDialDynamicRemovesExactDuplicateCandidate ensures a failed duplicate
+// proxy entry is removed by its exact candidate index rather than by value.
+// With dynamic mode the candidate order determines which proxy is retried first.
+func TestDialDynamicRemovesExactDuplicateCandidate(t *testing.T) {
+	targetSrv := startTCPServer(t, handleEcho)
+	var firstConnections atomic.Int32
+	aSrv := startTCPServer(t, func(conn net.Conn) error {
+		if firstConnections.Add(1) == 1 {
+			return handleForwardSocks5(conn)
+		}
+		return handleBrokenSocks5Handshake(conn)
+	})
+	bSrv := startTCPServer(t, handleForwardSocks5)
+	aHost, aPort := aSrv.hostPort()
+	bHost, bPort := bSrv.hostPort()
+	targetHost, targetPort := targetSrv.hostPort()
+
+	a := config.Proxy{Type: "socks5", Host: aHost, Port: aPort}
+	b := config.Proxy{Type: "socks5", Host: bHost, Port: bPort}
+	c := dialTestConfig(a, b, a)
+	c.Mode = "dynamic"
+	c.ChainLen = 3
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("Dial through dynamic duplicate chain: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+
+	if got := bSrv.count.Load(); got != 2 {
+		t.Fatalf("working proxy connections = %d, want 2 (exact duplicate removal)", got)
+	}
 }
