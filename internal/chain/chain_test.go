@@ -114,6 +114,7 @@ func TestSocks5NegotiateUserPass(t *testing.T) {
 		{"eof-auth-reply", []byte{5, 2}, nil, true, "", io.EOF},
 		{"wrong-method-version", []byte{4, 0}, nil, false, "method reply has version 4, want 5", nil},
 		{"unsupported-method", []byte{5, 1}, nil, false, "unsupported authentication method 1", nil},
+		{"method-rejection", []byte{5, 0xff}, nil, false, "no acceptable authentication method", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := negotiateOverPipe(t, p, func(conn net.Conn) error {
@@ -146,6 +147,83 @@ func TestSocks5NegotiateUserPass(t *testing.T) {
 					t.Fatalf("got %v, want %v", err, tc.isErr)
 				}
 				return
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestSocks5AuthServerValidatesCredentials checks the username/password
+// subnegotiation against a server that parses it per RFC 1929 (VER, ULEN,
+// UNAME, PLEN, PASSWD) and validates the credentials instead of comparing a
+// fixed byte array: the configured credentials must arrive verbatim and a
+// wrong password must be rejected with status 1.
+func TestSocks5AuthServerValidatesCredentials(t *testing.T) {
+	const (
+		user = "alice"
+		pass = "s3cr3t"
+	)
+	for _, tc := range []struct {
+		name       string
+		clientPass string
+		wantErr    string
+	}{
+		{"matching-password", pass, ""},
+		{"wrong-password", "hunter2", "SOCKS5 authentication failed (status 1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := negotiateOverPipe(t, config.Proxy{User: user, Password: tc.clientPass}, func(conn net.Conn) error {
+				if err := readExpect(conn, []byte{5, 2, 0, 2}); err != nil {
+					return err
+				}
+				if err := writeAll(conn, []byte{5, 2}); err != nil {
+					return err
+				}
+				ver, err := read(conn, 1)
+				if err != nil {
+					return err
+				}
+				if ver[0] != 1 {
+					return fmt.Errorf("auth VER %d, want 1", ver[0])
+				}
+				ulen, err := read(conn, 1)
+				if err != nil {
+					return err
+				}
+				uname, err := read(conn, int(ulen[0]))
+				if err != nil {
+					return err
+				}
+				plen, err := read(conn, 1)
+				if err != nil {
+					return err
+				}
+				passwd, err := read(conn, int(plen[0]))
+				if err != nil {
+					return err
+				}
+				if int(ulen[0]) != len(uname) || int(plen[0]) != len(passwd) {
+					return fmt.Errorf("auth lengths inconsistent: ulen %d, plen %d", ulen[0], plen[0])
+				}
+				if string(uname) != user || string(passwd) != pass {
+					return writeAll(conn, []byte{1, 1})
+				}
+				return writeAll(conn, []byte{1, 0})
+			})
+			if err != nil {
+				for _, secret := range []string{user, tc.clientPass} {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("error %q leaks credential %q", err, secret)
+					}
+				}
 			}
 			if tc.wantErr == "" {
 				if err != nil {
@@ -872,6 +950,134 @@ func TestUDPAssociateHandshakeUsesReadTimeout(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("handshake timeout took too long: %v", elapsed)
+	}
+}
+
+// udpAssociateWithServer runs one UDPAssociate attempt against a one-shot mock
+// SOCKS5 server on a real TCP listener and returns the client error. It fails
+// the test if the client unexpectedly succeeds, if the server goroutine hangs
+// or if the attempt is not bounded by the configured timeouts.
+func udpAssociateWithServer(t *testing.T, p config.Proxy, server func(net.Conn) error) error {
+	t.Helper()
+	p.Type = "socks5"
+	p.Host = "127.0.0.1"
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	p.Port = listener.Addr().(*net.TCPAddr).Port
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		serverDone <- server(conn)
+	}()
+	c := config.Defaults()
+	c.Proxies = []config.Proxy{p}
+	c.ConnectTimeout = time.Second
+	c.ReadTimeout = time.Second
+	start := time.Now()
+	relay, err := UDPAssociate(context.Background(), c, nil)
+	if err == nil {
+		relay.Control.Close()
+		t.Fatal("UDPAssociate succeeded, want error")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("connection drop took %v, timeouts not bounded", elapsed)
+	}
+	select {
+	case serverErr := <-serverDone:
+		if serverErr != nil {
+			t.Fatal(serverErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mock SOCKS5 server did not finish")
+	}
+	return err
+}
+
+// TestUDPAssociateConnectionDrop verifies that a server closing the TCP
+// connection at any point of the handshake produces an error instead of a
+// hang: on accept, while the client waits for the authentication reply, and
+// after a successful auth while the client waits for the UDP ASSOCIATE reply.
+func TestUDPAssociateConnectionDrop(t *testing.T) {
+	const (
+		user = "alice"
+		pass = "s3cr3t"
+	)
+	wantAuth := []byte{1, 5, 'a', 'l', 'i', 'c', 'e', 6, 's', '3', 'c', 'r', '3', 't'}
+	for _, tc := range []struct {
+		name    string
+		proxy   config.Proxy
+		server  func(net.Conn) error
+		isErr   error
+		wantErr string
+	}{
+		{
+			// Close before reading the greeting; the client must not hang.
+			name:   "close-on-accept",
+			server: func(net.Conn) error { return nil },
+		},
+		{
+			// Read the auth request, then drop before replying.
+			name:  "drop-during-auth",
+			proxy: config.Proxy{User: user, Password: pass},
+			server: func(conn net.Conn) error {
+				if err := readExpect(conn, []byte{5, 2, 0, 2}); err != nil {
+					return err
+				}
+				if err := writeAll(conn, []byte{5, 2}); err != nil {
+					return err
+				}
+				return readExpect(conn, wantAuth)
+			},
+			isErr: io.EOF,
+		},
+		{
+			// Complete the auth, read the UDP ASSOCIATE request, then drop
+			// before sending the reply.
+			name:  "drop-before-associate-reply",
+			proxy: config.Proxy{User: user, Password: pass},
+			server: func(conn net.Conn) error {
+				if err := readExpect(conn, []byte{5, 2, 0, 2}); err != nil {
+					return err
+				}
+				if err := writeAll(conn, []byte{5, 2}); err != nil {
+					return err
+				}
+				if err := readExpect(conn, wantAuth); err != nil {
+					return err
+				}
+				if err := writeAll(conn, []byte{1, 0}); err != nil {
+					return err
+				}
+				req, err := read(conn, 10)
+				if err != nil {
+					return err
+				}
+				if req[0] != 5 || req[1] != 3 || req[2] != 0 || req[3] != 1 {
+					return fmt.Errorf("unexpected UDP ASSOCIATE request %x", req)
+				}
+				return nil
+			},
+			isErr:   io.EOF,
+			wantErr: "SOCKS5 UDP ASSOCIATE reply header",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := udpAssociateWithServer(t, tc.proxy, tc.server)
+			if tc.isErr != nil && !errors.Is(err, tc.isErr) {
+				t.Fatalf("got %v, want %v", err, tc.isErr)
+			}
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
