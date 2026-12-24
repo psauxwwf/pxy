@@ -810,7 +810,10 @@ refer to the detailed checklist in `TODO.md`.
 | `dup` / `dup2` / `dup3` / `fcntl(F_DUPFD*)` | Emulated | Descriptors share one socket object/state and refcount; fd replacement and `FD_CLOEXEC` follow Linux; closing one copy keeps object/association alive. | 12.4, 16.6 | Shared state is per-process shim memory; fork/exec and kernel epoll identity details fixed in 2.9. |
 | `poll` / `select` / `epoll` | Supported | Readiness reflects application-side datagrams queued on the Unix endpoint; nonblocking and timeouts honored. Because activation is early at `socket()`, `epoll_ctl` registrations always target the final endpoint and need no re-add; `dup` registrations follow 3.3. | 13.1–13.4, 16.7 | A dead association fails its socket and never replaces the fd (Stage 6.8), so the 3.3 stale-registration limitation does not apply. Direct `io_uring` uncovered. |
 | `sendmmsg` / `recvmmsg` | Deferred | Intercepted on covered UDP fds and fail explicitly with `ENOSYS` so there is no direct bypass; multiple datagrams not supported in MVP. | 13.5, 13.6, 15.9 | Vector batching/partial success not implemented; 13.5 confirmed the explicit-reject decision with native pass-through on non-covered fds, positive batching support stays out of MVP. |
-| `shutdown` | Error | On covered UDP fd returns `EOPNOTSUPP`; does not forward `shutdown` to the Unix endpoint, peer/filter/association stay unchanged. | 13.6, 16.7 | Linux connected-UDP shutdown semantics emulated only as explicit error; apps relying on it unsupported. |
+| `splice` | Error | Intercepted on covered UDP fds and fails explicitly with `ENOSYS` whichever descriptor argument is covered, for any length (including 0), offsets and flags: through the Unix endpoint a splice from a pipe would inject raw unframed bytes into the association and a splice to a pipe can block forever. Non-covered descriptors keep native splice. | 13.6 | Kernel splice between a pipe and a connected UDP socket can succeed natively, so endpoint rejection (13.5 convention) is required rather than reliance on kernel errors; direct syscalls uncovered. |
+| `sendfile` / `sendfile64` | Error | Intercepted on covered UDP fds and fail explicitly with `ENOSYS` for either descriptor argument and any count (including 0): with a rewound regular file the endpoint otherwise reports a success while accepting raw unframed bytes. Non-covered descriptors keep native sendfile. | 13.6 | Same 13.5 explicit-reject convention; regular files are unaffected. |
+| `shutdown` | Error | On covered UDP fd returns `EOPNOTSUPP`; does not forward `shutdown` to the Unix endpoint, peer/filter/association stay unchanged. Every `how` value is rejected before validation. | 13.6, 16.7 | Linux connected-UDP shutdown semantics emulated only as explicit error; apps relying on it unsupported. Without interception `SHUT_WR`/`SHUT_RDWR` would deliver EOF to the broker and silently tear the association down. |
+| `ioctl` | Deferred | Not intercepted on covered fds: the request observes the Unix endpoint. `FIONREAD` reports the total bytes queued on the endpoint across frames, each including its 8-byte header (13.6 pins `(8+3)+(8+5) = 24`), never the next datagram's payload length; `SIOCATMARK`/`sockatmark` fail with `EOPNOTSUPP`; other requests act on the Unix endpoint. | 13.6 | Documented endpoint deviation: a real IPv4 UDP socket reports the next datagram's payload length in `FIONREAD`. No shim translation is promised in the MVP. |
 | `socket` | Supported | See `socket(AF_INET, SOCK_DGRAM, ...)` above; created sockets are covered and early-activated immediately in `socket()` per Stage 3.4. | 15.5–15.7 | Same as above. |
 
 ### Flags and ancillary data
@@ -1525,10 +1528,12 @@ socket, and transparency is limited by the covered shim contract:
   socket (2.9). The reservation fd is always `FD_CLOEXEC`.
 - **Direct syscalls and uncaptured APIs:** calls made without passing through
   the intercepted libc API (raw syscalls, `io_uring`, or sockets created outside
-  the shim) act on the Unix endpoint or bypass proxying entirely. `splice`,
-  `sendfile` and `mmap`-based/direct fd paths are not translated by the shim;
-  they observe the Unix object rather than an IPv4 datagram endpoint, so they
-  are excluded from the covered path.
+  the shim) act on the Unix endpoint or bypass proxying entirely. `splice` and
+  `sendfile` are intercepted on covered fds and fail with `ENOSYS` (2.8, 13.6),
+  because through the Unix endpoint they would inject raw unframed bytes or
+  block instead of observing an IPv4 datagram endpoint; `mmap`-based and other
+  direct fd paths are not translated, observe the Unix object, and are excluded
+  from the covered path.
 - **Event-loop semantics:** initial `epoll`/`poll`/`select` readiness refers to
   the Unix endpoint queue and is valid without re-add because activation
   happened before registration. Duplicates still follow Linux's

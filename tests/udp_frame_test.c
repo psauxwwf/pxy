@@ -2848,6 +2848,220 @@ static void test_mmsg_covered_reject_and_native_passthrough(void) {
   CHECK(close(ns[0]) == 0 && close(ns[1]) == 0);
 }
 
+/* Stage 13.6: calls outside the API matrix that could still touch a covered
+ * UDP fd either fail explicitly through a hook or fail natively in the
+ * kernel. None may inject raw unframed bytes into the association,
+ * half-close or fake-EOF the endpoint, re-point it, hang, or report a fake
+ * success. Kernel-observed behavior of the non-intercepted calls (probe on
+ * Linux, docs/udp-design.md 2.8) is pinned so a future libc/kernel change
+ * cannot silently turn a clean failure into a bypass. */
+static void test_uncovered_calls_no_bypass(void) {
+  int sv[2], pf[2], ns[2], us, amount;
+  struct sockaddr_in dest, sa;
+  unsigned char frame[64], buf[32];
+  socklen_t sl;
+  size_t len;
+  off64_t off64;
+
+  CHECK(real_shutdown != NULL && real_splice != NULL &&
+        real_sendfile != NULL && real_sendfile64 != NULL);
+
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  struct pxy_socket *obj = install_covered_endpoint(sv[1]);
+  make_addr(&dest, "192.0.2.60", 6060);
+  connect_test_socket(obj, &dest);
+
+  /* shutdown is never forwarded: every how value, including an invalid one,
+   * fails EOPNOTSUPP, the broker peer observes neither EOF nor data, and the
+   * endpoint keeps working framed in both directions. */
+  errno = 0;
+  CHECK(shutdown(sv[1], SHUT_WR) == -1 && errno == EOPNOTSUPP);
+  errno = 0;
+  CHECK(shutdown(sv[1], SHUT_RD) == -1 && errno == EOPNOTSUPP);
+  errno = 0;
+  CHECK(shutdown(sv[1], SHUT_RDWR) == -1 && errno == EOPNOTSUPP);
+  errno = 0;
+  CHECK(shutdown(sv[1], 99) == -1 && errno == EOPNOTSUPP);
+  expect_endpoint_empty(sv[0]);
+  CHECK(send(sv[1], "alive", 5, 0) == 5);
+  CHECK(real_recv(sv[0], buf, sizeof(buf), MSG_DONTWAIT) == 13);
+  len = make_response_frame(frame, &dest, "back", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 4 &&
+        memcmp(buf, "back", 4) == 0);
+
+  /* splice into the covered fd would inject raw unframed bytes past the
+   * 8-byte framing: rejected unconditionally, for either descriptor
+   * argument, any length (including zero), offsets and flags. */
+  CHECK(pipe(pf) == 0);
+  CHECK(write(pf[1], "RAWPIPE", 7) == 7);
+  errno = 0;
+  CHECK(splice(pf[0], NULL, sv[1], NULL, 7, 0) == -1 && errno == ENOSYS);
+  expect_endpoint_empty(sv[0]);
+  errno = 0;
+  CHECK(splice(pf[0], NULL, sv[1], NULL, 0, 0) == -1 && errno == ENOSYS);
+  expect_endpoint_empty(sv[0]);
+  char spath[] = "/tmp/udp_frame_136_XXXXXX";
+  int sfd = mkstemp(spath);
+  CHECK(sfd >= 0);
+  CHECK(unlink(spath) == 0);
+  CHECK(write(sfd, "FILEDATA", 8) == 8);
+  CHECK(lseek(sfd, 0, SEEK_SET) == 0);
+  off64 = 0;
+  errno = 0;
+  CHECK(splice(sfd, &off64, sv[1], NULL, 8, SPLICE_F_MOVE) == -1 &&
+        errno == ENOSYS);
+  expect_endpoint_empty(sv[0]);
+  /* sendfile with a rewound regular file would report success while moving
+   * 8 raw bytes into the endpoint; both wrappers reject both directions. */
+  CHECK(lseek(sfd, 0, SEEK_SET) == 0);
+  errno = 0;
+  CHECK(sendfile(sv[1], sfd, NULL, 8) == -1 && errno == ENOSYS);
+  expect_endpoint_empty(sv[0]);
+  off64 = 0;
+  errno = 0;
+  CHECK(sendfile64(sv[1], sfd, &off64, 8) == -1 && errno == ENOSYS);
+  expect_endpoint_empty(sv[0]);
+  errno = 0;
+  CHECK(sendfile(sfd, sv[1], NULL, 8) == -1 && errno == ENOSYS);
+  CHECK(close(sfd) == 0);
+
+  /* splice out of the covered fd can block forever on a blocking endpoint;
+   * nothing reaches the pipe and the queued datagram survives untouched. */
+  len = make_response_frame(frame, &dest, "kept", 4, 0, 0);
+  send_test_record(sv[0], frame, len);
+  errno = 0;
+  CHECK(splice(sv[1], NULL, pf[1], NULL, 64, 0) == -1 && errno == ENOSYS);
+  /* Drain the leftover RAWPIPE bytes so only a rejected splice could have
+   * added anything to the pipe. */
+  CHECK(read(pf[0], buf, sizeof(buf)) == 7 &&
+        memcmp(buf, "RAWPIPE", 7) == 0);
+  int pfl = fcntl(pf[0], F_GETFL);
+  CHECK(pfl != -1 && fcntl(pf[0], F_SETFL, pfl | O_NONBLOCK) == 0);
+  errno = 0;
+  CHECK(read(pf[0], buf, sizeof(buf)) == -1 && IS_EAGAIN);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT) == 4 &&
+        memcmp(buf, "kept", 4) == 0);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 4);
+  CHECK(close(pf[0]) == 0 && close(pf[1]) == 0);
+
+  /* ioctl is not intercepted; its endpoint behavior is the documented
+   * deviation: FIONREAD reports the total queued bytes including every
+   * frame's 8-byte header (24 = (8+3) + (8+5)), not the next datagram's
+   * payload length. */
+  len = make_response_frame(frame, &dest, "abc", 3, 0, 0);
+  send_test_record(sv[0], frame, len);
+  len = make_response_frame(frame, &dest, "abcde", 5, 0, 0);
+  send_test_record(sv[0], frame, len);
+  amount = -1;
+  errno = 0;
+  CHECK(ioctl(sv[1], FIONREAD, &amount) == 0 && amount == 24);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 3);
+  amount = -1;
+  errno = 0;
+  CHECK(ioctl(sv[1], FIONREAD, &amount) == 0 && amount == 13);
+  CHECK(recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 5);
+
+  /* A real IPv4 UDP socket reports the payload length instead; pin the
+   * contrast that defines the deviation above. */
+  us = real_socket(AF_INET, SOCK_DGRAM, 0);
+  CHECK(us >= 0);
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = 0;
+  CHECK(real_bind(us, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+  sl = sizeof(sa);
+  CHECK(real_getsockname(us, (struct sockaddr *)&sa, &sl) == 0);
+  CHECK(real_sendto(us, "UDP123", 6, 0, (const struct sockaddr *)&sa, sl) ==
+        6);
+  amount = -1;
+  errno = 0;
+  CHECK(ioctl(us, FIONREAD, &amount) == 0 && amount == 6);
+  CHECK(real_close(us) == 0);
+
+  /* Out-of-band marks do not exist on the endpoint: EOPNOTSUPP, as the
+   * kernel reports SIOCATMARK on AF_UNIX seqpacket sockets. */
+  errno = 0;
+  CHECK(sockatmark(sv[1]) == -1 && errno == EOPNOTSUPP);
+  errno = 0;
+  amount = -1;
+  CHECK(ioctl(sv[1], SIOCATMARK, &amount) == -1 && errno == EOPNOTSUPP);
+
+  /* Listening and accepting fail natively on the datagram endpoint
+   * (EINVAL), and random-access I/O fails with ESPIPE; no shim action is
+   * needed and none of them can leak or re-point the fd. */
+  errno = 0;
+  CHECK(listen(sv[1], 1) == -1 && errno == EINVAL);
+  errno = 0;
+  CHECK(accept(sv[1], NULL, NULL) == -1 && errno == EINVAL);
+  errno = 0;
+  CHECK(accept4(sv[1], NULL, NULL, 0) == -1 && errno == EINVAL);
+  errno = 0;
+  CHECK(pread(sv[1], buf, 4, 0) == -1 && errno == ESPIPE);
+  errno = 0;
+  CHECK(pwrite(sv[1], "x", 1, 0) == -1 && errno == ESPIPE);
+
+  /* tee needs two pipes and vmsplice needs a pipe fd: clean native
+   * failures on the covered fd, nothing sent or received. */
+  CHECK(pipe(pf) == 0);
+  struct iovec vio = {(void *)"VMS", 3};
+  errno = 0;
+  CHECK(tee(sv[1], pf[1], 64, 0) == -1 && errno == EINVAL);
+  errno = 0;
+  CHECK(vmsplice(sv[1], &vio, 1, 0) == -1 && errno == EBADF);
+  expect_endpoint_empty(sv[0]);
+  CHECK(close(pf[0]) == 0 && close(pf[1]) == 0);
+
+  /* The connect hook rejects non-IPv4 families with EAFNOSUPPORT before the
+   * kernel could re-point the endpoint at another Unix socket; the
+   * association peer is unchanged. */
+  struct sockaddr_un un;
+  memset(&un, 0, sizeof(un));
+  un.sun_family = AF_UNIX;
+  strcpy(un.sun_path, "/tmp/udp_frame_136_missing.sock");
+  errno = 0;
+  CHECK(connect(sv[1], (const struct sockaddr *)&un, sizeof(un)) == -1 &&
+        errno == EAFNOSUPPORT);
+  CHECK(send(sv[1], "still", 5, 0) == 5);
+  CHECK(real_recv(sv[0], buf, sizeof(buf), MSG_DONTWAIT) == 13);
+  CHECK(buf[0] == UDP_FLAG_DEST && buf[1] == 0 &&
+        memcmp(buf + 8, "still", 5) == 0);
+
+  CHECK(close(sv[1]) == 0);
+  CHECK(real_close(sv[0]) == 0);
+
+  /* Non-covered descriptors keep the native semantics: shutdown still
+   * half-closes a plain Unix socket, and splice/sendfile still move bytes
+   * between non-covered fds. */
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ns) == 0);
+  CHECK(shutdown(ns[0], SHUT_WR) == 0);
+  CHECK(recv(ns[1], buf, sizeof(buf), MSG_DONTWAIT) == 0);
+  CHECK(close(ns[0]) == 0 && close(ns[1]) == 0);
+
+  char npath[] = "/tmp/udp_frame_136_XXXXXX";
+  int nfd = mkstemp(npath);
+  CHECK(nfd >= 0);
+  CHECK(unlink(npath) == 0);
+  CHECK(write(nfd, "SPLICED!", 8) == 8);
+  CHECK(lseek(nfd, 0, SEEK_SET) == 0);
+  CHECK(pipe(pf) == 0);
+  errno = 0;
+  CHECK(splice(nfd, NULL, pf[1], NULL, 8, 0) == 8);
+  CHECK(read(pf[0], buf, sizeof(buf)) == 8 && memcmp(buf, "SPLICED!", 8) == 0);
+  CHECK(close(pf[0]) == 0 && close(pf[1]) == 0);
+  CHECK(lseek(nfd, 0, SEEK_SET) == 0);
+  char dpath[] = "/tmp/udp_frame_136_XXXXXX";
+  int dst = mkstemp(dpath);
+  CHECK(dst >= 0);
+  CHECK(unlink(dpath) == 0);
+  CHECK(sendfile(dst, nfd, NULL, 8) == 8);
+  CHECK(lseek(nfd, 0, SEEK_SET) == 0);
+  off64 = 0;
+  CHECK(sendfile64(dst, nfd, &off64, 8) == 8);
+  CHECK(close(nfd) == 0 && close(dst) == 0);
+}
+
 /* MSG_NOSIGNAL is honoured and in fact implied: every send reports a dead
  * endpoint as EPIPE/ECONNRESET instead of raising SIGPIPE, which UDP sockets
  * never do on Linux either. The process would be killed if one did. Flags are
@@ -5392,6 +5606,7 @@ int main(int argc, char **argv) {
   test_short_buffer_keeps_next_datagram();
   test_unsupported_flags_rejected_before_io();
   test_mmsg_covered_reject_and_native_passthrough();
+  test_uncovered_calls_no_bypass();
   test_send_never_raises_sigpipe();
   test_sendmsg_refuses_ancillary_data();
   test_recvmsg_reports_no_ancillary_data();

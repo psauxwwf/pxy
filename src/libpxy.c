@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -266,6 +267,10 @@ static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int);
 static int (*real_recvmmsg)(int, struct mmsghdr *, unsigned int, int,
                             struct timespec *);
 static int (*real_shutdown)(int, int);
+static ssize_t (*real_splice)(int, off64_t *, int, off64_t *, size_t,
+                              unsigned int);
+static ssize_t (*real_sendfile)(int, int, off_t *, size_t);
+static ssize_t (*real_sendfile64)(int, int, off64_t *, size_t);
 
 /* Probe a descriptor that has not been replaced yet (for example an inherited
  * native socket). Uses the real libc pointer so it is safe from within hooks
@@ -330,6 +335,9 @@ static void initialize(void) {
   real_sendmmsg = symbol("sendmmsg");
   real_recvmmsg = symbol("recvmmsg");
   real_shutdown = symbol("shutdown");
+  real_splice = symbol("splice");
+  real_sendfile = symbol("sendfile");
+  real_sendfile64 = symbol("sendfile64");
   pxy_state_init();
 }
 
@@ -2462,6 +2470,108 @@ int recvmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
     }
   }
   return real_recvmmsg(fd, msgvec, vlen, flags, timeout);
+}
+
+/* Stage 13.6: remaining calls that could touch a covered UDP fd but are
+ * outside the API matrix (2.8) fail explicitly instead of reaching the Unix
+ * endpoint. shutdown() is never forwarded: SHUT_WR/SHUT_RDWR would deliver
+ * EOF to the broker, silently tearing the association down, and SHUT_RD
+ * fakes EOF for later reads, so every how value is rejected with EOPNOTSUPP
+ * (API matrix 2.8) and peer/filter/association state stays unchanged.
+ * splice() and sendfile()/sendfile64() are rejected with ENOSYS on the
+ * Stage 13.5 convention: through the seqpacket endpoint a splice from a pipe
+ * would inject raw unframed bytes into the association, a splice to a pipe
+ * can block forever, and sendfile reports a success that transfers nothing.
+ * Both descriptor arguments are checked, so neither end of the operation may
+ * be a covered fd, whatever the other end, length or flags. Other
+ * descriptors keep the native libc calls. */
+int shutdown(int fd, int how) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = EOPNOTSUPP;
+      return -1;
+    }
+  }
+  return real_shutdown(fd, how);
+}
+
+ssize_t splice(int fd_in, off64_t *off_in, int fd_out, off64_t *off_out,
+               size_t len, unsigned int flags) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(fd_in, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+    pinned = pxy_table_pin(fd_out, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+  }
+  return real_splice(fd_in, off_in, fd_out, off_out, len, flags);
+}
+
+ssize_t sendfile(int out_fd, int in_fd, off_t *offset, size_t count) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(out_fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+    pinned = pxy_table_pin(in_fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+  }
+  return real_sendfile(out_fd, in_fd, offset, count);
+}
+
+ssize_t sendfile64(int out_fd, int in_fd, off64_t *offset, size_t count) {
+  pthread_once(&once, initialize);
+  if (pxy_internal_depth == 0) {
+    struct pxy_fd_ref ref;
+    int pinned = pxy_table_pin(out_fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+    pinned = pxy_table_pin(in_fd, &ref);
+    if (pinned < 0)
+      return -1;
+    if (pinned > 0) {
+      pxy_fd_ref_unpin(&ref);
+      errno = ENOSYS;
+      return -1;
+    }
+  }
+  return real_sendfile64(out_fd, in_fd, offset, count);
 }
 
 ssize_t read(int fd, void *buf, size_t len) {
