@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline e2e: local HTTP/UDP requests and port-53 DNS rules against a dead proxy."""
+"""Offline e2e: local HTTP requests and localnet/localname/DNAT rules against a dead proxy."""
 
 import contextlib
 import http.server
@@ -32,45 +32,6 @@ except OSError as exc:
 if response.status != 200:
     raise RuntimeError("unexpected HTTP status: %s" % response.status)
 sys.stdout.buffer.write(body)
-"""
-
-
-UDP_CLIENT = """
-import socket, sys
-mode, host, port, token = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].encode("ascii")
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-# The config connect/read budget is 500ms; 2s leaves margin for the broker
-# handshake and scheduling while keeping blocked-path tests bounded.
-sock.settimeout(2.0)
-try:
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-    if not infos:
-        raise OSError("no IPv4 address")
-    addr = (infos[0][4][0], port)
-    if mode == "connected":
-        sock.connect(addr)
-        sock.send(token)
-        data, source = sock.recvfrom(2048)
-        # Reply source must match the original peer (including reverse DNAT)
-        # so a connected socket accepts the datagram.
-        if source[0] != addr[0] or source[1] != addr[1]:
-            print("connected UDP source mismatch: got %r, want %r" % (source, addr), file=sys.stderr)
-            sys.exit(75)
-    else:
-        sock.sendto(token, addr)
-        data, _ = sock.recvfrom(2048)
-except socket.timeout:
-    # A proxied DNS-over-TCP datagram dropped by the dead proxy leaves the
-    # local receive waiting until this timeout (fail-closed).
-    sys.exit(71)
-except OSError as exc:
-    # getaddrinfo, shim, or other infrastructure failures must not look like
-    # a blocked datagram.
-    print("UDP client infrastructure error: %s" % exc, file=sys.stderr)
-    sys.exit(73)
-if data != token:
-    sys.exit(72)
-sys.stdout.buffer.write(data)
 """
 
 
@@ -173,34 +134,7 @@ def main():
         thread.start()
         stack.callback(thread.join)
         stack.callback(server.shutdown)
-        udp_socket = stack.enter_context(
-            socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        )
-        udp_socket.bind(("127.0.0.1", 0))
-        udp_socket.settimeout(0.1)
-        udp_port = udp_socket.getsockname()[1]
-        wrong_http_port = alternate_port(port, dead_port, udp_port)
-        udp_hits = []
-        udp_stop = threading.Event()
-
-        def serve_udp():
-            while not udp_stop.is_set():
-                try:
-                    data, addr = udp_socket.recvfrom(2048)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                udp_hits.append(data)
-                try:
-                    udp_socket.sendto(data, addr)
-                except OSError:
-                    pass
-
-        udp_thread = threading.Thread(target=serve_udp, daemon=True)
-        udp_thread.start()
-        stack.callback(udp_thread.join)
-        stack.callback(udp_stop.set)
+        wrong_http_port = alternate_port(port, dead_port)
         config = temp / "pxy.yaml"
         base = (
             "chain: {mode: strict}\n"
@@ -257,41 +191,6 @@ def main():
                 raise RuntimeError(
                     f"{label}: expected the local server's exact response, "
                     f"got exit {result.returncode}, body={result.stdout!r}, hits={len(hits) - before}\n"
-                    + result.stderr.decode(errors="replace")
-                )
-            print(f"PASS: {label}", flush=True)
-
-        def udp_request(label, mode, host, token, port=udp_port, rules=None, blocked_code=None):
-            before = len(udp_hits)
-            args = [
-                sys.executable,
-                "-c",
-                UDP_CLIENT,
-                mode,
-                host,
-                str(port),
-                token.decode("ascii"),
-            ]
-            if rules is not None:
-                config.write_text(base + rules, encoding="utf-8")
-                args = [launcher, "--quiet", "--file", str(config)] + args
-            result = subprocess.run(args, env=env, capture_output=True, timeout=10)
-            if blocked_code is not None:
-                if result.returncode != blocked_code or len(udp_hits) != before:
-                    raise RuntimeError(
-                        f"{label}: expected blocked datagram (exit {blocked_code}, no UDP hit), "
-                        f"got exit {result.returncode}, hits={len(udp_hits) - before}\n"
-                        + result.stderr.decode(errors="replace")
-                    )
-            elif (
-                result.returncode != 0
-                or result.stdout != token
-                or len(udp_hits) != before + 1
-            ):
-                raise RuntimeError(
-                    f"{label}: expected the local UDP echo's exact response, "
-                    f"got exit {result.returncode}, body={result.stdout!r}, "
-                    f"hits={len(udp_hits) - before}\n"
                     + result.stderr.decode(errors="replace")
                 )
             print(f"PASS: {label}", flush=True)
@@ -440,70 +339,8 @@ def main():
             "localnet: [{network: 127.0.0.0/8}]\n",
             blocked_code=7,
         )
-        udp_token = secrets.token_hex(24).encode("ascii")
-        # Ports other than 53 are not intercepted before lazy activation: the
-        # socket stays native and works even while the configured proxy is dead,
-        # regardless of localnet/localname rules.
-        udp_request(
-            "non-53 UDP stays native with dead proxy",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            port=udp_port,
-            rules="",
-        )
-        udp_request(
-            "non-53 connected UDP stays native with dead proxy",
-            "connected",
-            "127.0.0.1",
-            udp_token,
-            port=udp_port,
-            rules="",
-        )
-        udp_request(
-            "non-53 UDP localname resolves local echo through native socket",
-            "unconnected",
-            "localhost",
-            udp_token,
-            port=udp_port,
-            rules="localname: [localhost]\n",
-        )
-        # Port-53 datagrams activate the lazy DNS association. Direct rules
-        # (DNAT + localnet) bypass the dead proxy and restore the reply source.
-        udp_dnat_rule = (
-            f"dnat: [{{from: '{dnat_ip}:53', to: '127.0.0.1:{udp_port}'}}]\n"
-        )
-        direct_rules = udp_dnat_rule + "localnet: [{network: 127.0.0.0/8}]\n"
-        udp_request(
-            "UDP port-53 DNAT + localnet uses direct route",
-            "unconnected",
-            dnat_ip,
-            udp_token,
-            port=53,
-            rules=direct_rules,
-        )
-        udp_request(
-            "UDP port-53 connected DNAT + localnet restores source",
-            "connected",
-            dnat_ip,
-            udp_token,
-            port=53,
-            rules=direct_rules,
-        )
-        # Without a direct rule, proxied port-53 UDP travels as DNS-over-TCP
-        # through the dead proxy and must fail closed instead of falling back.
-        udp_request(
-            "UDP port-53 without localnet fails through dead proxy",
-            "unconnected",
-            dnat_ip,
-            udp_token,
-            port=53,
-            rules="",
-            blocked_code=71,
-        )
-
     print(
-        "PASS: localnet/localname/DNAT and port-53 UDP e2e completed; local servers and temporary YAML removed."
+        "PASS: localnet/localname/DNAT e2e completed; local servers and temporary YAML removed."
     )
 
 

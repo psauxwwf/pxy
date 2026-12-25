@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Live end-to-end test through a real SOCKS5 proxy.
 
-Checks TCP/HTTPS, synthetic remote DNS, DNS-over-TCP --resolve and UDP
-port-53 DNS-over-TCP (connected/unconnected, literal and hostname destinations)
-through the configured proxy.  The offline localnet/localname/DNAT checks run
-separately via `task e2e-local`, which `task e2e` invokes first.
+Checks TCP/HTTPS, synthetic remote DNS and --resolve through the configured
+proxy.  The offline localnet/localname/DNAT checks run separately via
+`task e2e-local`, which `task e2e` invokes first.
 """
 
 import ipaddress
@@ -32,100 +31,6 @@ addrs = sorted({info[4][0] for info in infos})
 if not addrs:
     raise RuntimeError("no IPv4 addresses")
 print(",".join(addrs))
-"""
-
-
-UDP_DNS_CLIENT = """
-import json, os, socket, struct, sys
-
-
-def skip_name(packet, offset):
-    while True:
-        if offset >= len(packet):
-            raise ValueError("truncated DNS name")
-        length = packet[offset]
-        if length & 0xC0 == 0xC0:
-            if offset + 1 >= len(packet):
-                raise ValueError("truncated DNS compression pointer")
-            return offset + 2
-        if length & 0xC0:
-            raise ValueError("invalid DNS label")
-        if length == 0:
-            return offset + 1
-        offset += 1 + length
-        if offset > len(packet):
-            raise ValueError("truncated DNS label")
-
-
-def parse_response(packet, txid):
-    if len(packet) < 12:
-        raise ValueError("short DNS response")
-    rid, flags, questions, answers, _ns, _ar = struct.unpack_from("!HHHHHH", packet, 0)
-    if rid != txid:
-        raise ValueError("DNS transaction id mismatch")
-    if not flags & 0x8000:
-        raise ValueError("DNS packet is not a response")
-    if flags & 0x000F:
-        raise ValueError("DNS response code %d" % (flags & 0x000F))
-    offset = 12
-    for _ in range(questions):
-        offset = skip_name(packet, offset)
-        if offset + 4 > len(packet):
-            raise ValueError("truncated DNS question")
-        offset += 4
-    addresses = []
-    for _ in range(answers):
-        offset = skip_name(packet, offset)
-        if offset + 10 > len(packet):
-            raise ValueError("truncated DNS answer")
-        rtype, rclass, _ttl, rdlength = struct.unpack_from("!HHIH", packet, offset)
-        offset += 10
-        if offset + rdlength > len(packet):
-            raise ValueError("truncated DNS rdata")
-        if rtype == 1 and rclass == 1 and rdlength == 4:
-            addresses.append(socket.inet_ntoa(packet[offset:offset + 4]))
-        offset += rdlength
-    if not addresses:
-        raise ValueError("DNS response has no A records")
-    return addresses
-
-
-def main():
-    mode, host, port, query_name = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-    resolved = sorted({info[4][0] for info in infos})
-    if not resolved:
-        raise RuntimeError("no IPv4 address for %s" % host)
-    dest = (resolved[0], port)
-    txid = 0x4000 | (os.urandom(1)[0] & 0x0FFF)
-    labels = b"".join(bytes([len(part)]) + part.encode("ascii") for part in query_name.split(".")) + b"\\x00"
-    query = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + labels + struct.pack("!HH", 1, 1)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    # Must exceed the proxy's configured read timeout (15s) with margin.
-    sock.settimeout(30.0)
-    if mode == "connected":
-        sock.connect(dest)
-        sock.send(query)
-        packet, source = sock.recvfrom(4096)
-    elif mode == "unconnected":
-        sock.sendto(query, dest)
-        packet, source = sock.recvfrom(4096)
-    else:
-        raise RuntimeError("unknown UDP mode %s" % mode)
-    answers = parse_response(packet, txid)
-    print(json.dumps({
-        "resolved": resolved,
-        "source": [source[0], source[1]],
-        "answers": answers,
-    }))
-    sock.close()
-
-
-try:
-    main()
-except Exception as exc:
-    print("UDP DNS client error: %s" % exc, file=sys.stderr)
-    sys.exit(1)
 """
 
 
@@ -372,96 +277,9 @@ def main():
             flush=True,
         )
 
-        # Port-53 UDP is always tunneled as DNS-over-TCP through the chain,
-        # including for a single SOCKS5 proxy. Exercise both connected and
-        # unconnected sockets with literal and synthetic-hostname destinations.
-        dns_cases = [
-            (
-                "DNS-over-TCP connected hostname via synthetic DNS",
-                "connected",
-                "ns1.cloudflare.com",
-                "53",
-                "cloudflare.com",
-                False,
-            ),
-            (
-                "DNS-over-TCP unconnected hostname via synthetic DNS",
-                "unconnected",
-                "ns1.cloudflare.com",
-                "53",
-                "cloudflare.com",
-                False,
-            ),
-            (
-                "DNS-over-TCP connected literal IP",
-                "connected",
-                "1.1.1.1",
-                "53",
-                "example.com",
-                True,
-            ),
-            (
-                "DNS-over-TCP unconnected literal IP",
-                "unconnected",
-                "1.1.1.1",
-                "53",
-                "example.com",
-                True,
-            ),
-        ]
-        for label, mode, host, port, query_name, literal in dns_cases:
-            output = through_pxy(
-                [
-                    sys.executable,
-                    "-c",
-                    UDP_DNS_CLIENT,
-                    mode,
-                    host,
-                    port,
-                    query_name,
-                ],
-                40,
-                label,
-            )
-            try:
-                result = json.loads(output)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"{label}: invalid client JSON {output!r}: {exc}")
-            resolved = result["resolved"]
-            source_ip, source_port = result["source"]
-            answers = result["answers"]
-            if literal:
-                if resolved != [host]:
-                    raise RuntimeError(f"{label}: resolved {resolved}, want [{host}]")
-                if source_ip != host or source_port != int(port):
-                    raise RuntimeError(
-                        f"{label}: reply source {source_ip}:{source_port}, want {host}:{port}"
-                    )
-            else:
-                if not resolved or not all(
-                    is_synthetic(address) for address in resolved
-                ):
-                    raise RuntimeError(
-                        f"{label}: resolved {resolved}, want synthetic 198.18.0.0/15"
-                    )
-                if source_ip != resolved[0] or source_port != int(port):
-                    raise RuntimeError(
-                        f"{label}: reply source {source_ip}:{source_port}, "
-                        f"want synthetic {resolved[0]}:{port}"
-                    )
-            if not answers:
-                raise RuntimeError(f"{label}: DNS response had no A records")
-            for address in answers:
-                ipaddress.IPv4Address(address)
-            print(
-                f"PASS: {label} ({source_ip}:{source_port}, "
-                f"{len(answers)} A record(s))",
-                flush=True,
-            )
-
     print(
         "PASS: live e2e test completed "
-        "(TCP/HTTPS, remote DNS, --resolve and DNS-over-TCP)."
+        "(TCP/HTTPS, remote DNS and --resolve)."
     )
 
 

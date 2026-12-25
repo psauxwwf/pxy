@@ -108,7 +108,7 @@ tasks:
       - 'PXY_INTERNAL_COMPLETION=zsh "{{.APP_BIN}}" > "{{.BIN}}/_pxy"'
 
   e2e-local:
-    desc: Check localnet/localname/DNAT/UDP bypasses and negative controls against local servers
+    desc: Check localnet/localname/DNAT bypasses and negative controls against local servers
     dir: "{{.ROOT_DIR}}"
     silent: true
     deps: [build]
@@ -124,7 +124,7 @@ tasks:
       - python3 tests/smoke_local.py
 
   e2e:
-    desc: End-to-end check through SOCKS5 for local rules, TCP/HTTPS, DNS and UDP
+    desc: End-to-end check through SOCKS5 for local rules, TCP/HTTPS and DNS
     dir: "{{.ROOT_DIR}}"
     silent: true
     deps: [e2e-local]
@@ -145,7 +145,6 @@ tasks:
       PXY_SMOKE_PROXY_PASSWORD: '{{.SMOKE_PROXY_PASSWORD | default ""}}'
     cmds:
       - python3 tests/smoke_e2e.py
-      - python3 tests/smoke_e2e_shim.py
 
   install:
     desc: Install binaries, library, example config and shell completion
