@@ -61,17 +61,16 @@ func TestDestinationUnknownSyntheticIPv4(t *testing.T) {
 }
 
 func TestUDPUnknownSyntheticDefaultRejected(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	port := target.LocalAddr().(*net.UDPAddr).Port
-	c := p.config
+	c := config.Defaults()
 	c.ProxyDNS, c.RemoteSubnet = true, testRemoteSubnet("127.0.0.0/8")
 	c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 0), Mask: net.IPv4(255, 0, 0, 0)}}
 	s := New(c, nil)
 	t.Cleanup(protocolTestStopServer(s))
 
 	ctx := context.Background()
-	a, app, err := s.newUDPAssociation(ctx, [4]byte{127, 0, 0, 2}, port, ctx)
+	a, app, err := s.newUDPAssociation(ctx, [4]byte{127, 0, 0, 2}, port)
 	if a != nil || app != nil || err == nil || err.Error() != "unknown synthetic DNS address 127.0.0.2" {
 		if app != nil {
 			app.Close()
@@ -92,11 +91,7 @@ func TestUDPUnknownSyntheticDefaultRejected(t *testing.T) {
 	if n := udpTestAssociationCount(s); n != 0 {
 		t.Fatalf("registered associations = %d, want 0", n)
 	}
-	if got := p.dials.Load(); got != 0 {
-		t.Fatalf("proxy connections = %d, want 0", got)
-	}
 	protocolTestExpectNoUDP(t, target)
-	protocolTestExpectNoUDP(t, p.relay)
 }
 
 func TestUDPUnknownSyntheticDatagramRouting(t *testing.T) {
@@ -112,7 +107,7 @@ func TestUDPUnknownSyntheticDatagramRouting(t *testing.T) {
 		{"disabled proxy", false, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p := udpTestStartRelayProxy(t)
+			p := udpDNSTestStart(t, "http", false)
 			target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 			port := target.LocalAddr().(*net.UDPAddr).Port
 			c := p.config
@@ -124,23 +119,27 @@ func TestUDPUnknownSyntheticDatagramRouting(t *testing.T) {
 			var logs bytes.Buffer
 			a, file, s := udpTestNewAssociationTo(t, c, slog.New(slog.NewTextHandler(&logs, nil)), [4]byte{8, 8, 8, 8}, 53)
 			app := udpTestAppConn(t, file)
-			udpTestWaitControl(t, p.control)
 			payload := []byte("unknown-synthetic")
 			udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), [4]byte{127, 0, 0, 2}, payload))
 			// readApp processes frames serially. Observing this subsequent
-			// proxied marker proves that the preceding frame was processed,
-			// including any write to either local UDP socket.
-			udpTestAppSend(t, app, protocolTestFrame(0, 0, 0, [4]byte{}, []byte("barrier")))
-			if !tt.proxyDNS && !tt.direct {
-				udpTestRelayDatagram(t, p.relay, "127.0.0.2", port, payload)
+			// DNS-over-TCP reply proves that the preceding frame was processed,
+			// including any local UDP send.
+			udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{8, 8, 8, 8}, []byte("barrier")))
+			if got := udpDNSTestWaitTarget(t, p); got != "8.8.8.8:53" {
+				t.Fatalf("HTTP CONNECT target = %q, want 8.8.8.8:53", got)
 			}
-			udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("barrier"))
+			if got := udpDNSTestWaitQuery(t, p); string(got) != "barrier" {
+				t.Fatalf("DNS-over-TCP query = %q, want barrier", got)
+			}
+			flags, reserved, replyPort, replyIP, reply := protocolTestDecodeFrame(t, udpTestAppRecv(t, app))
+			if flags != 0 || reserved != 0 || replyPort != 53 || replyIP != [4]byte{8, 8, 8, 8} || string(reply) != "tcp:barrier" {
+				t.Fatalf("barrier reply frame = flags %#x reserved %#x %v:%d %q", flags, reserved, replyIP, replyPort, reply)
+			}
 			if !tt.proxyDNS && tt.direct {
 				protocolTestRecvUDP(t, target, payload)
 			}
 			protocolTestExpectNoUDP(t, target)
-			protocolTestExpectNoUDP(t, p.relay)
-			if got := p.dials.Load(); got != 1 {
+			if got := p.accepted.Load(); got != 1 {
 				t.Fatalf("proxy connections = %d, want 1", got)
 			}
 			if err := app.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
@@ -158,14 +157,23 @@ func TestUDPUnknownSyntheticDatagramRouting(t *testing.T) {
 			a.close()
 			udpTestWaitAssocWG(t, s)
 			out := logs.String()
-			if tt.proxyDNS && !tt.quiet {
+			switch {
+			case tt.proxyDNS && !tt.quiet:
 				for _, want := range []string{"[pxy] datagram failed", "unknown synthetic DNS address 127.0.0.2",
 					"destination=" + net.JoinHostPort("127.0.0.2", strconv.Itoa(port)), "route=routing"} {
 					if !strings.Contains(out, want) {
 						t.Fatalf("log %q missing %q", out, want)
 					}
 				}
-			} else if out != "" {
+			case !tt.proxyDNS && !tt.direct && !tt.quiet:
+				for _, want := range []string{"[pxy] datagram failed",
+					"proxied UDP is only supported for DNS port 53 (got " + strconv.Itoa(port) + ")",
+					"destination=" + net.JoinHostPort("127.0.0.2", strconv.Itoa(port)), "route=proxy"} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("log %q missing %q", out, want)
+					}
+				}
+			case out != "":
 				t.Fatalf("unexpected log: %q", out)
 			}
 		})

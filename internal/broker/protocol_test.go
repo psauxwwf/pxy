@@ -311,7 +311,7 @@ func TestControlMalformedMessages(t *testing.T) {
 			req: func() []byte {
 				req := validConnectUDP()
 				binary.BigEndian.PutUint16(req[2:4], 53)
-				copy(req[4:8], []byte{127, 0, 0, 1})
+				copy(req[4:8], []byte{127, 0, 0, 2})
 				return req
 			}(),
 		},
@@ -321,7 +321,10 @@ func TestControlMalformedMessages(t *testing.T) {
 	for _, tc := range requests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := config.Defaults()
-			c.DNSOverTCP = false
+			if tc.name == "connectudp-validation-failure" {
+				c.ProxyDNS = true
+				c.RemoteSubnet = testRemoteSubnet("127.0.0.0/8")
+			}
 			s := New(c, nil)
 			t.Cleanup(protocolTestStopServer(s))
 			reply, fds := protocolTestHandle(t, s, tc.req)
@@ -364,7 +367,7 @@ func protocolTestAssociation(t *testing.T, c config.Config, ip [4]byte, port int
 	t.Helper()
 	s := New(c, nil)
 	ctx := context.Background()
-	a, app, err := s.newUDPAssociation(ctx, ip, port, ctx)
+	a, app, err := s.newUDPAssociation(ctx, ip, port)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"os"
@@ -15,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"pxy/internal/config"
 )
 
 // udpTestWaitGoroutines fails the test unless the process-wide goroutine count
@@ -60,20 +61,22 @@ func udpTestPayloadSet(t *testing.T, conn *net.UDPConn, count int) []string {
 }
 
 // TestUDPParallelAssociationsConcurrentTeardown keeps several associations
-// alive at the same time, each with its own socketpair, SOCKS5 control
-// connection and relay socket, checks that their traffic stays isolated, then
+// alive at the same time, each with its own socketpair, direct UDP socket and
+// DNS-over-TCP exchanges, checks that their traffic stays isolated, then
 // closes the different associations concurrently — racing per-association
 // close, application EOF and a registry-wide close — and verifies complete
-// teardown without leaked goroutines (TODO 14.8). Only the loopback mock
-// proxy is used: no Internet and no external proxy.
+// teardown without leaked goroutines. Only the loopback mock proxy is used:
+// no Internet and no external proxy.
 func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	// Registered first so it runs after every other cleanup, in particular
 	// after the mock proxy accept loop has exited.
 	t.Cleanup(func() { udpTestWaitGoroutines(t, baseline) })
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "http", false)
+	c := p.config
+	c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
 	const n = 8
-	s := New(p.config, nil)
+	s := New(c, nil)
 	files := make([]*os.File, n)
 	t.Cleanup(func() {
 		for _, f := range files {
@@ -86,37 +89,22 @@ func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 	})
 
 	type parallelAssociation struct {
-		a        *udpAssociation
-		app      *net.UnixConn
-		target   *net.UDPConn
-		relayUDP *net.UDPConn
-		relaySrv *net.UDPAddr
-		direct   *net.UDPConn
-		src      *net.UDPAddr
+		a      *udpAssociation
+		app    *net.UnixConn
+		direct *net.UDPConn
 	}
 	assocs := make([]parallelAssociation, n)
-	// Sequential creation with an initial default: every UDP ASSOCIATE
-	// handshake completes before the next association is created, so all n
-	// relays are simultaneously alive afterwards. Concurrent creation and
-	// identifier uniqueness are separate Stage 7.3 tests.
+	// Sequential creation with an initial default. Association setup is local
+	// and does not contact the proxy until the first proxied datagram.
 	for i := range assocs {
-		a, file, err := s.newUDPAssociation(context.Background(), [4]byte{8, 8, 8, 8}, 53, context.Background())
+		a, file, err := s.newUDPAssociation(context.Background(), [4]byte{8, 8, 8, 8}, 53)
 		if err != nil {
 			t.Fatal(err)
 		}
 		files[i] = file
 		assocs[i].a = a
 		assocs[i].app = udpTestAppConn(t, file)
-		assocs[i].target = udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
-		a.relayMu.Lock()
-		assocs[i].relayUDP, assocs[i].relaySrv = a.relayUDP, a.relay.Server
-		a.relayMu.Unlock()
-		if assocs[i].relayUDP == nil {
-			t.Fatal("eager association has no relay socket")
-		}
 	}
-	// Every association has its own registered identifier, broker endpoint
-	// name and relay socket, all live at the same time.
 	ids := make(map[uint64]bool, n)
 	for _, as := range assocs {
 		if ids[as.a.id] {
@@ -124,31 +112,23 @@ func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 		}
 		ids[as.a.id] = true
 	}
-	// The first handshake lands on control, the rest on extra.
-	controls := []net.Conn{udpTestWaitControl(t, p.control)}
-	for range n - 1 {
-		controls = append(controls, udpTestWaitControl(t, p.extra))
-	}
-	if dials := p.dials.Load(); dials != n {
-		t.Fatalf("proxy dials = %d, want %d", dials, n)
-	}
 
-	// Each association sends through its own relay to its own target and
-	// receives its own reply; parallel associations never exchange datagrams.
+	// Each association sends DNS-over-TCP through the shared mock proxy using
+	// its own default destination and receives its own reply.
 	for i, as := range assocs {
-		port := as.target.LocalAddr().(*net.UDPAddr).Port
 		query := []byte(fmt.Sprintf("query-%d", i))
-		udpTestAppSend(t, as.app, protocolTestFrame(udpFlagDest, 0, uint16(port), [4]byte{127, 0, 0, 2}, query))
-		src := udpTestRelayDatagram(t, p.relay, "127.0.0.2", port, query)
-		assocs[i].src = src
-		reply := []byte(fmt.Sprintf("reply-%d", i))
-		if _, err := p.relay.WriteToUDP(socks5UDPDatagram("127.0.0.2", port, reply), src); err != nil {
-			t.Fatal(err)
+		udpTestAppSend(t, as.app, protocolTestFrame(0, 0, 0, [4]byte{}, query))
+		if got := udpDNSTestWaitTarget(t, p); got != "8.8.8.8:53" {
+			t.Fatalf("association %d CONNECT target = %q, want 8.8.8.8:53", i, got)
+		}
+		if got := udpDNSTestWaitQuery(t, p); string(got) != string(query) {
+			t.Fatalf("association %d DNS-over-TCP query = %q, want %q", i, got, query)
 		}
 		flags, _, gotPort, gotIP, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, as.app))
-		if flags != 0 || gotPort != uint16(port) || gotIP != [4]byte{127, 0, 0, 2} || string(payload) != string(reply) {
-			t.Fatalf("association %d reply frame = flags %d, %v:%d, %q; want %v:%d %q",
-				i, flags, gotIP, gotPort, payload, [4]byte{127, 0, 0, 2}, port, reply)
+		want := []byte("tcp:" + string(query))
+		if flags != 0 || gotPort != 53 || gotIP != [4]byte{8, 8, 8, 8} || string(payload) != string(want) {
+			t.Fatalf("association %d reply frame = flags %d, %v:%d, %q; want 8.8.8.8:53 %q",
+				i, flags, gotIP, gotPort, payload, want)
 		}
 	}
 
@@ -174,14 +154,10 @@ func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 		t.Fatalf("direct payloads = %v, want %v", got, want)
 	}
 
-	// One more relay reply for association 0 stays queued and unread, so the
-	// concurrent teardown must not discard frames already delivered to the
-	// application endpoint.
-	pending := []byte("pending-0")
-	pendingPort := assocs[0].target.LocalAddr().(*net.UDPAddr).Port
-	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("127.0.0.2", pendingPort, pending), assocs[0].src); err != nil {
-		t.Fatal(err)
-	}
+	// One more DNS-over-TCP reply for association 0 stays queued and unread,
+	// so the concurrent teardown must not discard frames already delivered to
+	// the application endpoint.
+	udpTestAppSend(t, assocs[0].app, protocolTestFrame(0, 0, 0, [4]byte{}, []byte("pending")))
 	udpTestWaitQueued(t, assocs[0].app)
 
 	// Application EOF races broker-side close on association 1: closing every
@@ -237,9 +213,6 @@ func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 		if err := as.a.ctx.Err(); !errors.Is(err, context.Canceled) {
 			t.Fatalf("association %d context = %v, want canceled", i, err)
 		}
-		if _, err := as.relayUDP.WriteToUDP(nil, as.relaySrv); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("association %d relay UDP write = %v, want closed socket", i, err)
-		}
 		if _, err := as.direct.WriteToUDP(nil, directTarget.LocalAddr().(*net.UDPAddr)); !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("association %d direct UDP write = %v, want closed socket", i, err)
 		}
@@ -248,9 +221,9 @@ func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 	// behaves as dead for both directions. Association 1's endpoint is closed
 	// at the application level and was checked above.
 	flags, _, gotPort, gotIP, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, assocs[0].app))
-	if flags != 0 || gotPort != uint16(pendingPort) || gotIP != [4]byte{127, 0, 0, 2} || string(payload) != string(pending) {
-		t.Fatalf("queued frame = flags %d, %v:%d, %q; want %v:%d %q",
-			flags, gotIP, gotPort, payload, [4]byte{127, 0, 0, 2}, pendingPort, pending)
+	if flags != 0 || gotPort != 53 || gotIP != [4]byte{8, 8, 8, 8} || string(payload) != "tcp:pending" {
+		t.Fatalf("queued frame = flags %d, %v:%d, %q; want 8.8.8.8:53 tcp:pending",
+			flags, gotIP, gotPort, payload)
 	}
 	for i, as := range assocs {
 		if i == 1 {
@@ -258,28 +231,21 @@ func TestUDPParallelAssociationsConcurrentTeardown(t *testing.T) {
 		}
 		udpTestExpectDeadEndpoint(t, as.app, protocolTestFrame(0, 0, 0, [4]byte{}, nil))
 	}
-	for _, control := range controls {
-		if err := control.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := control.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-			t.Fatalf("proxy control read after teardown = %v, want EOF", err)
-		}
-	}
 }
 
 // TestServeCancellationWithParallelAssociations cancels the Serve context
-// while several associations simultaneously hold open relays and direct
-// sockets with datagrams in flight in both directions. Serve must run its
-// shutdown sequence to the end: every association is closed, reply frames
-// queued before cancellation are still delivered, every proxy control
-// connection sees EOF, all sockets close and no goroutine is left over
-// (TODO 14.8). The mock SOCKS5 proxy keeps the test offline.
+// while several associations simultaneously hold open direct sockets and
+// DNS-over-TCP queries with replies in flight. Serve must run its shutdown
+// sequence to the end: every association is closed, reply frames queued before
+// cancellation are still delivered, all sockets close and no goroutine is left
+// over. The mock proxy keeps the test offline.
 func TestServeCancellationWithParallelAssociations(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	t.Cleanup(func() { udpTestWaitGoroutines(t, baseline) })
-	p := udpTestStartRelayProxy(t)
-	s := New(p.config, nil)
+	p := udpDNSTestStart(t, "http", false)
+	c := p.config
+	c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
+	s := New(c, nil)
 	listener := serveShutdownListener(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -300,8 +266,6 @@ func TestServeCancellationWithParallelAssociations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// An initial default makes every request perform its UDP ASSOCIATE before
-	// the reply, so all n relays are open once the descriptors arrive.
 	apps := make([]*net.UnixConn, n)
 	names := make([]string, n)
 	for i := range clients {
@@ -329,25 +293,8 @@ func TestServeCancellationWithParallelAssociations(t *testing.T) {
 		}
 		assocs[i] = a
 	}
-	controls := []net.Conn{udpTestWaitControl(t, p.control)}
-	for range n - 1 {
-		controls = append(controls, udpTestWaitControl(t, p.extra))
-	}
-	if dials := p.dials.Load(); dials != n {
-		t.Fatalf("proxy dials = %d, want %d", dials, n)
-	}
-	relayUDPs := make([]*net.UDPConn, n)
-	relaySrvs := make([]*net.UDPAddr, n)
-	for i, a := range assocs {
-		a.relayMu.Lock()
-		relayUDPs[i], relaySrvs[i] = a.relayUDP, a.relay.Server
-		a.relayMu.Unlock()
-		if relayUDPs[i] == nil {
-			t.Fatalf("association %d has no relay socket", i)
-		}
-	}
 
-	// Every association also owns a live direct socket.
+	// Every association owns a live direct socket.
 	directTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
 	directPort := directTarget.LocalAddr().(*net.UDPAddr).Port
 	directUDPs := make([]*net.UDPConn, n)
@@ -369,43 +316,27 @@ func TestServeCancellationWithParallelAssociations(t *testing.T) {
 		t.Fatalf("direct payloads = %v, want %v", got, want)
 	}
 
-	// Application -> relay datagrams in flight on every parallel association,
-	// using the association default destination.
+	// Application -> proxy DNS-over-TCP datagrams on every parallel
+	// association, using the association default destination. Replies arrive
+	// and are deliberately left unread before cancellation.
 	wantQueries := make([]string, 0, n)
 	for i, app := range apps {
 		query := []byte(fmt.Sprintf("query-%d", i))
 		udpTestAppSend(t, app, protocolTestFrame(0, 0, 0, [4]byte{}, query))
 		wantQueries = append(wantQueries, string(query))
 	}
-	buf := make([]byte, udpMaxDatagram)
-	srcs := make(map[string]*net.UDPAddr, n)
 	gotQueries := make([]string, 0, n)
 	for range n {
-		if err := p.relay.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
+		if got := udpDNSTestWaitTarget(t, p); got != "8.8.8.8:53" {
+			t.Fatalf("CONNECT target = %q, want 8.8.8.8:53", got)
 		}
-		m, src, err := p.relay.ReadFromUDP(buf)
-		if err != nil {
-			t.Fatalf("relay datagram %d of %d: %v", len(gotQueries)+1, n, err)
-		}
-		host, port, payload, ok := parseSOCKS5UDP(buf[:m])
-		if !ok || host != "8.8.8.8" || port != 53 {
-			t.Fatalf("relay datagram = %q:%d %q (valid %t), want 8.8.8.8:53", host, port, truncate(payload), ok)
-		}
-		gotQueries = append(gotQueries, string(payload))
-		srcs[string(payload)] = src
+		gotQueries = append(gotQueries, string(udpDNSTestWaitQuery(t, p)))
 	}
 	sort.Strings(gotQueries)
 	if !slices.Equal(gotQueries, wantQueries) {
-		t.Fatalf("relay payloads = %v, want %v", gotQueries, wantQueries)
+		t.Fatalf("DNS-over-TCP queries = %v, want %v", gotQueries, wantQueries)
 	}
-	// Relay -> application frames queued but deliberately left unread before
-	// cancellation.
 	for i := range n {
-		pending := []byte(fmt.Sprintf("pending-%d", i))
-		if _, err := p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, pending), srcs[fmt.Sprintf("query-%d", i)]); err != nil {
-			t.Fatal(err)
-		}
 		udpTestWaitQueued(t, apps[i])
 	}
 
@@ -425,9 +356,6 @@ func TestServeCancellationWithParallelAssociations(t *testing.T) {
 		if err := a.ctx.Err(); !errors.Is(err, context.Canceled) {
 			t.Fatalf("association %d context = %v, want canceled", i, err)
 		}
-		if _, err := relayUDPs[i].WriteToUDP(nil, relaySrvs[i]); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("association %d relay UDP write = %v, want closed socket", i, err)
-		}
 		if _, err := directUDPs[i].WriteToUDP(nil, directTarget.LocalAddr().(*net.UDPAddr)); !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("association %d direct UDP write = %v, want closed socket", i, err)
 		}
@@ -436,18 +364,10 @@ func TestServeCancellationWithParallelAssociations(t *testing.T) {
 	// then fails in both directions.
 	for i, app := range apps {
 		flags, _, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, app))
-		if flags != 0 || port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != fmt.Sprintf("pending-%d", i) {
-			t.Fatalf("association %d queued frame = flags %d, %v:%d, %q; want pending-%d",
+		if flags != 0 || port != 53 || ip != [4]byte{8, 8, 8, 8} || string(payload) != fmt.Sprintf("tcp:query-%d", i) {
+			t.Fatalf("association %d queued frame = flags %d, %v:%d, %q; want tcp:query-%d",
 				i, flags, ip, port, payload, i)
 		}
 		udpTestExpectDeadEndpoint(t, app, protocolTestFrame(0, 0, 0, [4]byte{}, nil))
-	}
-	for _, control := range controls {
-		if err := control.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := control.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-			t.Fatalf("proxy control read after shutdown = %v, want EOF", err)
-		}
 	}
 }

@@ -67,13 +67,13 @@ func udpTestFDExhaustionChild(t *testing.T) {
 	}
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
 	cfg := config.Defaults()
-	cfg.LocalNets = nil
-	cfg.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1}}
+	cfg.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
+	cfg.Proxies = nil
 	logs := make(udpLimitLogs, 4)
 	s := New(cfg, slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(protocolTestStopServer(s))
 	ctx := context.Background()
-	a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+	a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func udpTestFDExhaustionChild(t *testing.T) {
 		t.Fatal("insufficient descriptor headroom for test")
 	}
 
-	if got, file, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx); got != nil || file != nil || !errors.Is(err, syscall.EMFILE) {
+	if got, file, err := s.newUDPAssociation(ctx, [4]byte{}, 0); got != nil || file != nil || !errors.Is(err, syscall.EMFILE) {
 		t.Fatalf("socketpair exhaustion: association=%v file=%v error=%v", got, file, err)
 	}
 	req := make([]byte, MessageSize)
@@ -112,8 +112,8 @@ func udpTestFDExhaustionChild(t *testing.T) {
 	}
 	<-logs // Failed control request was logged synchronously.
 	port := target.LocalAddr().(*net.UDPAddr).Port
-	if err := a.sendProxied("127.0.0.1", port, []byte("no fallback")); !errors.Is(err, syscall.EMFILE) {
-		t.Fatalf("relay allocation error = %v, want EMFILE", err)
+	if err := a.sendDirect("127.0.0.1", port, []byte("no fallback")); !errors.Is(err, syscall.EMFILE) {
+		t.Fatalf("direct allocation error = %v, want EMFILE", err)
 	}
 	frame := protocolTestFrame(udpFlagDest, 0, uint16(port), [4]byte{127, 0, 0, 1}, []byte("no fallback"))
 	if n, err := syscall.SendmsgN(int(app.Fd()), frame, nil, nil, syscall.MSG_NOSIGNAL); err != nil || n != len(frame) {
@@ -121,13 +121,13 @@ func udpTestFDExhaustionChild(t *testing.T) {
 	}
 	select {
 	case message := <-logs:
-		if !strings.Contains(message, "route=proxy") || !strings.Contains(message, "too many open files") {
+		if !strings.Contains(message, "route=direct") || !strings.Contains(message, "too many open files") {
 			t.Fatalf("unexpected asynchronous failure log: %s", message)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("broker did not process exhausted relay allocation")
 	}
-	if a.relay != nil || a.relayUDP != nil || a.directUDP != nil || udpTestAssociationCount(s) != 1 {
+	if direct := udpDirectSocket(a); direct != nil || udpTestAssociationCount(s) != 1 {
 		t.Fatal("failed allocation changed association or installed a network socket")
 	}
 	protocolTestExpectNoUDP(t, target)
@@ -148,7 +148,7 @@ func udpTestFDExhaustionChild(t *testing.T) {
 		},
 		bind: syscall.Bind, newFile: os.NewFile, fileConn: net.FileConn,
 	}
-	if got, file, err := s.newUDPAssociationWithSocketOps(ctx, [4]byte{}, 0, ctx, ops); got != nil || file != nil || !errors.Is(err, syscall.EMFILE) {
+	if got, file, err := s.newUDPAssociationWithSocketOps(ctx, [4]byte{}, 0, ops); got != nil || file != nil || !errors.Is(err, syscall.EMFILE) {
 		t.Fatalf("FileConn exhaustion: association=%v file=%v error=%v", got, file, err)
 	}
 	for _, fd := range pair {
@@ -163,7 +163,7 @@ func udpTestFDExhaustionChild(t *testing.T) {
 		syscall.Close(fd)
 	}
 	fillers = nil
-	recovered, recoveredApp, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+	recovered, recoveredApp, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 	if err != nil {
 		t.Fatalf("association after releasing descriptors: %v", err)
 	}
@@ -182,12 +182,12 @@ func TestUDPAssociationQueueExhaustion(t *testing.T) {
 	t.Run("application to broker", func(t *testing.T) {
 		target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
 		cfg := config.Defaults()
-		cfg.LocalNets = nil
+		cfg.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
 		cfg.Proxies = nil
 		s := New(cfg, nil)
 		t.Cleanup(protocolTestStopServer(s))
 		ctx := context.Background()
-		a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+		a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,12 +195,13 @@ func TestUDPAssociationQueueExhaustion(t *testing.T) {
 		if err := syscall.SetsockoptInt(int(app.Fd()), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096); err != nil {
 			t.Fatal(err)
 		}
-		// Pause processing at the relay lock so readApp cannot drain indefinitely.
-		a.relayMu.Lock()
+		// Pause processing at the direct socket lock so readApp cannot drain
+		// indefinitely while its first frame creates the direct UDP socket.
+		a.directMu.Lock()
 		locked := true
 		defer func() {
 			if locked {
-				a.relayMu.Unlock()
+				a.directMu.Unlock()
 			}
 		}()
 		frame := make([]byte, 512)
@@ -223,7 +224,7 @@ func TestUDPAssociationQueueExhaustion(t *testing.T) {
 		if udpTestAssociationCount(s) != 1 || a.ctx.Err() != nil {
 			t.Fatal("EAGAIN closed association")
 		}
-		a.relayMu.Unlock()
+		a.directMu.Unlock()
 		locked = false
 		deadline := time.Now().Add(3 * time.Second)
 		for {
@@ -239,7 +240,6 @@ func TestUDPAssociationQueueExhaustion(t *testing.T) {
 		a.close()
 		app.Close()
 		udpTestWaitAssocWG(t, s)
-		protocolTestExpectNoUDP(t, target)
 		if udpTestAssociationCount(s) != 0 {
 			t.Fatal("association remains after queue-full shutdown")
 		}
@@ -249,7 +249,7 @@ func TestUDPAssociationQueueExhaustion(t *testing.T) {
 		s := New(config.Defaults(), nil)
 		t.Cleanup(protocolTestStopServer(s))
 		ctx := context.Background()
-		a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+		a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

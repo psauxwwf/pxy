@@ -28,16 +28,10 @@ func TestUDPAssociationSetupFailures(t *testing.T) {
 		{"file connection", "conn"},
 		{"wrong connection type", "type"},
 		{"cancelled association", "cancel"},
-		{"initial relay failure", "relay"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := config.Defaults()
-			if tt.fail == "relay" {
-				cfg.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1}}
-				cfg.DNSOverTCP = false
-			}
-			s := New(cfg, nil)
+			s := New(config.Defaults(), nil)
 			t.Cleanup(protocolTestStopServer(s))
 			var fds [2]int
 			created, binds, files := false, 0, 0
@@ -81,20 +75,14 @@ func TestUDPAssociationSetupFailures(t *testing.T) {
 					return net.FileConn(file)
 				},
 			}
-			ctx, request := context.Background(), context.Background()
+			ctx := context.Background()
 			ip, port := [4]byte{}, 0
 			if tt.fail == "cancel" {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			if tt.fail == "relay" {
-				var cancel context.CancelFunc
-				request, cancel = context.WithCancel(request)
-				cancel()
-				ip, port = [4]byte{8, 8, 8, 8}, 53
-			}
-			a, app, err := s.newUDPAssociationWithSocketOps(ctx, ip, port, request, ops)
+			a, app, err := s.newUDPAssociationWithSocketOps(ctx, ip, port, ops)
 			if a != nil || app != nil || err == nil {
 				t.Fatalf("association = %v, file = %v, error = %v; want nil, nil, error", a, app, err)
 			}
@@ -103,7 +91,7 @@ func TestUDPAssociationSetupFailures(t *testing.T) {
 					t.Fatalf("error = %v, want injected error", err)
 				}
 			}
-			if (tt.fail == "cancel" || tt.fail == "relay") && !errors.Is(err, context.Canceled) {
+			if tt.fail == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatalf("error = %v, want context canceled", err)
 			}
 			if created {

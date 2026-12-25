@@ -5,14 +5,13 @@ import (
 	"context"
 	"net"
 	"testing"
-	"time"
 
 	"pxy/internal/config"
 )
 
-func TestUDPLookupSyntheticIPv4ToSOCKS5Domain(t *testing.T) {
+func TestUDPLookupSyntheticIPv4ToProxyHostname(t *testing.T) {
 	const hostname = "broker.example.invalid"
-	const port = 0x1234
+	const port = 53
 	payload := []byte{0x00, 0xff, 'u', 'd', 'p'}
 
 	for _, tt := range []struct {
@@ -23,7 +22,7 @@ func TestUDPLookupSyntheticIPv4ToSOCKS5Domain(t *testing.T) {
 		{name: "explicit datagram destination", explicit: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p := udpTestStartRelayProxy(t)
+			p := udpDNSTestStart(t, "socks5", false)
 			c := p.config
 			c.ProxyDNS = true
 			c.LocalNames = nil
@@ -54,7 +53,7 @@ func TestUDPLookupSyntheticIPv4ToSOCKS5Domain(t *testing.T) {
 				initialIP, initialPort = [4]byte{}, 0
 			}
 			ctx := context.Background()
-			a, app, err := s.newUDPAssociation(ctx, initialIP, initialPort, ctx)
+			a, app, err := s.newUDPAssociation(ctx, initialIP, initialPort)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,31 +67,24 @@ func TestUDPLookupSyntheticIPv4ToSOCKS5Domain(t *testing.T) {
 			if tt.explicit {
 				flags, frameIP, framePort = udpFlagDest, ip, port
 			}
-			udpTestAppSend(t, udpTestAppConn(t, app), protocolTestFrame(flags, 0, framePort, frameIP, payload))
-			udpTestWaitControl(t, p.control)
-
-			if err := p.relay.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-				t.Fatal(err)
+			appConn := udpTestAppConn(t, app)
+			udpTestAppSend(t, appConn, protocolTestFrame(flags, 0, framePort, frameIP, payload))
+			if got := udpDNSTestWaitTarget(t, p); got != hostname+":53" {
+				t.Fatalf("SOCKS5 CONNECT target = %q, want %s:53", got, hostname)
 			}
-			buf := make([]byte, 512)
-			n, _, err := p.relay.ReadFromUDP(buf)
-			if err != nil {
-				t.Fatalf("receive SOCKS5 relay datagram: %v", err)
+			if got := udpDNSTestWaitQuery(t, p); !bytes.Equal(got, payload) {
+				t.Fatalf("DNS-over-TCP query = %x, want %x", got, payload)
 			}
-			want := append([]byte{0, 0, 0, 3, byte(len(hostname))}, hostname...)
-			want = append(want, 0x12, 0x34)
-			want = append(want, payload...)
-			if !bytes.Equal(buf[:n], want) {
-				t.Fatalf("SOCKS5 UDP bytes = %x, want %x", buf[:n], want)
+			_, _, replyPort, replyIP, reply := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+			wantReply := append([]byte("tcp:"), payload...)
+			if replyPort != port || replyIP != ip || !bytes.Equal(reply, wantReply) {
+				t.Fatalf("reply frame = %v:%d %x, want %v:%d %x", replyIP, replyPort, reply, ip, port, wantReply)
 			}
-			a.directMu.Lock()
-			direct := a.directUDP
-			a.directMu.Unlock()
-			if direct != nil {
+			if direct := udpDirectSocket(a); direct != nil {
 				t.Fatal("synthetic destination created a direct UDP socket")
 			}
-			if got := p.dials.Load(); got != 1 {
-				t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+			if got := p.accepted.Load(); got != 1 {
+				t.Fatalf("SOCKS5 connections = %d, want 1", got)
 			}
 		})
 	}

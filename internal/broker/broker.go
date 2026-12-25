@@ -459,7 +459,7 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 	case ConnectUDP:
 		// port 0 = no initial default (IPv4 zero, ignored); non-zero port =
 		// optional initial destination. The name area req[8:] is unused.
-		association, file, err = s.newUDPAssociation(parent, ip, port, ctx)
+		association, file, err = s.newUDPAssociation(parent, ip, port)
 		if err == nil {
 			reply[3] = OK
 		}

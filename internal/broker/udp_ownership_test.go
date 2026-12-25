@@ -57,7 +57,7 @@ func TestUDPAssociationEndpointOwnership(t *testing.T) {
 		s := New(config.Defaults(), nil)
 		t.Cleanup(protocolTestStopServer(s))
 		ctx := context.Background()
-		a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+		a, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

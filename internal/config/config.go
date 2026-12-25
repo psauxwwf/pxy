@@ -170,7 +170,6 @@ type Config struct {
 	Mode                        string
 	ChainLen                    int
 	Quiet, ProxyDNS             bool
-	DNSOverTCP                  bool
 	RemoteSubnet                netip.Prefix
 	ReadTimeout, ConnectTimeout time.Duration
 	Proxies                     []Proxy
@@ -256,7 +255,6 @@ func (r remoteSubnetValue) MarshalYAML() (any, error) {
 
 type dnsConfig struct {
 	Proxy        bool              `yaml:"proxy"`
-	TCP          bool              `yaml:"tcp"`
 	RemoteSubnet remoteSubnetValue `yaml:"remote_subnet"`
 }
 
@@ -290,7 +288,7 @@ type fileConfig struct {
 // Defaults below separately defines fallback values for omitted YAML fields.
 var defaultConfig = fileConfig{
 	Chain:    chainConfig{Mode: "strict", Length: 0},
-	DNS:      dnsConfig{Proxy: true, TCP: true, RemoteSubnet: remoteSubnetValue{prefix: defaultRemoteSubnet}},
+	DNS:      dnsConfig{Proxy: true, RemoteSubnet: remoteSubnetValue{prefix: defaultRemoteSubnet}},
 	Timeouts: timeoutConfig{Connect: 8 * time.Second, Read: 15 * time.Second},
 	Quiet:    false,
 	Proxies:  []Proxy{{Type: "socks5", Host: "127.0.0.1", Port: 1080}},
@@ -308,7 +306,7 @@ var defaultConfig = fileConfig{
 // Defaults returns the normalized fallback configuration used when fields are
 // omitted from a YAML document.
 func Defaults() Config {
-	return Config{Mode: "dynamic", ChainLen: 1, DNSOverTCP: true, RemoteSubnet: defaultRemoteSubnet,
+	return Config{Mode: "dynamic", ChainLen: 1, RemoteSubnet: defaultRemoteSubnet,
 		ReadTimeout: 4 * time.Second, ConnectTimeout: 10 * time.Second}
 }
 
@@ -358,7 +356,6 @@ func Parse(r io.Reader) (Config, error) {
 	}
 	var doc fileConfig
 	doc.Chain.Mode, doc.Chain.Length = c.Mode, c.ChainLen
-	doc.DNS.TCP = c.DNSOverTCP
 	doc.DNS.RemoteSubnet = remoteSubnetValue{prefix: c.RemoteSubnet}
 	doc.Timeouts.Connect, doc.Timeouts.Read = c.ConnectTimeout, c.ReadTimeout
 
@@ -425,7 +422,7 @@ func Parse(r io.Reader) (Config, error) {
 		chainLen = len(doc.Proxies)
 	}
 	c.Mode, c.ChainLen = doc.Chain.Mode, chainLen
-	c.ProxyDNS, c.DNSOverTCP = doc.DNS.Proxy, doc.DNS.TCP
+	c.ProxyDNS = doc.DNS.Proxy
 	c.RemoteSubnet = doc.DNS.RemoteSubnet.prefix
 	c.ConnectTimeout, c.ReadTimeout = doc.Timeouts.Connect, doc.Timeouts.Read
 	c.Quiet, c.Proxies = doc.Quiet, doc.Proxies

@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ func TestRequestDiagnostics(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := config.Defaults()
 			c.Quiet = quiet
-			var buf bytes.Buffer
+			var buf udpDiagnosticBuffer
 			s := New(c, slog.New(slog.NewTextHandler(&buf, nil)))
 			t.Cleanup(protocolTestStopServer(s))
 			protocolTestHandle(t, s, req)
@@ -81,12 +82,29 @@ func TestProxyResultPrint(t *testing.T) {
 	}
 }
 
+type udpDiagnosticBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *udpDiagnosticBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *udpDiagnosticBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestDatagramDiagnostics(t *testing.T) {
 	const (
 		user    = "diag-user"
 		pass    = "super-secret-password"
 		target  = "192.0.2.55"
-		port    = 5353
+		port    = 53
 		payload = "payload-secret-bytes"
 	)
 	for _, quiet := range []bool{false, true} {
@@ -144,16 +162,30 @@ func TestDatagramDiagnostics(t *testing.T) {
 			c.ConnectTimeout = time.Second
 			c.ReadTimeout = time.Second
 			c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: proxyPort, User: user, Password: pass}}
-			var buf bytes.Buffer
+			var buf udpDiagnosticBuffer
 			s := New(c, slog.New(slog.NewTextHandler(&buf, nil)))
 			t.Cleanup(protocolTestStopServer(s))
 
 			ctx := context.Background()
-			_, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+			_, app, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
 			protocolTestWriteFrame(t, app, protocolTestFrame(udpFlagDest, 0, port, [4]byte{192, 0, 2, 55}, []byte(payload)))
+			select {
+			case <-served:
+			case <-time.After(time.Second):
+				t.Fatal("fake proxy did not finish")
+			}
+			if !quiet {
+				deadline := time.Now().Add(time.Second)
+				for !strings.Contains(buf.String(), "[pxy] datagram failed") {
+					if time.Now().After(deadline) {
+						t.Fatalf("datagram failure log not written: %q", buf.String())
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
 			if err := app.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -166,11 +198,6 @@ func TestDatagramDiagnostics(t *testing.T) {
 			case <-done:
 			case <-time.After(3 * time.Second):
 				t.Fatal("association did not finish")
-			}
-			select {
-			case <-served:
-			case <-time.After(time.Second):
-				t.Fatal("fake proxy did not finish")
 			}
 
 			out := buf.String()

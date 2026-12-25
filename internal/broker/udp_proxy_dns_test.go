@@ -3,30 +3,14 @@ package broker
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"net"
 	"strings"
 	"testing"
-	"time"
 )
-
-func udpProxyDNSReadRelayRaw(t *testing.T, relay *net.UDPConn) []byte {
-	t.Helper()
-	if err := relay.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, udpMaxDatagram)
-	n, _, err := relay.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("receive SOCKS5 relay datagram: %v", err)
-	}
-	return append([]byte(nil), buf[:n]...)
-}
 
 func udpProxyDNSNewAssociation(t *testing.T, s *Server) (*udpAssociation, *net.UnixConn) {
 	t.Helper()
-	ctx := context.Background()
-	a, file, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+	a, file, err := s.newUDPAssociation(context.Background(), [4]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,14 +33,15 @@ func udpProxyDNSCheckNoDirectSocket(t *testing.T, a *udpAssociation) {
 }
 
 // TestUDPProxyKnownHostnameDomain verifies that a hostname known through the
-// broker's synthetic DNS mapping reaches the SOCKS5 relay as a domain ATYP with
-// the normalized hostname, original port and unchanged payload, not as IPv4.
+// broker's synthetic DNS mapping reaches the proxy as a CONNECT target with the
+// normalized hostname and original port, with the unchanged payload sent as a
+// framed DNS-over-TCP query rather than as a literal IPv4 address.
 func TestUDPProxyKnownHostnameDomain(t *testing.T) {
 	const hostname = "proxy.example.invalid"
-	const port = 5353
+	const port = 53
 	payload := []byte{0x00, 0xff, 'k', 'n', 'o', 'w', 'n'}
 
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "socks5", false)
 	c := p.config
 	c.ProxyDNS = true
 	c.LocalNames = nil
@@ -79,32 +64,34 @@ func TestUDPProxyKnownHostnameDomain(t *testing.T) {
 
 	a, app := udpProxyDNSNewAssociation(t, s)
 	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), ip, payload))
-	udpTestWaitControl(t, p.control)
-
-	want := append([]byte{0, 0, 0, 3, byte(len(hostname))}, hostname...)
-	want = binary.BigEndian.AppendUint16(want, uint16(port))
-	want = append(want, payload...)
-	if got := udpProxyDNSReadRelayRaw(t, p.relay); !bytes.Equal(got, want) {
-		t.Fatalf("SOCKS5 UDP bytes = %x, want domain ATYP %x", got, want)
+	if got := udpDNSTestWaitTarget(t, p); got != hostname+":53" {
+		t.Fatalf("SOCKS5 CONNECT target = %q, want %s:53", got, hostname)
 	}
-	if got := p.dials.Load(); got != 1 {
-		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	if got := udpDNSTestWaitQuery(t, p); !bytes.Equal(got, payload) {
+		t.Fatalf("DNS-over-TCP query = %x, want %x", got, payload)
+	}
+	_, _, replyPort, replyIP, reply := protocolTestDecodeFrame(t, udpTestAppRecv(t, app))
+	wantReply := append([]byte("tcp:"), payload...)
+	if replyPort != port || replyIP != ip || !bytes.Equal(reply, wantReply) {
+		t.Fatalf("reply frame = %v:%d %x, want %v:%d %x", replyIP, replyPort, reply, ip, port, wantReply)
+	}
+	if got := p.accepted.Load(); got != 1 {
+		t.Fatalf("SOCKS5 connections = %d, want 1", got)
 	}
 	udpProxyDNSCheckNoDirectSocket(t, a)
-	protocolTestExpectNoUDP(t, p.relay)
 }
 
 // TestUDPProxyHostsSnapshotStaysIPv4 verifies that a non-localname /etc/hosts
 // snapshot result is local resolution: with proxy DNS enabled it follows the
-// proxy route but is sent as IPv4 ATYP, not as a domain name requiring remote
-// DNS at the proxy.
+// proxy route but keeps the literal IPv4 CONNECT target instead of a domain
+// name requiring remote DNS at the proxy.
 func TestUDPProxyHostsSnapshotStaysIPv4(t *testing.T) {
 	const hostname = "hosts.example"
 	hostIP := [4]byte{192, 0, 2, 10}
-	const port = 5353
+	const port = 53
 	payload := []byte("hosts-local-ipv4")
 
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "http", false)
 	c := p.config
 	c.ProxyDNS = true
 	c.LocalNames = nil
@@ -127,35 +114,38 @@ func TestUDPProxyHostsSnapshotStaysIPv4(t *testing.T) {
 
 	a, app := udpProxyDNSNewAssociation(t, s)
 	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), hostIP, payload))
-	udpTestWaitControl(t, p.control)
-
-	want := append([]byte{0, 0, 0, 1}, hostIP[:]...)
-	want = binary.BigEndian.AppendUint16(want, uint16(port))
-	want = append(want, payload...)
-	if got := udpProxyDNSReadRelayRaw(t, p.relay); !bytes.Equal(got, want) {
-		t.Fatalf("SOCKS5 UDP bytes = %x, want IPv4 ATYP %x for local hosts entry %q", got, want, hostname)
+	if got := udpDNSTestWaitTarget(t, p); got != "192.0.2.10:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want 192.0.2.10:53", got)
 	}
-	if got := p.dials.Load(); got != 1 {
-		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	if got := udpDNSTestWaitQuery(t, p); !bytes.Equal(got, payload) {
+		t.Fatalf("DNS-over-TCP query = %q, want %q", got, payload)
+	}
+	_, _, replyPort, replyIP, reply := protocolTestDecodeFrame(t, udpTestAppRecv(t, app))
+	wantReply := append([]byte("tcp:"), payload...)
+	if replyPort != port || replyIP != hostIP || !bytes.Equal(reply, wantReply) {
+		t.Fatalf("reply frame = %v:%d %q, want %v:%d %q", replyIP, replyPort, reply, hostIP, port, wantReply)
+	}
+	if got := p.accepted.Load(); got != 1 {
+		t.Fatalf("HTTP connections = %d, want 1", got)
 	}
 	udpProxyDNSCheckNoDirectSocket(t, a)
-	protocolTestExpectNoUDP(t, p.relay)
 }
 
 // TestUDPProxyDNSDisabledLocalResolution verifies the dns.proxy: false
 // contract. A non-localname lookup is delegated to the application (Direct,
 // zero IPv4) before consulting the hosts snapshot, Reverse stays Direct, and
-// the locally resolved address is sent to the proxy as IPv4 ATYP, not as a
-// domain name. A localname lookup still resolves locally and goes direct.
+// the locally resolved address reaches the proxy as an IPv4 CONNECT target,
+// not as a domain name. A localname lookup still resolves locally and goes
+// direct.
 func TestUDPProxyDNSDisabledLocalResolution(t *testing.T) {
-	const port = 5353
+	const port = 53
 
 	t.Run("hosts snapshot stays local IPv4", func(t *testing.T) {
 		const hostname = "hosts.example"
 		hostIP := [4]byte{192, 0, 2, 10}
 		payload := []byte("dns-disabled-local-ipv4")
 
-		p := udpTestStartRelayProxy(t)
+		p := udpDNSTestStart(t, "http", false)
 		c := p.config
 		c.ProxyDNS = false
 		c.LocalNames = nil
@@ -197,19 +187,21 @@ func TestUDPProxyDNSDisabledLocalResolution(t *testing.T) {
 		a, app := udpProxyDNSNewAssociation(t, s)
 		// The application resolved hosts.example locally and supplies that IPv4.
 		udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), hostIP, payload))
-		udpTestWaitControl(t, p.control)
-
-		want := append([]byte{0, 0, 0, 1}, hostIP[:]...)
-		want = binary.BigEndian.AppendUint16(want, uint16(port))
-		want = append(want, payload...)
-		if got := udpProxyDNSReadRelayRaw(t, p.relay); !bytes.Equal(got, want) {
-			t.Fatalf("SOCKS5 UDP bytes = %x, want IPv4 ATYP %x for locally resolved %q", got, want, hostname)
+		if got := udpDNSTestWaitTarget(t, p); got != "192.0.2.10:53" {
+			t.Fatalf("HTTP CONNECT target = %q, want 192.0.2.10:53", got)
 		}
-		if got := p.dials.Load(); got != 1 {
-			t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+		if got := udpDNSTestWaitQuery(t, p); !bytes.Equal(got, payload) {
+			t.Fatalf("DNS-over-TCP query = %q, want %q", got, payload)
+		}
+		_, _, replyPort, replyIP, reply := protocolTestDecodeFrame(t, udpTestAppRecv(t, app))
+		wantReply := append([]byte("tcp:"), payload...)
+		if replyPort != port || replyIP != hostIP || !bytes.Equal(reply, wantReply) {
+			t.Fatalf("reply frame = %v:%d %q, want %v:%d %q for locally resolved %q", replyIP, replyPort, reply, hostIP, port, wantReply, hostname)
+		}
+		if got := p.accepted.Load(); got != 1 {
+			t.Fatalf("HTTP connections = %d, want 1", got)
 		}
 		udpProxyDNSCheckNoDirectSocket(t, a)
-		protocolTestExpectNoUDP(t, p.relay)
 	})
 
 	t.Run("localname resolves direct", func(t *testing.T) {
@@ -219,7 +211,7 @@ func TestUDPProxyDNSDisabledLocalResolution(t *testing.T) {
 		targetPort := target.LocalAddr().(*net.UDPAddr).Port
 		payload := []byte("localname-direct")
 
-		p := udpTestStartRelayProxy(t)
+		p := udpDNSTestStart(t, "http", false)
 		c := p.config
 		c.ProxyDNS = false
 		c.LocalNames = []string{hostname}
@@ -241,8 +233,7 @@ func TestUDPProxyDNSDisabledLocalResolution(t *testing.T) {
 		a, app := udpProxyDNSNewAssociation(t, s)
 		udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(targetPort), ip, payload))
 		protocolTestRecvUDP(t, target, payload)
-		protocolTestExpectNoUDP(t, p.relay)
-		if got := p.dials.Load(); got != 0 {
+		if got := p.accepted.Load(); got != 0 {
 			t.Fatalf("proxy connections = %d, want 0 for direct localname", got)
 		}
 		a.directMu.Lock()

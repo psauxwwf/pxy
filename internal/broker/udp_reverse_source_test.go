@@ -2,10 +2,7 @@ package broker
 
 import (
 	"context"
-	"errors"
-	"net"
 	"testing"
-	"time"
 
 	"pxy/internal/config"
 )
@@ -72,14 +69,14 @@ func TestUDPResponseIPMapping(t *testing.T) {
 	}
 }
 
-// TestReadRelayResponseSourceMapping drives Stage 9.7 end to end over the
-// offline mock SOCKS5 relay. A domain request whose reply reports a real IPv4
-// yields that real IPv4 (not the synthetic address or 0.0.0.0), known domain
-// replies map to their distinct stable synthetic addresses, and unknown names
-// plus IPv6 are dropped without closing the association or being reported as
-// 0.0.0.0; a later valid reply proves the association is still alive.
-func TestReadRelayResponseSourceMapping(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
+// TestUDPDNSOverTCPSourceMapping drives the Stage 9.7 source mapping end to
+// end over DNS-over-TCP with the offline mock CONNECT proxy. A literal IPv4
+// destination reports that real IPv4 (even when its text is also stored as a
+// numeric synthetic hostname key), known hostname destinations report their
+// distinct stable synthetic IPv4, and replies on the same association stay
+// distinct and never close it.
+func TestUDPDNSOverTCPSourceMapping(t *testing.T) {
+	p := udpDNSTestStart(t, "http", false)
 	s := New(udpReverseSourceConfig(p.config), nil)
 	s.hosts = make(map[string][4]byte)
 	lookupCtx, cancel := context.WithCancel(context.Background())
@@ -92,83 +89,48 @@ func TestReadRelayResponseSourceMapping(t *testing.T) {
 	if err != nil || status != OK || otherIP != [4]byte{198, 18, 0, 2} {
 		t.Fatalf("other Lookup = %v, %d, %v; want 198.18.0.2, OK, nil", otherIP, status, err)
 	}
+	numericIP, status, err := s.Lookup(lookupCtx, "203.0.113.9")
+	if err != nil || status != OK || numericIP != [4]byte{198, 18, 0, 3} {
+		t.Fatalf("numeric Lookup = %v, %d, %v; want 198.18.0.3, OK, nil", numericIP, status, err)
+	}
 
 	_, app := udpProxyDNSNewAssociation(t, s)
-	request := func(destIP [4]byte, destHost string, port int, payload []byte) *net.UDPAddr {
+	request := func(destIP [4]byte, wantTarget, wantQuery, wantReply string, wantSource [4]byte) {
 		t.Helper()
-		udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), destIP, payload))
-		return udpTestRelayDatagram(t, p.relay, destHost, port, payload)
-	}
-	reply := func(relaySrc *net.UDPAddr, wire []byte) {
-		t.Helper()
-		if _, err := p.relay.WriteToUDP(wire, relaySrc); err != nil {
-			t.Fatalf("send relay reply: %v", err)
+		udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 53, destIP, []byte(wantQuery)))
+		if got := udpDNSTestWaitTarget(t, p); got != wantTarget {
+			t.Fatalf("CONNECT target = %q, want %q", got, wantTarget)
 		}
-	}
-	expectFrame := func(wantIP [4]byte, wantPort uint16, wantPayload string) {
-		t.Helper()
+		if got := udpDNSTestWaitQuery(t, p); string(got) != wantQuery {
+			t.Fatalf("DNS-over-TCP query = %q, want %q", got, wantQuery)
+		}
 		flags, reserved, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, app))
-		if flags != 0 || reserved != 0 || port != wantPort || ip != wantIP || string(payload) != wantPayload {
-			t.Fatalf("reply frame = flags %d, reserved %d, %v:%d, %q; want 0, 0, %v:%d, %q",
-				flags, reserved, ip, port, payload, wantIP, wantPort, wantPayload)
+		if flags != 0 || reserved != 0 || port != 53 || ip != wantSource || string(payload) != wantReply {
+			t.Fatalf("reply frame = flags %d, reserved %d, %v:%d, %q; want 0, 0, %v:53, %q",
+				flags, reserved, ip, port, payload, wantSource, wantReply)
 		}
 	}
 
-	// The request is sent as the domain name (synthetic IPv4 maps back to it),
-	// but the relay answers with the destination's real IPv4. The application
-	// must see that real IPv4, never the synthetic address or 0.0.0.0.
-	relaySrc := request(knownIP, "known.example.invalid", 5353, []byte("domain-query"))
-	udpTestWaitControl(t, p.control)
-	reply(relaySrc, udpParseWireIPv4([4]byte{203, 0, 113, 7}, 5353, []byte("real-v4")))
-	expectFrame([4]byte{203, 0, 113, 7}, 5353, "real-v4")
+	// Literal IPv4 destination reports its real IPv4, never synthetic 0.0.0.0.
+	request([4]byte{203, 0, 113, 7}, "203.0.113.7:53", "real-v4", "tcp:real-v4", [4]byte{203, 0, 113, 7})
 
-	// A known hostname reported by the relay maps stably to its synthetic
-	// address, accepting mixed case and a trailing dot.
-	relaySrc = request(knownIP, "known.example.invalid", 5354, []byte("known-query"))
-	reply(relaySrc, udpParseWireDomain("KNOWN.Example.Invalid.", 5354, []byte("known-domain")))
-	expectFrame(knownIP, 5354, "known-domain")
+	// A known hostname destination maps stably to its synthetic address.
+	request(knownIP, "known.example.invalid:53", "known-query", "tcp:known-query", knownIP)
 
 	// Different known senders remain distinct.
-	relaySrc = request(otherIP, "other.example.invalid", 5355, []byte("other-query"))
-	reply(relaySrc, udpParseWireDomain("other.example.invalid", 5355, []byte("other-domain")))
-	expectFrame(otherIP, 5355, "other-domain")
+	request(otherIP, "other.example.invalid:53", "other-query", "tcp:other-query", otherIP)
 
 	// Different real IPv4 senders remain distinct too.
-	relaySrc = request(knownIP, "known.example.invalid", 5356, []byte("second-real-query"))
-	reply(relaySrc, udpParseWireIPv4([4]byte{203, 0, 113, 8}, 5356, []byte("real-v4-two")))
-	expectFrame([4]byte{203, 0, 113, 8}, 5356, "real-v4-two")
+	request([4]byte{203, 0, 113, 8}, "203.0.113.8:53", "real-v4-two", "tcp:real-v4-two", [4]byte{203, 0, 113, 8})
 
-	// Unknown names and IPv6 have no IPv4 mapping. Send two distinct unknown
-	// senders and an IPv6 sender before a valid barrier reply: none may be
-	// delivered as 0.0.0.0 (or as one shared synthetic address), and the
-	// barrier must be the first frame received.
-	relaySrc = request(knownIP, "known.example.invalid", 5357, []byte("barrier-query"))
-	ipv6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
-	for _, wire := range [][]byte{
-		udpParseWireDomain("unknown-one.example.invalid", 5357, []byte("unknown-one")),
-		udpParseWireDomain("unknown-two.example.invalid", 5357, []byte("unknown-two")),
-		udpParseWireIPv6(ipv6, 5357, []byte("ipv6")),
-	} {
-		reply(relaySrc, wire)
-	}
-	reply(relaySrc, udpParseWireIPv4([4]byte{203, 0, 113, 9}, 5357, []byte("barrier")))
-	expectFrame([4]byte{203, 0, 113, 9}, 5357, "barrier")
+	// A synthetic destination whose hostname text is itself an IPv4 literal
+	// reports the real IPv4, not the synthetic mapping.
+	request(numericIP, "203.0.113.9:53", "numeric-name", "tcp:numeric-name", [4]byte{203, 0, 113, 9})
 
-	if err := app.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := app.Read(make([]byte, udpHeaderSize+udpMaxDatagram)); err == nil {
-		t.Fatalf("unexpected extra application frame of %d bytes", n)
-	} else {
-		var netErr net.Error
-		if !errors.As(err, &netErr) || !netErr.Timeout() {
-			t.Fatalf("unexpected application read error after barrier: %v", err)
-		}
-	}
 	if n := udpTestAssociationCount(s); n != 1 {
-		t.Fatalf("registered associations = %d after unmappable replies, want 1", n)
+		t.Fatalf("registered associations = %d after reply mapping, want 1", n)
 	}
-	if got := p.dials.Load(); got != 1 {
-		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	if got := p.accepted.Load(); got != 5 {
+		t.Fatalf("CONNECT connections = %d, want 5", got)
 	}
 }

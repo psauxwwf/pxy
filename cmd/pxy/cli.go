@@ -44,8 +44,8 @@ func rootCmd() *cobra.Command {
 		Use:   "pxy [flags] program [arguments...]",
 		Short: "Run a Linux TCP or UDP client through a chain of proxies",
 		Long: "Run a Linux TCP or UDP client through a chain of proxies.\n" +
-			"TCP is proxied through every chain type; UDP datagrams are proxied\n" +
-			"only through SOCKS5, via a single UDP ASSOCIATE hop.\n\n" +
+			"TCP is proxied through every chain type. UDP datagrams use direct sockets\n" +
+			"for direct routes; proxied port 53 uses DNS-over-TCP through the chain.\n\n" +
 			"pxy flags must come BEFORE the program name. All arguments after\n" +
 			"the program name are passed to that program unchanged.",
 		Example: "  pxy --write-config pxy.yaml\n" +

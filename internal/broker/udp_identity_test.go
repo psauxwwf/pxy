@@ -193,7 +193,7 @@ func TestUDPConcurrentIdentityExhaustion(t *testing.T) {
 	for range requests {
 		workers.Go(func() {
 			<-start
-			a, f, err := s.newUDPAssociation(context.Background(), [4]byte{}, 0, context.Background())
+			a, f, err := s.newUDPAssociation(context.Background(), [4]byte{}, 0)
 			results <- result{a, f, err}
 		})
 	}
@@ -250,7 +250,7 @@ func TestUDPConcurrentServerTokenCollision(t *testing.T) {
 	for _, s := range servers {
 		workers.Go(func() {
 			<-start
-			a, f, err := s.newUDPAssociation(context.Background(), [4]byte{}, 0, context.Background())
+			a, f, err := s.newUDPAssociation(context.Background(), [4]byte{}, 0)
 			results <- result{s, a, f, err}
 		})
 	}
@@ -275,7 +275,7 @@ func TestUDPConcurrentServerTokenCollision(t *testing.T) {
 	if udpTestAssociationCount(winner.server) != 1 || udpTestAssociationCount(loser.server) != 0 {
 		t.Fatal("collision changed the wrong server's registry")
 	}
-	a, f, err := loser.server.newUDPAssociation(context.Background(), [4]byte{}, 0, context.Background())
+	a, f, err := loser.server.newUDPAssociation(context.Background(), [4]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,21 +14,11 @@ import (
 const udpDNSPort = 53
 
 // dnsOverTCP reports whether proxied UDP datagrams to port should travel as
-// DNS-over-TCP over an ordinary CONNECT chain connection. It is enabled by
-// default; dns.tcp: false makes a single SOCKS5 hop use UDP ASSOCIATE instead,
-// while chains that cannot use UDP ASSOCIATE (HTTP, SOCKS4, raw or multiple
-// hops) still use DNS-over-TCP for port 53.
+// DNS-over-TCP over an ordinary CONNECT chain connection. Proxied UDP is only
+// supported for DNS port 53, which always uses DNS-over-TCP regardless of the
+// proxy chain type (HTTP, SOCKS4, SOCKS5, raw or multiple hops).
 func (s *Server) dnsOverTCP(port int) bool {
-	if port != udpDNSPort {
-		return false
-	}
-	if s.config.DNSOverTCP {
-		return true
-	}
-	if len(s.config.Proxies) == 0 {
-		return false
-	}
-	return len(s.config.Proxies) != 1 || s.config.Proxies[0].Type != "socks5"
+	return port == udpDNSPort
 }
 
 // startDNSOverTCP exchanges one application DNS datagram asynchronously. The
@@ -45,7 +35,7 @@ func (a *udpAssociation) startDNSOverTCP(host string, port int, payload []byte) 
 
 // exchangeDNSOverTCP sends one DNS message using the DNS-over-TCP 2-byte
 // big-endian length prefix over chain.Dial, then writes the framed response to
-// the application. The application-visible source follows the UDP relay rules:
+// the application. The application-visible source is the DNS destination:
 // literal IPv4 destinations use the rewritten destination with reverse DNAT,
 // while synthetic hostname destinations keep their synthetic source.
 func (a *udpAssociation) exchangeDNSOverTCP(host string, port int, payload []byte) {

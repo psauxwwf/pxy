@@ -142,7 +142,7 @@ func TestLookupLocalNameSyntheticCollision(t *testing.T) {
 }
 
 func TestUDPLookupHostsLocalNameSharedIPv4(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "http", false)
 	sharedTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	firstTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 3))
 	sharedPort := sharedTarget.LocalAddr().(*net.UDPAddr).Port
@@ -165,7 +165,7 @@ func TestUDPLookupHostsLocalNameSharedIPv4(t *testing.T) {
 	if err != nil || status != OK || shared != [4]byte{127, 0, 0, 2} {
 		t.Fatalf("hosts Lookup = %v, %d, %v", shared, status, err)
 	}
-	_, file, err := s.newUDPAssociation(ctx, [4]byte{}, 0, ctx)
+	_, file, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,9 +178,16 @@ func TestUDPLookupHostsLocalNameSharedIPv4(t *testing.T) {
 	send := func(ip [4]byte, port int, payload string) {
 		udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), ip, []byte(payload)))
 	}
-	send(shared, sharedPort, "before")
-	udpTestWaitControl(t, p.control)
-	udpTestRelayDatagram(t, p.relay, "127.0.0.2", sharedPort, []byte("before"))
+	// Before localname resolution marks 127.0.0.2 local, the host entry routes
+	// through the proxy as DNS-over-TCP on port 53.
+	send(shared, 53, "before")
+	if got := udpDNSTestWaitTarget(t, p); got != "127.0.0.2:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want 127.0.0.2:53", got)
+	}
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "before" {
+		t.Fatalf("DNS-over-TCP query = %q, want before", got)
+	}
+	protocolTestExpectNoUDP(t, sharedTarget)
 
 	first, status, err := s.Lookup(ctx, "local.example")
 	if err != nil || status != OK || first != [4]byte{127, 0, 0, 3} {
@@ -196,12 +203,18 @@ func TestUDPLookupHostsLocalNameSharedIPv4(t *testing.T) {
 	if err != nil || status != OK || other != [4]byte{127, 0, 0, 4} {
 		t.Fatalf("other hosts Lookup = %v, %d, %v", other, status, err)
 	}
-	// A following proxied frame is a barrier for the earlier direct sends.
-	send(other, 1234, "barrier")
-	udpTestRelayDatagram(t, p.relay, "127.0.0.4", 1234, []byte("barrier"))
+	// 127.0.0.4 was not marked local, so port 53 still uses the proxy.
+	send(other, 53, "other proxy")
+	if got := udpDNSTestWaitTarget(t, p); got != "127.0.0.4:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want 127.0.0.4:53", got)
+	}
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "other proxy" {
+		t.Fatalf("DNS-over-TCP query = %q, want other proxy", got)
+	}
 	protocolTestRecvUDP(t, sharedTarget, []byte("shared direct"))
 	protocolTestRecvUDP(t, firstTarget, []byte("first direct"))
-	protocolTestExpectNoUDP(t, p.relay)
+	protocolTestExpectNoUDP(t, sharedTarget)
+	protocolTestExpectNoUDP(t, firstTarget)
 
 	req := make([]byte, MessageSize)
 	req[0], req[1] = Version, Connect

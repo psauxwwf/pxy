@@ -19,12 +19,6 @@ func udpDirectSocket(a *udpAssociation) *net.UDPConn {
 	return a.directUDP
 }
 
-func udpRelaySocket(a *udpAssociation) *net.UDPConn {
-	a.relayMu.Lock()
-	defer a.relayMu.Unlock()
-	return a.relayUDP
-}
-
 func udpDirectRecv(t *testing.T, conn *net.UDPConn) (*net.UDPAddr, []byte) {
 	t.Helper()
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -114,9 +108,6 @@ func TestUDPDirectSocketLazyCreationAndDestinations(t *testing.T) {
 				} else if gotDirect != direct {
 					t.Fatalf("direct destination %d replaced the association's direct UDP socket", i)
 				}
-				if relay := udpRelaySocket(a); relay != nil {
-					t.Fatal("direct-only association unexpectedly created a relay UDP socket")
-				}
 
 				reply := []byte(fmt.Sprintf("direct-reply-%d", i))
 				if _, err := target.WriteToUDP(reply, brokerAddr); err != nil {
@@ -188,15 +179,12 @@ func TestUDPDirectSocketLazyCreationAndDestinations(t *testing.T) {
 // an early-activated association with no default peer is an unconnected
 // transport, so readDirect() delivers a reply from a source other than the last
 // destination with the actual sender IPv4/port, and direct replies stay
-// distinct from proxied replies on the same association without broker-side
-// peer filtering.
+// distinct from proxied DNS-over-TCP replies on the same association.
 func TestUDPDirectReplySourceWithProxyRoute(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "socks5", false)
 	directTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
-	proxyTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	otherResponder := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	directAddr := directTarget.LocalAddr().(*net.UDPAddr)
-	proxyAddr := proxyTarget.LocalAddr().(*net.UDPAddr)
 	otherAddr := otherResponder.LocalAddr().(*net.UDPAddr)
 
 	c := p.config
@@ -233,25 +221,23 @@ func TestUDPDirectReplySourceWithProxyRoute(t *testing.T) {
 			flags, reserved, ip, port, gotReply, udpDirectIPv4(t, otherAddr), otherAddr.Port, directReply)
 	}
 
-	// Interleave a proxied exchange. Its relay-supplied source must remain
-	// distinct from the direct reply source on the same association.
-	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0,
-		uint16(proxyAddr.Port), [4]byte{127, 0, 0, 2}, []byte("proxy-request")))
-	udpTestWaitControl(t, p.control)
-	relaySrc := udpTestRelayDatagram(t, p.relay, "127.0.0.2", proxyAddr.Port, []byte("proxy-request"))
+	// Interleave a proxied DNS-over-TCP exchange on port 53. Its reply source
+	// must remain distinct from the direct reply source on the same association.
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{127, 0, 0, 2}, []byte("proxy-request")))
+	if got := udpDNSTestWaitTarget(t, p); got != "127.0.0.2:53" {
+		t.Fatalf("SOCKS5 CONNECT target = %q, want 127.0.0.2:53", got)
+	}
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "proxy-request" {
+		t.Fatalf("DNS-over-TCP query = %q, want proxy-request", got)
+	}
 	if got := udpDirectSocket(a); got != directSock {
 		t.Fatalf("proxied datagram changed direct UDP socket from %v to %v", directSock, got)
 	}
-	proxySource := [4]byte{203, 0, 113, 77}
-	const proxySourcePort = 5353
-	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("203.0.113.77", proxySourcePort, []byte("proxy-reply")), relaySrc); err != nil {
-		t.Fatal(err)
-	}
 	flags, reserved, port, ip, gotReply = protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
-	if flags != 0 || reserved != 0 || ip != proxySource ||
-		port != uint16(proxySourcePort) || !bytes.Equal(gotReply, []byte("proxy-reply")) {
-		t.Fatalf("proxy reply frame = flags %#x reserved %#x %v:%d %q, want %v:%d %q",
-			flags, reserved, ip, port, gotReply, proxySource, proxySourcePort, "proxy-reply")
+	if flags != 0 || reserved != 0 || ip != [4]byte{127, 0, 0, 2} ||
+		port != 53 || string(gotReply) != "tcp:proxy-request" {
+		t.Fatalf("proxy reply frame = flags %#x reserved %#x %v:%d %q, want 127.0.0.2:53 tcp:proxy-request",
+			flags, reserved, ip, port, gotReply)
 	}
 
 	// A later direct exchange from the requested destination still reports its
@@ -272,8 +258,8 @@ func TestUDPDirectReplySourceWithProxyRoute(t *testing.T) {
 		t.Fatalf("second direct reply frame = flags %#x reserved %#x %v:%d %q, want 127.0.0.1:%d %q",
 			flags, reserved, ip, port, gotReply, directAddr.Port, "direct-reply-2")
 	}
-	if got := p.dials.Load(); got != 1 {
-		t.Fatalf("SOCKS5 control connections = %d, want 1", got)
+	if got := p.accepted.Load(); got != 1 {
+		t.Fatalf("proxy connections = %d, want 1", got)
 	}
 	if n := udpTestAssociationCount(s); n != 1 {
 		t.Fatalf("registered associations = %d, want 1", n)
@@ -416,11 +402,11 @@ func TestUDPProxyOnlyAssociationHasNoDirectSocket(t *testing.T) {
 		{name: "initial proxy default", initialDefault: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p := udpTestStartRelayProxy(t)
+			p := udpDNSTestStart(t, "http", false)
 			c := p.config
 			c.LocalNets = nil
 			destIP := [4]byte{203, 0, 113, 10}
-			const destPort = 5353
+			const destPort = 53
 			initialIP, initialPort := [4]byte{}, 0
 			if tt.initialDefault {
 				initialIP, initialPort = destIP, destPort
@@ -436,24 +422,24 @@ func TestUDPProxyOnlyAssociationHasNoDirectSocket(t *testing.T) {
 				flags, frameIP, framePort = 0, [4]byte{}, 0
 			}
 			udpTestAppSend(t, appConn, protocolTestFrame(flags, 0, framePort, frameIP, []byte("via-proxy")))
-			udpTestWaitControl(t, p.control)
-			relaySrc := udpTestRelayDatagram(t, p.relay, "203.0.113.10", destPort, []byte("via-proxy"))
+			if got := udpDNSTestWaitTarget(t, p); got != "203.0.113.10:53" {
+				t.Fatalf("HTTP CONNECT target = %q, want 203.0.113.10:53", got)
+			}
+			if got := udpDNSTestWaitQuery(t, p); string(got) != "via-proxy" {
+				t.Fatalf("DNS-over-TCP query = %q, want via-proxy", got)
+			}
 			if direct := udpDirectSocket(a); direct != nil {
 				t.Fatal("proxied datagram created a direct UDP socket")
 			}
-			if got := p.dials.Load(); got != 1 {
+			if got := p.accepted.Load(); got != 1 {
 				t.Fatalf("proxy connections = %d, want 1", got)
 			}
-
-			if _, err := p.relay.WriteToUDP(socks5UDPDatagram("203.0.113.10", destPort, []byte("proxy-reply")), relaySrc); err != nil {
-				t.Fatal(err)
-			}
 			flags, reserved, port, ip, payload := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
-			if flags != 0 || reserved != 0 || ip != destIP || port != destPort || !bytes.Equal(payload, []byte("proxy-reply")) {
-				t.Fatalf("relay reply frame = flags %#x reserved %#x %v:%d %q", flags, reserved, ip, port, payload)
+			if flags != 0 || reserved != 0 || ip != destIP || port != destPort || !bytes.Equal(payload, []byte("tcp:via-proxy")) {
+				t.Fatalf("proxy reply frame = flags %#x reserved %#x %v:%d %q", flags, reserved, ip, port, payload)
 			}
 			if direct := udpDirectSocket(a); direct != nil {
-				t.Fatal("relay reply created a direct UDP socket")
+				t.Fatal("proxy reply created a direct UDP socket")
 			}
 		})
 	}

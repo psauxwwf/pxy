@@ -24,7 +24,6 @@ func udpDNATReverseExpectFrame(t *testing.T, app *net.UnixConn, wantIP [4]byte, 
 // destination. A non-matching reply source on the same target IP keeps its
 // actual port.
 func TestUDPDNATReverseDirectReplySource(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	targetAddr := target.LocalAddr().(*net.UDPAddr)
 	other := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
@@ -32,7 +31,7 @@ func TestUDPDNATReverseDirectReplySource(t *testing.T) {
 	if targetAddr.Port == otherAddr.Port {
 		t.Fatalf("test listeners received the same port %d", targetAddr.Port)
 	}
-	c := p.config
+	c := config.Defaults()
 	c.LocalNets = []config.LocalNet{{
 		IP: net.IPv4(127, 0, 0, 2), Mask: net.IPv4(255, 255, 255, 255),
 	}}
@@ -62,52 +61,47 @@ func TestUDPDNATReverseDirectReplySource(t *testing.T) {
 	}
 	udpDNATReverseExpectFrame(t, app, [4]byte{127, 0, 0, 2}, uint16(otherAddr.Port), "other-port")
 
-	protocolTestExpectNoUDP(t, p.relay)
-	if got := p.dials.Load(); got != 0 {
-		t.Fatalf("proxy connections = %d, want 0 for a direct DNAT route", got)
-	}
 }
 
-// TestUDPDNATReverseRelayReplySource proves that a proxied DNAT reply source
-// maps back to the rule's From address and FromPort for a literal relay IPv4,
-// while non-matching source port and address are delivered unchanged.
+// TestUDPDNATReverseRelayReplySource proves that a proxied DNS-over-TCP DNAT
+// reply source maps back to the rule's From address and FromPort for a literal
+// IPv4 destination, while a destination not matching any rule keeps its source.
 func TestUDPDNATReverseRelayReplySource(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "http", false)
 	c := p.config
 	c.LocalNets = nil
 	c.DNATs = []config.DNAT{{
-		From: "203.0.113.7", FromPort: 443,
-		To: "198.51.100.20", ToPort: 8443,
+		From: "203.0.113.7", FromPort: 53,
+		To: "198.51.100.20", ToPort: 53,
 	}}
 	a, file, _ := udpTestNewAssociationTo(t, c, nil, [4]byte{}, 0)
 	app := udpTestAppConn(t, file)
-	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 443,
+	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 53,
 		[4]byte{203, 0, 113, 7}, []byte("dnat-proxy")))
-	udpTestWaitControl(t, p.control)
-	relaySrc := udpTestRelayDatagram(t, p.relay, "198.51.100.20", 8443, []byte("dnat-proxy"))
+	if got := udpDNSTestWaitTarget(t, p); got != "198.51.100.20:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want 198.51.100.20:53", got)
+	}
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "dnat-proxy" {
+		t.Fatalf("DNS-over-TCP query = %q, want dnat-proxy", got)
+	}
 	udpProxyDNSCheckNoDirectSocket(t, a)
+	udpDNATReverseExpectFrame(t, app, [4]byte{203, 0, 113, 7}, 53, "tcp:dnat-proxy")
 
-	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("198.51.100.20", 8443, []byte("proxied-reply")), relaySrc); err != nil {
-		t.Fatal(err)
+	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 53,
+		[4]byte{198, 51, 100, 21}, []byte("unchanged")))
+	if got := udpDNSTestWaitTarget(t, p); got != "198.51.100.21:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want 198.51.100.21:53", got)
 	}
-	udpDNATReverseExpectFrame(t, app, [4]byte{203, 0, 113, 7}, 443, "proxied-reply")
-
-	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("198.51.100.20", 8444, []byte("wrong-port")), relaySrc); err != nil {
-		t.Fatal(err)
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "unchanged" {
+		t.Fatalf("DNS-over-TCP query = %q, want unchanged", got)
 	}
-	udpDNATReverseExpectFrame(t, app, [4]byte{198, 51, 100, 20}, 8444, "wrong-port")
-
-	if _, err := p.relay.WriteToUDP(socks5UDPDatagram("198.51.100.21", 8443, []byte("wrong-addr")), relaySrc); err != nil {
-		t.Fatal(err)
-	}
-	udpDNATReverseExpectFrame(t, app, [4]byte{198, 51, 100, 21}, 8443, "wrong-addr")
+	udpDNATReverseExpectFrame(t, app, [4]byte{198, 51, 100, 21}, 53, "tcp:unchanged")
 }
 
 // TestUDPDNATReverseAddressOnlyPreservesPort proves that an address-only DNAT
 // reply maps the target IPv4 back to From and preserves the reply port,
 // including a reply from a port other than the request destination port.
 func TestUDPDNATReverseAddressOnlyPreservesPort(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	targetAddr := target.LocalAddr().(*net.UDPAddr)
 	other := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
@@ -115,7 +109,7 @@ func TestUDPDNATReverseAddressOnlyPreservesPort(t *testing.T) {
 	if targetAddr.Port == otherAddr.Port {
 		t.Fatalf("test listeners received the same port %d", targetAddr.Port)
 	}
-	c := p.config
+	c := config.Defaults()
 	c.LocalNets = []config.LocalNet{{
 		IP: net.IPv4(127, 0, 0, 2), Mask: net.IPv4(255, 255, 255, 255),
 	}}
@@ -146,10 +140,9 @@ func TestUDPDNATReverseAddressOnlyPreservesPort(t *testing.T) {
 // address-only rule for the same target, declaration order breaks ties within
 // each class, and the first rule wins when multiple rules share one target.
 func TestUDPDNATReversePriorityAmbiguity(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
 	targetAddr := target.LocalAddr().(*net.UDPAddr)
-	c := p.config
+	c := config.Defaults()
 	c.LocalNets = []config.LocalNet{{
 		IP: net.IPv4(127, 0, 0, 2), Mask: net.IPv4(255, 255, 255, 255),
 	}}
@@ -221,15 +214,15 @@ func TestUDPDNATReversePriorityAmbiguity(t *testing.T) {
 }
 
 // TestUDPDNATReverseKeepsSyntheticHostnameReply proves that a known hostname
-// relay reply mapped to its synthetic IPv4 is not reverse-mapped even when a
-// DNAT rule's To address and port equal that synthetic address and port,
+// DNS-over-TCP reply mapped to its synthetic IPv4 is not reverse-mapped even
+// when a DNAT rule's To address and port equal that synthetic address and port,
 // because hostname destinations bypass forward DNAT.
 func TestUDPDNATReverseKeepsSyntheticHostnameReply(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
+	p := udpDNSTestStart(t, "http", false)
 	c := udpReverseSourceConfig(p.config)
 	c.DNATs = []config.DNAT{{
 		From: "203.0.113.7", FromPort: 443,
-		To: "198.18.0.1", ToPort: 5353,
+		To: "198.18.0.1", ToPort: 53,
 	}}
 	s := New(c, nil)
 	s.hosts = make(map[string][4]byte)
@@ -242,11 +235,12 @@ func TestUDPDNATReverseKeepsSyntheticHostnameReply(t *testing.T) {
 		t.Fatalf("known Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", knownIP, status, err)
 	}
 
-	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 5353, knownIP, []byte("hostname-query")))
-	udpTestWaitControl(t, p.control)
-	relaySrc := udpTestRelayDatagram(t, p.relay, "known.example.invalid", 5353, []byte("hostname-query"))
-	if _, err := p.relay.WriteToUDP(udpParseWireDomain("known.example.invalid", 5353, []byte("synthetic-reply")), relaySrc); err != nil {
-		t.Fatal(err)
+	udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, 53, knownIP, []byte("hostname-query")))
+	if got := udpDNSTestWaitTarget(t, p); got != "known.example.invalid:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want known.example.invalid:53", got)
 	}
-	udpDNATReverseExpectFrame(t, app, [4]byte{198, 18, 0, 1}, 5353, "synthetic-reply")
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "hostname-query" {
+		t.Fatalf("DNS-over-TCP query = %q, want hostname-query", got)
+	}
+	udpDNATReverseExpectFrame(t, app, [4]byte{198, 18, 0, 1}, 53, "tcp:hostname-query")
 }

@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"testing"
-	"time"
 
 	"pxy/internal/config"
 )
@@ -41,11 +39,12 @@ func udpShutdownOnlyAssociation(t *testing.T, s *Server) *udpAssociation {
 	panic("unreachable")
 }
 
-// A close winner is held at relayMu while other closes and both Serve shutdown
+// A close winner is held at directMu while other closes and both Serve shutdown
 // triggers contend. No closer may return before that winner completes cleanup.
 func TestUDPShutdownConcurrentRepeatedClose(t *testing.T) {
-	p := udpTestStartRelayProxy(t)
-	s := New(p.config, nil)
+	c := config.Defaults()
+	c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
+	s := New(c, nil)
 	listener := serveShutdownListener(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -53,10 +52,6 @@ func TestUDPShutdownConcurrentRepeatedClose(t *testing.T) {
 	go func() { served <- s.Serve(ctx, listener) }()
 	app := udpShutdownAssociation(t, listener, 53)
 	a := udpShutdownOnlyAssociation(t, s)
-	control := udpTestWaitControl(t, p.control)
-	a.relayMu.Lock()
-	relay, relayUDP := a.relay, a.relayUDP
-	a.relayMu.Unlock()
 	target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
 	if err := a.sendDirect("127.0.0.1", target.LocalAddr().(*net.UDPAddr).Port, []byte("direct")); err != nil {
 		t.Fatal(err)
@@ -65,15 +60,15 @@ func TestUDPShutdownConcurrentRepeatedClose(t *testing.T) {
 	a.directMu.Lock()
 	directUDP := a.directUDP
 	a.directMu.Unlock()
-	if relay == nil || relayUDP == nil || directUDP == nil {
-		t.Fatal("expected live relay and direct sockets")
+	if directUDP == nil {
+		t.Fatal("expected live direct socket")
 	}
 
-	a.relayMu.Lock()
+	a.directMu.Lock()
 	locked := true
 	defer func() {
 		if locked {
-			a.relayMu.Unlock()
+			a.directMu.Unlock()
 		}
 	}()
 	first := make(chan struct{})
@@ -122,18 +117,18 @@ func TestUDPShutdownConcurrentRepeatedClose(t *testing.T) {
 		serveShutdownWait(t, calling, "close participant calling")
 	}
 	serveShutdownWait(t, shutdownStarted, "Serve shutdown triggers")
-	// The winning close and competing closes cannot complete until relayMu is released.
+	// The winning close and competing closes cannot complete until directMu is released.
 	select {
 	case <-first:
-		t.Fatal("first close returned while relayMu was held")
+		t.Fatal("first close returned while directMu was held")
 	default:
 	}
 	select {
 	case <-closeReturned:
-		t.Fatal("competing close returned while relayMu was held")
+		t.Fatal("competing close returned while directMu was held")
 	default:
 	}
-	a.relayMu.Unlock()
+	a.directMu.Unlock()
 	locked = false
 	serveShutdownWait(t, first, "first close completion")
 	done := make(chan struct{})
@@ -152,47 +147,26 @@ func TestUDPShutdownConcurrentRepeatedClose(t *testing.T) {
 	if n := udpTestAssociationCount(s); n != 0 {
 		t.Fatalf("registered associations = %d, want 0", n)
 	}
-	a.relayMu.Lock()
-	remainingRelay, remainingRelayUDP := a.relay, a.relayUDP
-	a.relayMu.Unlock()
 	a.directMu.Lock()
 	remainingDirect := a.directUDP
 	a.directMu.Unlock()
-	if remainingRelay != nil || remainingRelayUDP != nil || remainingDirect != nil {
+	if remainingDirect != nil {
 		t.Fatal("association retains closed sockets")
-	}
-	if _, err := relayUDP.WriteToUDP(nil, relay.Server); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("relay UDP after shutdown = %v, want closed", err)
 	}
 	if _, err := directUDP.WriteToUDP(nil, target.LocalAddr().(*net.UDPAddr)); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("direct UDP after shutdown = %v, want closed", err)
 	}
-	if err := control.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := control.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-		t.Fatalf("control after shutdown = %v, want EOF", err)
-	}
 	udpTestExpectDeadEndpoint(t, app, protocolTestFrame(0, 0, 0, [4]byte{}, nil))
 }
 
-// Unlike the eager handshake in TestUDPRelayBrokerCancellationDuringHandshake,
-// this handshake runs inside the already registered association's readApp.
-func TestUDPShutdownDuringLazyRelayHandshake(t *testing.T) {
+// The DNS-over-TCP exchange runs inside the already registered association's
+// reader goroutine; shutdown must cancel it and close the direct UDP socket.
+func TestUDPShutdownDuringLazyDNSOverTCPExchange(t *testing.T) {
 	for _, shutdown := range []string{"context", "listener"} {
 		t.Run(shutdown, func(t *testing.T) {
-			proxy, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { proxy.Close() })
-			if err := proxy.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			c := config.Defaults()
-			c.Proxies = []config.Proxy{{Type: "socks5", Host: "127.0.0.1", Port: proxy.Addr().(*net.TCPAddr).Port}}
-			c.ConnectTimeout, c.ReadTimeout = time.Second, 10*time.Second
-			c.DNSOverTCP = false
+			p := udpDNSTestStartHold(t, "http")
+			c := p.config
+			c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
 			s := New(c, nil)
 			listener := serveShutdownListener(t)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -209,23 +183,16 @@ func TestUDPShutdownDuringLazyRelayHandshake(t *testing.T) {
 			a.directMu.Lock()
 			directUDP := a.directUDP
 			a.directMu.Unlock()
-			before := udpLifecycleSockets(t)
 			frame := protocolTestFrame(udpFlagDest, 0, 53, [4]byte{8, 8, 8, 8}, []byte("proxy"))
 			udpTestAppSend(t, app, frame)
-			control, err := proxy.Accept()
-			if err != nil {
-				t.Fatal(err)
+			if got := udpDNSTestWaitTarget(t, p); got != "8.8.8.8:53" {
+				t.Fatalf("HTTP CONNECT target = %q, want 8.8.8.8:53", got)
 			}
-			t.Cleanup(func() { control.Close() })
-			if err := control.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-				t.Fatal(err)
+			if got := udpDNSTestWaitQuery(t, p); string(got) != "proxy" {
+				t.Fatalf("DNS-over-TCP query = %q, want proxy", got)
 			}
-			if _, err := io.ReadFull(control, make([]byte, 3)); err != nil {
-				t.Fatal(err)
-			}
-			inode := udpLifecycleNewSocket(t, before)
 			if n := udpTestAssociationCount(s); n != 1 {
-				t.Fatalf("associations during handshake = %d, want 1", n)
+				t.Fatalf("associations during exchange = %d, want 1", n)
 			}
 			if shutdown == "context" {
 				cancel()
@@ -236,19 +203,12 @@ func TestUDPShutdownDuringLazyRelayHandshake(t *testing.T) {
 				t.Fatal(err)
 			}
 			udpTestWaitAssocWG(t, s)
-			if _, err := control.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-				t.Fatalf("control after canceled handshake = %v, want EOF", err)
-			}
-			udpLifecycleClosed(t, inode)
 			if _, err := directUDP.WriteToUDP(nil, target.LocalAddr().(*net.UDPAddr)); !errors.Is(err, net.ErrClosed) {
 				t.Fatalf("direct UDP after shutdown = %v, want closed", err)
 			}
 			udpTestExpectDeadEndpoint(t, app, frame)
-			a.relayMu.Lock()
-			relay, relayUDP := a.relay, a.relayUDP
-			a.relayMu.Unlock()
-			if relay != nil || relayUDP != nil || udpTestAssociationCount(s) != 0 {
-				t.Fatal("relay or association survived shutdown")
+			if udpTestAssociationCount(s) != 0 {
+				t.Fatal("association survived shutdown")
 			}
 		})
 	}

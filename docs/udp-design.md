@@ -4,7 +4,18 @@ This document records the agreed scope, configuration and application-visible
 semantics for UDP support. Stage 1 covers boundaries and configuration; Stage 2
 covers observable socket semantics and the API matrix. The shim/broker contract
 and implementation details are defined in later stages. The final section
-records the DNS-over-TCP exception for proxied UDP port 53.
+records the DNS-over-TCP behavior for proxied UDP port 53.
+
+> **Current implementation note.** SOCKS5 `UDP ASSOCIATE` and the `dns.tcp`
+> configuration option have been removed. Proxied UDP is supported only for
+> port 53, always carried as DNS-over-TCP over an ordinary TCP `CONNECT`
+> chain regardless of proxy type or hop count. Direct routes (`localnet`,
+> `localname`, DNAT) use a broker-owned direct UDP socket for any port. A
+> proxied datagram to any other port is dropped with a logged error while the
+> association stays alive. Later stages below record the historical design and
+> the retained socket/protocol semantics; their mentions of `UDP ASSOCIATE`,
+> `dns.tcp`, the TCP control watcher, relay control loss or relay-specific
+> limits are superseded by this note.
 
 ## Pre-existing scaffolding
 
@@ -22,30 +33,32 @@ It is preserved as-is:
 - `internal/chain/chain.go`
   - Extracts `socks5Negotiate()`, `socks5Address()` and
     `readSOCKS5Address()` from the existing SOCKS5 `CONNECT` path.
-  - Adds `UDPRelay` and `UDPAssociate()`, which requires a single `socks5`
-    proxy and opens a `UDP ASSOCIATE` control connection.
+  - Historically added `UDPRelay` and `UDPAssociate()` (requires a single
+    `socks5` proxy, opens a `UDP ASSOCIATE` control connection); since
+    removed with the relay path.
 - `internal/broker/udp.go` (new file)
   - Defines the `SOCK_SEQPACKET` socketpair framing (`udpHeaderSize = 8`,
     `udpFlagDest`, `udpMaxDatagram = 65536`) and `udpAssociation`.
   - Adds `newUDPAssociation()`, `removeUDP()`, `closeUDPAssociations()`,
-    `close()`, `ensureRelay()`, `readApp()`, `sendDirect()`, `sendProxied()`,
-    `readRelay()`, `readDirect()`, `writeResponse()`, `responseIP()`,
-    `socks5UDPDatagram()` and `parseSOCKS5UDP()`.
-  - Uses the existing `Server.destination()` routing and supports direct
-    destinations alongside the single SOCKS5 relay.
+    `close()`, `readApp()`, `sendDirect()`, `readDirect()`,
+    `writeResponse()` and `responseIP()`. The relay helpers (`ensureRelay()`,
+    `sendProxied()`, `readRelay()`, `socks5UDPDatagram()`,
+    `parseSOCKS5UDP()`) were removed together with `UDP ASSOCIATE`.
+  - Uses the existing `Server.destination()` routing; direct destinations use
+    a broker-owned UDP socket, and proxied port 53 uses DNS-over-TCP.
 
 ## MVP scope
 
 - Outgoing IPv4 UDP (`AF_INET`/`SOCK_DGRAM`) from dynamically linked Linux
   applications running with the `LD_PRELOAD` shim.
-- One SOCKS5 proxy with `UDP ASSOCIATE`; the TCP control connection stays open
-  for the lifetime of the association.
-- DNS-only exception: proxied application UDP datagrams whose effective
-  destination port is 53 may travel as DNS-over-TCP over ordinary TCP
-  `CONNECT` chains (2-byte big-endian length framing) by default; `dns.tcp:
-  false` keeps `UDP ASSOCIATE` for a single SOCKS5 proxy, while chains that
-  cannot use `UDP ASSOCIATE` still use DNS-over-TCP. This is not general
-  UDP-over-TCP.
+- Direct routes (`localnet`, `localname`, `/etc/hosts`, `DNAT`) send datagrams
+  from a broker-owned direct UDP socket for any port, including port 53. These
+  are normal rule-based routing decisions, not a fallback for proxied traffic.
+- Proxied UDP is DNS-only: proxied application datagrams whose effective
+  destination port is 53 travel as DNS-over-TCP over ordinary TCP `CONNECT`
+  chains (2-byte big-endian length framing) for every chain configuration.
+  This is not general UDP-over-TCP. A proxied datagram to any other port is
+  dropped with a logged error while the association stays alive.
 - Client scenarios: connected UDP (`connect` followed by `send`/`recv` or
   `read`/`write`) and unconnected UDP (`sendto`/`recvfrom`,
   `sendmsg`/`recvmsg`) to one or more destinations, including request/response
@@ -57,13 +70,12 @@ It is preserved as-is:
   from the MVP (2.6). Exact `bind()` and local-port semantics are fixed in
   Stage 2.
 - Existing routing rules (`localnet`, `localname`, `/etc/hosts`, `DNAT` and
-  remote DNS mappings) remain part of the design. Direct destinations are
-  normal rule-based exceptions, not a fallback for proxied traffic.
+  remote DNS mappings) remain part of the design.
 
 ## Configuration
 
-The existing single SOCKS5 entry works for both TCP and UDP without extra
-configuration:
+No UDP-specific proxy entry or option is required; UDP uses the same
+`proxies`/routing configuration as TCP:
 
 ```yaml
 proxies:
@@ -72,40 +84,35 @@ proxies:
     port: 1080
 ```
 
-The DNS-over-TCP exception adds one optional field, `dns.tcp` (default
-`true`). Proxied port-53 UDP datagrams use DNS-over-TCP through the chain by
-default; setting `dns.tcp: false` keeps `UDP ASSOCIATE` for a single SOCKS5
-proxy. Chains without a single SOCKS5 proxy still use DNS-over-TCP for port 53
-automatically. `dns.remote_subnet` remains configurable (default
-`198.18.0.0/15`; legacy integers `0`–`255` still mean `N.0.0.0/8`).
+Proxied port-53 UDP datagrams always use DNS-over-TCP through the chain; the
+removed `dns.tcp` option has no replacement. `dns.remote_subnet` remains
+configurable (default `198.18.0.0/15`; legacy integers `0`–`255` still mean
+`N.0.0.0/8`).
 
 `internal/config/config.go` accepts this format: `Proxy.Type` allows `socks5`,
-`Host` may be a numeric IPv4 address or DNS hostname, and `Port` must be
-1–65535. The same entry (including optional `username`/`password`) is used for
-the TCP control connection and the UDP relay. The
-`PXY_SOCKS5_HOST`/`PXY_SOCKS5_PORT` shortcut also produces the same single
-SOCKS5 proxy. A `socks5://...` URL is also accepted by the YAML parser.
+`socks4`, `http` and `raw`, `Host` must be a numeric IPv4 address, and `Port`
+must be 1–65535. The same proxy entry (including optional
+`username`/`password`) is used for ordinary TCP `CONNECT` chains, including
+the DNS-over-TCP exchange. The `PXY_SOCKS5_HOST`/`PXY_SOCKS5_PORT` shortcut
+also produces a single SOCKS5 proxy. A `socks5://...` URL is also accepted by
+the YAML parser.
 
 ## Unsupported proxy types and chains
 
-For covered UDP operations, non-DNS proxied UDP requires exactly one proxy and
-its type must be `socks5`. Any other configuration is unsupported for those
-destinations and produces an explicit error with no direct fallback:
+Any chain type and hop count is supported for UDP routing:
 
-- `http`, `socks4` or `raw` as the single proxy;
-- more than one proxy, even if one of them is `socks5`;
-- a chain mode that cannot be served by the single SOCKS5 hop.
+- Direct destinations use the broker-owned direct UDP socket and never consult
+  the proxy chain.
+- Proxied port-53 destinations use DNS-over-TCP over an ordinary TCP `CONNECT`
+  chain on every proxy configuration (`socks5`, `socks4`, `http`, `raw`,
+  multiple hops, and all chain modes).
+- Proxied non-53 UDP is not supported: the datagram is dropped with a logged
+  error and the association stays alive.
 
-The exception is proxied UDP to port 53: it uses DNS-over-TCP over ordinary
-`CONNECT` on all of these chains by default, including a single SOCKS5 proxy
-unless `dns.tcp: false` opts it back into `UDP ASSOCIATE`. Direct port-53
-destinations remain direct UDP.
-
-All three chain modes (`strict`, `dynamic`, `random`) are accepted when the
-configuration has exactly one `socks5` proxy. With one proxy and
-`chain.length: 1` they resolve to the same single hop; `chain.length: 0`
-automatically uses all configured proxies, and the config parser rejects any
-`chain.length` larger than the proxy count.
+All three chain modes (`strict`, `dynamic`, `random`) are accepted and follow
+the same chain-selection rules as TCP. `chain.length: 0` automatically uses
+all configured proxies, and the config parser rejects any `chain.length`
+larger than the proxy count.
 
 Error visibility depends on the covered UDP scenario:
 
@@ -116,17 +123,12 @@ Error visibility depends on the covered UDP scenario:
   Stage 5) with no direct fallback. There is no covered socket on which
   `socket()` succeeds while the broker is unavailable.
 - Once the socket exists, `bind()` is local and does not need the broker
-  (2.4). A connected socket validates its default destination and, when
-  proxied, ensures a live relay at IPv4 `connect()`, so a configuration or
-  `UDP ASSOCIATE` error is reported there. When the initial default destination
-  will use DNS-over-TCP (effective port 53 on a CONNECT-only chain or with
-  the default `dns.tcp`), eager relay validation and setup are skipped; the
-  query itself dials the chain and reports failures as datagram loss.
-- An unconnected socket without a default destination may only discover an
-  unsupported configuration or relay failure when the first proxied datagram
-  is sent. The error is then asynchronous (datagram loss and diagnostics)
-  until the Stage 5 error-signaling contract is defined; synchronous delivery
-  is not promised.
+  (2.4). `connect()`, `sendto()` and `sendmsg()` validate and route datagrams;
+  DNS-over-TCP runs asynchronously per query, so proxy failures surface as
+  datagram loss and diagnostics rather than synchronous `connect()` errors.
+- An unconnected socket discovers proxy failures only when it sends a proxied
+  port-53 datagram. The error is asynchronous (logged datagram loss); no
+  v1 error frame or synchronous errno is promised.
 
 ## Security and coverage limitations
 
@@ -4551,21 +4553,18 @@ Verification with `LD_PRELOAD` unset:
 is 53 travel as DNS-over-TCP over an ordinary TCP `CONNECT` through the chain.
 This is a DNS-only exception, not general UDP-over-TCP.**
 
-- **Policy (`dns.tcp`, default `true`).** Proxied port-53 datagrams use
-  DNS-over-TCP through the chain by default, including a single `socks5`
-  proxy. Setting `dns.tcp: false` makes a single `socks5` proxy keep using
-  SOCKS5 `UDP ASSOCIATE` for port 53; chains that cannot use `UDP ASSOCIATE`
-  (`http`, `socks4`, `raw`, or multiple hops) still use DNS-over-TCP for port
-  53. Non-53 proxied UDP on those chains retains the existing explicit
-  unsupported-configuration error. Direct destinations (including port 53)
-  stay on the direct UDP path.
+- **Policy (always on, no `dns.tcp` option).** Proxied port-53 datagrams
+  always use DNS-over-TCP through the chain, including a single `socks5`
+  proxy. The former `dns.tcp` option and SOCKS5 `UDP ASSOCIATE` path have been
+  removed. Non-53 proxied UDP is dropped with a logged error while the
+  association stays alive. Direct destinations (including port 53) stay on
+  the direct UDP path.
 - **Detection and routing.** The decision uses the effective destination
   after `destination()`/DNAT and synthetic-hostname reverse mapping, i.e. the
   proxied target port passes through `targetPort == 53`. `readApp()` copies the
   payload and starts a tracked `assocWG` goroutine, so the association's
-  receive buffer can be reused for the next frame. For an initial default
-  destination that will use DNS-over-TCP, `newUDPAssociationWithSocketOps`
-  skips eager relay validation/setup; no `UDP ASSOCIATE` is opened.
+  receive buffer can be reused for the next frame. There is no eager relay
+  setup: the query itself dials the chain.
 - **Wire exchange.** `exchangeDNSOverTCP` dials the effective destination via
   `chain.Dial(ctx, cfg, host, port)` on every query, writes the payload with a
   2-byte big-endian length prefix (`writeDNSOverTCP`), and reads one framed
@@ -4591,14 +4590,13 @@ This is a DNS-only exception, not general UDP-over-TCP.**
   required.
 
 Offline coverage lives in `internal/broker/udp_dns_test.go` (single SOCKS5
-TCP path, opt-out, automatic HTTP chain, non-53 behavior, synthetic hostname source,
-reverse DNAT, framing partial reads/writes and zero/truncated/oversize cases,
-policy matrix, failed-query association survival, timeout survival, teardown
-cancellation, failure logging, oversize response dropping) and
-`tests/integration` (`TestUDPDNSOverTCPChains`,
-`TestUDPDNSOverTCPLiteralReverseDNAT`). Live `tests/smoke_e2e.py` covers
-the default DNS-over-TCP path and `dns.tcp: false` through the real SOCKS5
-proxy.
+TCP path, HTTP and other CONNECT chains, non-53 drop behavior, synthetic
+hostname source, reverse DNAT, framing partial reads/writes and
+zero/truncated/oversize cases, failed-query association survival, timeout
+survival, teardown cancellation, failure logging, oversize response dropping)
+and `tests/integration` (`TestUDPDNSOverTCPChains`,
+`TestUDPDNSOverTCPLiteralReverseDNAT`). Live `tests/smoke_e2e.py` covers the
+DNS-over-TCP path through the real SOCKS5 proxy.
 
 Verification with `LD_PRELOAD` unset:
 `LD_PRELOAD= go test ./internal/broker -run 'DNS|UDP' -count=1 -timeout=180s`,

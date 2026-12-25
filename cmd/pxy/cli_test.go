@@ -106,8 +106,8 @@ func TestHelpDescribesTCPAndUDP(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Run a Linux TCP or UDP client through a chain of proxies.",
-		"TCP is proxied through every chain type; UDP datagrams are proxied",
-		"only through SOCKS5, via a single UDP ASSOCIATE hop.",
+		"TCP is proxied through every chain type. UDP datagrams use direct sockets",
+		"for direct routes; proxied port 53 uses DNS-over-TCP through the chain.",
 	} {
 		if !strings.Contains(root.Long, want) {
 			t.Errorf("Long missing %q: %q", want, root.Long)
@@ -121,7 +121,7 @@ func TestHelpDescribesTCPAndUDP(t *testing.T) {
 	if err := fang.Execute(context.Background(), cmd, executeOptions()...); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"TCP", "UDP", "SOCKS5", "UDP ASSOCIATE"} {
+	for _, name := range []string{"TCP", "UDP", "DNS-over-TCP"} {
 		if !strings.Contains(out.String(), name) {
 			t.Errorf("rendered help missing %s: %s", name, out.String())
 		}

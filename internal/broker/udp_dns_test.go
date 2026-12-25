@@ -147,7 +147,8 @@ func (p *udpDNSTestProxy) handle(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	first := p.failFirst && p.accepted.Add(1) == 1
+	count := p.accepted.Add(1)
+	first := p.failFirst && count == 1
 	select {
 	case p.targets <- target:
 	default:
@@ -292,11 +293,8 @@ func TestUDPDNSOverTCPDefaultSingleSOCKS5(t *testing.T) {
 	p := udpDNSTestStart(t, "socks5", false)
 	c := p.config
 	a, app, s := udpTestNewAssociationTo(t, c, nil, [4]byte{8, 8, 8, 8}, 53)
-	a.relayMu.Lock()
-	relay := a.relay
-	a.relayMu.Unlock()
-	if relay != nil {
-		t.Fatal("DNS-over-TCP association eagerly created a UDP relay")
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("DNS-over-TCP association eagerly created a direct UDP socket")
 	}
 	appConn := udpTestAppConn(t, app)
 	payload := []byte{0x12, 0x34, 0x01, 0x00, 'q', 'u', 'e', 'r', 'y'}
@@ -319,8 +317,8 @@ func TestUDPDNSOverTCPDefaultSingleSOCKS5(t *testing.T) {
 func TestUDPDNSOverTCPAutoHTTPChain(t *testing.T) {
 	p := udpDNSTestStart(t, "http", false)
 	a, app, _ := udpTestNewAssociationTo(t, p.config, nil, [4]byte{1, 1, 1, 1}, 53)
-	if a.relay != nil || a.relayUDP != nil {
-		t.Fatal("CONNECT-only DNS-over-TCP association created UDP relay resources")
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("CONNECT-only DNS-over-TCP association created a direct UDP socket")
 	}
 	appConn := udpTestAppConn(t, app)
 	payload := []byte("dns-query")
@@ -339,17 +337,36 @@ func TestUDPDNSOverTCPAutoHTTPChain(t *testing.T) {
 
 func TestUDPDNSOverTCPOnlyPort53(t *testing.T) {
 	p := udpDNSTestStart(t, "http", false)
-	s := New(p.config, nil)
-	ctx := context.Background()
-	a, app, err := s.newUDPAssociation(ctx, [4]byte{1, 1, 1, 1}, 5353, ctx)
-	if a != nil || app != nil || err == nil || err.Error() != "UDP proxying requires a single SOCKS5 proxy" {
-		if app != nil {
-			app.Close()
+	logs := &udpDNSTestLog{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	a, app, s := udpTestNewAssociationTo(t, p.config, logger, [4]byte{1, 1, 1, 1}, 5353)
+	appConn := udpTestAppConn(t, app)
+	// A non-53 initial default is accepted and its proxied datagram is
+	// dropped with a datagram-level log while the association stays alive.
+	udpTestAppSend(t, appConn, protocolTestFrame(0, 0, 0, [4]byte{}, []byte("non-dns")))
+	out := udpDNSTestWaitLog(t, logs, "proxied UDP is only supported for DNS port 53 (got 5353)")
+	for _, want := range []string{"destination=1.1.1.1:5353", "route=proxy"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("non-DNS drop log %q missing %q", out, want)
 		}
-		if a != nil {
-			a.close()
-		}
-		t.Fatalf("non-53 HTTP UDP setup = %v, %v, %v; want single SOCKS5 error", a, app, err)
+	}
+	if n := udpTestAssociationCount(s); n != 1 {
+		t.Fatalf("registered associations = %d after non-DNS drop, want 1", n)
+	}
+	// Port 53 on the same association uses DNS-over-TCP.
+	udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{1, 1, 1, 1}, []byte("dns")))
+	if got := udpDNSTestWaitTarget(t, p); got != "1.1.1.1:53" {
+		t.Fatalf("HTTP CONNECT target = %q, want 1.1.1.1:53", got)
+	}
+	if got := udpDNSTestWaitQuery(t, p); string(got) != "dns" {
+		t.Fatalf("DNS-over-TCP query = %q, want dns", got)
+	}
+	_, _, port, ip, response := protocolTestDecodeFrame(t, udpTestAppRecv(t, appConn))
+	if port != 53 || ip != [4]byte{1, 1, 1, 1} || string(response) != "tcp:dns" {
+		t.Fatalf("DNS-over-TCP reply = %v:%d %q, want 1.1.1.1:53 tcp:dns", ip, port, response)
+	}
+	if direct := udpDirectSocket(a); direct != nil {
+		t.Fatal("proxied destinations created a direct UDP socket")
 	}
 }
 
@@ -367,7 +384,7 @@ func TestUDPDNSOverTCPHostnameSyntheticSource(t *testing.T) {
 		t.Fatalf("Lookup = %v, %d, %v; want 198.18.0.1, OK, nil", ip, status, err)
 	}
 	ctx := context.Background()
-	_, file, err := s.newUDPAssociation(ctx, ip, 53, ctx)
+	_, file, err := s.newUDPAssociation(ctx, ip, 53)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,45 +556,26 @@ func TestUDPDNSOverTCPPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		proxies []config.Proxy
-		dnsTCP  bool
 		port    int
 		want    bool
 	}{
-		{"single socks5 default", []config.Proxy{socks5}, true, 53, true},
-		{"single socks5 disabled", []config.Proxy{socks5}, false, 53, false},
-		{"single socks5 default non-53", []config.Proxy{socks5}, true, 5353, false},
-		{"single socks5 disabled non-53", []config.Proxy{socks5}, false, 5353, false},
-		{"single http default", []config.Proxy{http}, true, 53, true},
-		{"single http disabled", []config.Proxy{http}, false, 53, true},
-		{"single socks4 disabled", []config.Proxy{socks4}, false, 53, true},
-		{"single raw disabled", []config.Proxy{raw}, false, 53, true},
-		{"multi-hop s5+http disabled", []config.Proxy{socks5, http}, false, 53, true},
-		{"multi-hop s5+http default", []config.Proxy{socks5, http}, true, 53, true},
-		{"multi-hop non-53", []config.Proxy{socks5, http}, false, 5353, false},
-		{"no proxies disabled", nil, false, 53, false},
-		{"no proxies default", nil, true, 53, true},
+		{"single socks5 port 53", []config.Proxy{socks5}, 53, true},
+		{"single socks5 non-53", []config.Proxy{socks5}, 5353, false},
+		{"single http port 53", []config.Proxy{http}, 53, true},
+		{"single socks4 port 53", []config.Proxy{socks4}, 53, true},
+		{"single raw port 53", []config.Proxy{raw}, 53, true},
+		{"multi-hop s5+http port 53", []config.Proxy{socks5, http}, 53, true},
+		{"multi-hop non-53", []config.Proxy{socks5, http}, 5353, false},
+		{"no proxies port 53", nil, 53, true},
+		{"no proxies non-53", nil, 5353, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := config.Defaults()
 			c.Proxies = tc.proxies
-			c.DNSOverTCP = tc.dnsTCP
 			if got := New(c, nil).dnsOverTCP(tc.port); got != tc.want {
 				t.Fatalf("dnsOverTCP(%d) = %t, want %t", tc.port, got, tc.want)
 			}
 		})
-	}
-}
-
-func TestUDPDNSOverTCPNonDNSPortUsesRelay(t *testing.T) {
-	c, results := udpTestStartProxy(t)
-	c.DNSOverTCP = true
-	a, _, _ := udpTestNewAssociationTo(t, c, nil, [4]byte{8, 8, 8, 8}, 5353)
-	_ = udpTestWaitControl(t, results)
-	a.relayMu.Lock()
-	relay, relayUDP := a.relay, a.relayUDP
-	a.relayMu.Unlock()
-	if relay == nil || relayUDP == nil {
-		t.Fatal("forced DNS-over-TCP created no UDP relay for a non-53 port")
 	}
 }
 

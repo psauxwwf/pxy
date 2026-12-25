@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"pxy/internal/config"
 )
 
 // udpLockingFillReplies fills the real seqpacket send queue without blocking.
@@ -70,42 +72,24 @@ func udpLockingWaitWriteMu(t *testing.T, a *udpAssociation, held bool) {
 	}
 }
 
-func udpLockingWaitRelayClosed(t *testing.T, a *udpAssociation) {
-	t.Helper()
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	for {
-		if a.relayMu.TryLock() {
-			closed := a.relay == nil && a.relayUDP == nil
-			a.relayMu.Unlock()
-			if closed {
-				return
-			}
-		}
-		select {
-		case <-deadline.C:
-			t.Fatal("timed out waiting for relay teardown")
-		default:
-			runtime.Gosched()
-		}
-	}
-}
-
-// Exercise the actual reader goroutines and a full Unix socket queue. Both
-// control, reply-write error, and explicit close winners are forced while close
-// is held at relayMu; directMu keeps teardown in progress as writers unwind.
-func TestUDPLockingCloseWithBlockedReplyAndControlError(t *testing.T) {
-	for _, reader := range []string{"direct", "relay"} {
-		for _, winner := range []string{"close", "control", "reply"} {
+// Exercise the actual reader goroutines and a full Unix socket queue. Reply-write
+// error and explicit close winners are forced while close is held at directMu.
+func TestUDPLockingCloseWithBlockedReply(t *testing.T) {
+	for _, reader := range []string{"direct", "dns-tcp"} {
+		for _, winner := range []string{"close", "reply"} {
 			t.Run(reader+"/"+winner, func(t *testing.T) {
-				p := udpTestStartRelayProxy(t)
-				s := New(p.config, nil)
-				a, app, err := s.newUDPAssociation(context.Background(), [4]byte{8, 8, 8, 8}, 53, context.Background())
+				p := udpDNSTestStartHold(t, "http")
+				c := p.config
+				c.LocalNets = []config.LocalNet{{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.IPv4(255, 255, 255, 255).To4()}}
+				s := New(c, nil)
+				a, app, err := s.newUDPAssociation(context.Background(), [4]byte{}, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
+				appConn := udpTestAppConn(t, app)
 				t.Cleanup(func() {
 					app.Close()
+					appConn.Close()
 					done := make(chan struct{})
 					go func() {
 						s.closeUDPAssociations()
@@ -118,40 +102,43 @@ func TestUDPLockingCloseWithBlockedReplyAndControlError(t *testing.T) {
 						t.Error("cleanup: association goroutines did not exit")
 					}
 				})
-				control := udpTestWaitControl(t, p.control)
-				target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
-				if err := a.sendDirect("127.0.0.1", target.LocalAddr().(*net.UDPAddr).Port, []byte("direct")); err != nil {
-					t.Fatal(err)
+
+				var trigger func()
+				switch reader {
+				case "direct":
+					target := udpTestListenUDP(t, net.IPv4(127, 0, 0, 1))
+					if err := a.sendDirect("127.0.0.1", target.LocalAddr().(*net.UDPAddr).Port, []byte("direct")); err != nil {
+						t.Fatal(err)
+					}
+					if err := target.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					_, directAddr, err := target.ReadFromUDP(make([]byte, 32))
+					if err != nil {
+						t.Fatal(err)
+					}
+					trigger = func() {
+						if _, err := target.WriteToUDP([]byte("reply"), directAddr); err != nil {
+							t.Errorf("direct reply: %v", err)
+						}
+					}
+				case "dns-tcp":
+					udpTestAppSend(t, appConn, protocolTestFrame(udpFlagDest, 0, 53, [4]byte{8, 8, 8, 8}, []byte("dns")))
+					if got := udpDNSTestWaitTarget(t, p); got != "8.8.8.8:53" {
+						t.Fatalf("HTTP CONNECT target = %q, want 8.8.8.8:53", got)
+					}
+					if got := udpDNSTestWaitQuery(t, p); string(got) != "dns" {
+						t.Fatalf("DNS-over-TCP query = %q, want dns", got)
+					}
+					trigger = p.releaseHold
 				}
-				if err := target.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-					t.Fatal(err)
-				}
-				_, directAddr, err := target.ReadFromUDP(make([]byte, 32))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := a.sendProxied("8.8.8.8", 53, []byte("relay")); err != nil {
-					t.Fatal(err)
-				}
-				relayAddr := udpTestRelayDatagram(t, p.relay, "8.8.8.8", 53, []byte("relay"))
 				udpLockingFillReplies(t, a.app)
-				if reader == "direct" {
-					_, err = target.WriteToUDP([]byte("reply"), directAddr)
-				} else {
-					_, err = p.relay.WriteToUDP(socks5UDPDatagram("8.8.8.8", 53, []byte("reply")), relayAddr)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
+				trigger()
 				udpLockingWaitWriteMu(t, a, true)
 
-				a.relayMu.Lock()
 				a.directMu.Lock()
-				relayLocked, directLocked := true, true
+				directLocked := true
 				defer func() {
-					if relayLocked {
-						a.relayMu.Unlock()
-					}
 					if directLocked {
 						a.directMu.Unlock()
 					}
@@ -161,28 +148,16 @@ func TestUDPLockingCloseWithBlockedReplyAndControlError(t *testing.T) {
 				switch winner {
 				case "close":
 					startClose()
-				case "control":
-					if err := control.Close(); err != nil {
-						t.Fatal(err)
-					}
 				case "reply":
 					if err := a.app.SetWriteDeadline(time.Now()); err != nil {
 						t.Fatal(err)
 					}
 				}
 				udpLockingWait(t, a.ctx.Done(), "winning close cancellation")
-				if winner != "control" {
-					if err := control.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
 				if winner != "close" {
 					startClose()
 				}
 				udpLockingWaitWriteMu(t, a, false)
-				a.relayMu.Unlock()
-				relayLocked = false
-				udpLockingWaitRelayClosed(t, a)
 				a.directMu.Unlock()
 				directLocked = false
 				udpLockingWait(t, closed, "concurrent close")
