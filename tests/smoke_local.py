@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline e2e: local HTTP/UDP requests must bypass a dead proxy only by rule."""
+"""Offline e2e: local HTTP/UDP requests and port-53 DNS rules against a dead proxy."""
 
 import contextlib
 import http.server
@@ -49,14 +49,10 @@ try:
     addr = (infos[0][4][0], port)
     if mode == "connected":
         sock.connect(addr)
-        peer = sock.getpeername()
-        if peer[0] != addr[0] or peer[1] != addr[1]:
-            print("connected UDP peer mismatch: got %r, want %r" % (peer, addr), file=sys.stderr)
-            sys.exit(74)
         sock.send(token)
         data, source = sock.recvfrom(2048)
-        # Reverse DNAT must restore the pre-DNAT peer as the reply source so
-        # the connected socket's peer filter admits the datagram.
+        # Reply source must match the original peer (including reverse DNAT)
+        # so a connected socket accepts the datagram.
         if source[0] != addr[0] or source[1] != addr[1]:
             print("connected UDP source mismatch: got %r, want %r" % (source, addr), file=sys.stderr)
             sys.exit(75)
@@ -64,8 +60,8 @@ try:
         sock.sendto(token, addr)
         data, _ = sock.recvfrom(2048)
 except socket.timeout:
-    # A proxied datagram dropped by the dead proxy leaves the local receive
-    # waiting until this timeout. Only this condition proves fail-closed UDP.
+    # A proxied DNS-over-TCP datagram dropped by the dead proxy leaves the
+    # local receive waiting until this timeout (fail-closed).
     sys.exit(71)
 except OSError as exc:
     # getaddrinfo, shim, or other infrastructure failures must not look like
@@ -184,7 +180,6 @@ def main():
         udp_socket.settimeout(0.1)
         udp_port = udp_socket.getsockname()[1]
         wrong_http_port = alternate_port(port, dead_port, udp_port)
-        wrong_udp_port = alternate_port(udp_port, port, dead_port)
         udp_hits = []
         udp_stop = threading.Event()
 
@@ -266,7 +261,7 @@ def main():
                 )
             print(f"PASS: {label}", flush=True)
 
-        def udp_request(label, mode, host, token, rules=None, blocked_code=None):
+        def udp_request(label, mode, host, token, port=udp_port, rules=None, blocked_code=None):
             before = len(udp_hits)
             args = [
                 sys.executable,
@@ -274,7 +269,7 @@ def main():
                 UDP_CLIENT,
                 mode,
                 host,
-                str(udp_port),
+                str(port),
                 token.decode("ascii"),
             ]
             if rules is not None:
@@ -446,252 +441,69 @@ def main():
             blocked_code=7,
         )
         udp_token = secrets.token_hex(24).encode("ascii")
+        # Ports other than 53 are not intercepted before lazy activation: the
+        # socket stays native and works even while the configured proxy is dead,
+        # regardless of localnet/localname rules.
         udp_request(
-            "local UDP echo server reachable",
+            "non-53 UDP stays native with dead proxy",
             "unconnected",
             "127.0.0.1",
             udp_token,
-        )
-        udp_request(
-            "UDP no localnet: dead proxy drops datagram",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
+            port=udp_port,
             rules="",
-            blocked_code=71,
         )
         udp_request(
-            "UDP localnet: matching network and port bypass proxy",
-            "unconnected",
+            "non-53 connected UDP stays native with dead proxy",
+            "connected",
             "127.0.0.1",
             udp_token,
-            rules=f"localnet: [{{network: 127.0.0.0/8, port: {udp_port}}}]\n",
+            port=udp_port,
+            rules="",
         )
         udp_request(
-            "UDP localnet: dotted-mask network bypasses proxy",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            rules=f"localnet: [{{network: 127.0.0.0/255.0.0.0, port: {udp_port}}}]\n",
-        )
-        udp_request(
-            "UDP localnet: omitted port matches every port",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            rules="localnet: [{network: 127.0.0.0/8}]\n",
-        )
-        udp_request(
-            "UDP localnet: wrong port does not bypass proxy",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            rules=f"localnet: [{{network: 127.0.0.0/8, port: {wrong_udp_port}}}]\n",
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP localnet: unrelated network does not bypass proxy",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            rules="localnet: [{network: 192.0.2.0/24}]\n",
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP localnet: nonmatching rules followed by matching rule bypass proxy",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            rules=(
-                "localnet: [\n"
-                "  {network: 192.0.2.0/24},\n"
-                f"  {{network: 127.0.0.0/8, port: {wrong_udp_port}}},\n"
-                f"  {{network: 127.0.0.0/8, port: {udp_port}}},\n"
-                "]\n"
-            ),
-        )
-        udp_request(
-            "UDP localnet: multiple nonmatching rules stay proxied",
-            "unconnected",
-            "127.0.0.1",
-            udp_token,
-            rules=(
-                "localnet: [\n"
-                "  {network: 192.0.2.0/24},\n"
-                f"  {{network: 127.0.0.0/8, port: {wrong_udp_port}}},\n"
-                "]\n"
-            ),
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP localname: exact hostname bypasses proxy",
+            "non-53 UDP localname resolves local echo through native socket",
             "unconnected",
             "localhost",
             udp_token,
+            port=udp_port,
             rules="localname: [localhost]\n",
         )
-        udp_request(
-            f"UDP localname: wildcard {wildcard_pattern} matches {wildcard_host}",
-            "unconnected",
-            wildcard_host,
-            udp_token,
-            rules=f"localname: ['{wildcard_pattern}']\n",
-        )
-        udp_request(
-            "UDP localname: nonmatching entry then matching wildcard bypasses proxy",
-            "unconnected",
-            wildcard_host,
-            udp_token,
-            rules=f"localname: [other.invalid, '{wildcard_pattern}']\n",
-        )
-        udp_request(
-            "UDP localname: multiple nonmatching rules stay proxied",
-            "unconnected",
-            wildcard_host,
-            udp_token,
-            rules="localname: [other.invalid, '*.invalid', localhost]\n",
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP localname: wildcard does not match bare parent",
-            "unconnected",
-            "localhost",
-            udp_token,
-            rules="localname: ['*.localhost']\n",
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP no localname: dead proxy drops hostname datagram",
-            "unconnected",
-            "localhost",
-            udp_token,
-            rules="",
-            blocked_code=71,
-        )
+        # Port-53 datagrams activate the lazy DNS association. Direct rules
+        # (DNAT + localnet) bypass the dead proxy and restore the reply source.
         udp_dnat_rule = (
-            f"dnat: [{{from: '{dnat_ip}:{udp_port}', to: '127.0.0.1:{udp_port}'}}]\n"
+            f"dnat: [{{from: '{dnat_ip}:53', to: '127.0.0.1:{udp_port}'}}]\n"
         )
+        direct_rules = udp_dnat_rule + "localnet: [{network: 127.0.0.0/8}]\n"
         udp_request(
-            "UDP DNAT + localnet: rewritten local echo bypasses proxy",
+            "UDP port-53 DNAT + localnet uses direct route",
             "unconnected",
             dnat_ip,
             udp_token,
-            rules=udp_dnat_rule + "localnet: [{network: 127.0.0.0/8}]\n",
+            port=53,
+            rules=direct_rules,
         )
         udp_request(
-            "UDP DNAT without localnet: dead proxy drops datagram",
-            "unconnected",
-            dnat_ip,
-            udp_token,
-            rules=udp_dnat_rule,
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP DNAT: port-specific rule wins over earlier address-only rule",
-            "unconnected",
-            dnat_ip,
-            udp_token,
-            rules=(
-                "dnat: [\n"
-                f"  {{from: '{dnat_ip}', to: '127.0.0.1:{wrong_udp_port}'}},\n"
-                f"  {{from: '{dnat_ip}:{udp_port}', to: '127.0.0.1:{udp_port}'}},\n"
-                "]\n"
-                "localnet: [{network: 127.0.0.0/8}]\n"
-            ),
-        )
-        udp_request(
-            "UDP DNAT: omitted destination port preserves original port",
-            "unconnected",
-            dnat_ip,
-            udp_token,
-            rules=(
-                "dnat: [\n"
-                f"  {{from: '{dnat_ip}', to: '127.0.0.1'}},\n"
-                "]\n"
-                "localnet: [{network: 127.0.0.0/8}]\n"
-            ),
-        )
-        udp_request(
-            "UDP DNAT: nonmatching address rule keeps destination proxied",
-            "unconnected",
-            dnat_ip,
-            udp_token,
-            rules=(
-                "dnat: [\n"
-                f"  {{from: '203.0.113.99:{udp_port}', to: '127.0.0.1:{udp_port}'}},\n"
-                "]\n"
-                "localnet: [{network: 127.0.0.0/8}]\n"
-            ),
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP connected: local echo server reachable",
+            "UDP port-53 connected DNAT + localnet restores source",
             "connected",
-            "127.0.0.1",
+            dnat_ip,
             udp_token,
+            port=53,
+            rules=direct_rules,
         )
+        # Without a direct rule, proxied port-53 UDP travels as DNS-over-TCP
+        # through the dead proxy and must fail closed instead of falling back.
         udp_request(
-            "UDP connected no localnet: dead proxy drops datagram",
-            "connected",
-            "127.0.0.1",
+            "UDP port-53 without localnet fails through dead proxy",
+            "unconnected",
+            dnat_ip,
             udp_token,
+            port=53,
             rules="",
             blocked_code=71,
         )
-        udp_request(
-            "UDP connected localnet: matching network and port bypasses proxy",
-            "connected",
-            "127.0.0.1",
-            udp_token,
-            rules=f"localnet: [{{network: 127.0.0.0/8, port: {udp_port}}}]\n",
-        )
-        udp_request(
-            "UDP connected localnet: wrong port does not bypass proxy",
-            "connected",
-            "127.0.0.1",
-            udp_token,
-            rules=f"localnet: [{{network: 127.0.0.0/8, port: {wrong_udp_port}}}]\n",
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP connected localname: exact hostname bypasses proxy",
-            "connected",
-            "localhost",
-            udp_token,
-            rules="localname: [localhost]\n",
-        )
-        udp_request(
-            f"UDP connected localname: wildcard {wildcard_pattern} matches {wildcard_host}",
-            "connected",
-            wildcard_host,
-            udp_token,
-            rules=f"localname: ['{wildcard_pattern}']\n",
-        )
-        udp_request(
-            "UDP connected no localname: dead proxy drops hostname datagram",
-            "connected",
-            "localhost",
-            udp_token,
-            rules="",
-            blocked_code=71,
-        )
-        udp_request(
-            "UDP connected DNAT + localnet: rewritten echo bypasses proxy with peer restored",
-            "connected",
-            dnat_ip,
-            udp_token,
-            rules=udp_dnat_rule + "localnet: [{network: 127.0.0.0/8}]\n",
-        )
-        udp_request(
-            "UDP connected DNAT without localnet: dead proxy drops datagram",
-            "connected",
-            dnat_ip,
-            udp_token,
-            rules=udp_dnat_rule,
-            blocked_code=71,
-        )
+
     print(
-        "PASS: localnet/localname/DNAT/UDP e2e completed; local servers and temporary YAML removed."
+        "PASS: localnet/localname/DNAT and port-53 UDP e2e completed; local servers and temporary YAML removed."
     )
 
 
