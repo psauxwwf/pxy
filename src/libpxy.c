@@ -11,7 +11,6 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,9 +67,6 @@ struct pxy_table {
 };
 
 static struct pxy_table table = {.lock = PTHREAD_MUTEX_INITIALIZER};
-/* PID owning the current table lock. Zero until initialize() runs; fork
- * children rebuild lazily (or eagerly via the atfork child handler). */
-static _Atomic pid_t owner_pid;
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
@@ -106,8 +102,6 @@ static void *symbol(const char *name) {
   return p;
 }
 
-static void pxy_state_init(void);
-
 static void initialize(void) {
   real_connect = symbol("connect");
   real_getaddrinfo = symbol("getaddrinfo");
@@ -127,11 +121,6 @@ static void initialize(void) {
   real_recv = symbol("recv");
   real_getpeername = symbol("getpeername");
   real_getsockopt = symbol("getsockopt");
-  /* pthread_once() re-runs initialize() in a fork child; keep the inherited
-   * nonzero owner_pid so pxy_enter() still recovers the child state. */
-  if (atomic_load_explicit(&owner_pid, memory_order_relaxed) == 0)
-    atomic_store_explicit(&owner_pid, getpid(), memory_order_release);
-  pxy_state_init();
 }
 
 /* ---- Compact DNS-UDP descriptor table ---- */
@@ -200,11 +189,7 @@ static void pxy_table_drop(int fd) {
 
 /* ---- RPC and shim lifetime registration ---- */
 
-static char pxy_lifetime_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-static int pxy_lifetime_enabled;
-static int pxy_lifetime_fd = -1;
-
-static int pxy_lifetime_open(void) {
+static int pxy_lifetime_open(const char *path) {
   struct sockaddr_un addr;
   unsigned char req[MESSAGE_SIZE];
   uint32_t pid;
@@ -217,7 +202,7 @@ static int pxy_lifetime_open(void) {
   }
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
-  memcpy(addr.sun_path, pxy_lifetime_path, strlen(pxy_lifetime_path) + 1);
+  memcpy(addr.sun_path, path, strlen(path) + 1);
   if (syscall(SYS_connect, fd, (struct sockaddr *)&addr,
               (socklen_t)sizeof(addr)) < 0) {
     (void)syscall(SYS_close, fd);
@@ -250,61 +235,13 @@ static int pxy_lifetime_open(void) {
 
 static void pxy_lifetime_init(void) {
   const char *path = getenv("PXY_SOCKET");
-  size_t len;
-  if (!path || path[0] == '\0')
+  if (!path || path[0] == '\0' ||
+      strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
     return;
-  len = strlen(path);
-  if (len >= sizeof(pxy_lifetime_path))
-    return;
-  memcpy(pxy_lifetime_path, path, len + 1);
-  pxy_lifetime_enabled = 1;
-  pxy_lifetime_fd = pxy_lifetime_open();
+  (void)pxy_lifetime_open(path);
 }
 
-/* Register the fork child's own PID before it can close inherited descriptors
- * or exec. On success replace the inherited parent connection in the child;
- * the parent still owns its copy. */
-static void pxy_lifetime_after_fork(void) {
-  int old, fd;
-  if (!pxy_lifetime_enabled)
-    return;
-  old = pxy_lifetime_fd;
-  fd = pxy_lifetime_open();
-  if (fd >= 0) {
-    pxy_lifetime_fd = fd;
-    if (old >= 0 && old != fd)
-      (void)syscall(SYS_close, old);
-  }
-}
-
-static void pxy_after_fork(void) {
-  int saved = errno;
-  pid_t self = getpid();
-  if (atomic_load_explicit(&owner_pid, memory_order_relaxed) == self) {
-    errno = saved;
-    return;
-  }
-  (void)pthread_mutex_init(&table.lock, NULL);
-  atomic_store_explicit(&owner_pid, self, memory_order_release);
-  pxy_lifetime_after_fork();
-  errno = saved;
-}
-
-static void pxy_fork_child(void) { pxy_after_fork(); }
-
-static void pxy_state_init(void) {
-  static int registered;
-  if (registered)
-    return;
-  registered = 1;
-  (void)pthread_atfork(NULL, NULL, pxy_fork_child);
-}
-
-static void pxy_enter(void) {
-  pthread_once(&once, initialize);
-  if (atomic_load_explicit(&owner_pid, memory_order_acquire) != getpid())
-    pxy_after_fork();
-}
+static void pxy_enter(void) { pthread_once(&once, initialize); }
 
 static void request(unsigned char *req, int op, const void *ip,
                     unsigned short port) {
