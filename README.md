@@ -1,9 +1,9 @@
 # pxy — Go broker / thin C shim
 
-Run dynamically linked TCP and UDP clients through SOCKS4a, SOCKS5, HTTP
-CONNECT or raw proxy chains without modifying the application. Direct-route
-UDP datagrams are sent directly from a broker-owned socket, while proxied UDP
-to port 53 is carried as DNS-over-TCP through ordinary `CONNECT` chains.
+Run dynamically linked TCP clients through SOCKS4a, SOCKS5, HTTP CONNECT or raw
+proxy chains without modifying the application. Direct-route connections bypass
+the chain, while `dns.proxy` maps hostnames to synthetic IPv4 addresses and
+forwards them to the last proxy.
 
 The launcher, configuration parser, proxy protocols, chain selection and DNS
 mapping are implemented in Go. Only libc interception and socket handoff remain
@@ -55,8 +55,8 @@ task install                         # /usr/local; may require elevated privileg
 task install PREFIX="$HOME/.local"
 task install DESTDIR=/path/to/staging # package staging, not the runtime prefix
 task package                         # local archive, no publication
-task e2e-local                       # offline local rules/DNAT/UDP checks; no proxy/Internet needed
-task e2e                             # full e2e: local rules + TCP/HTTPS + DNS + UDP/DNS-over-TCP
+task e2e-local                       # offline local rules/DNAT checks; no proxy/Internet needed
+task e2e                             # full e2e: local rules + TCP/HTTPS + DNS
 task release VERSION=v5.0.0           # explicitly publishes via gh
 ```
 
@@ -303,116 +303,31 @@ PXY_DNS_SERVER=8.8.8.8 bin/pxy --file my.yaml --resolve example.com
 
 `PXY_DNS_SERVER` affects this helper only, not `dns.proxy`.
 
-### UDP
+### TCP routing and local rules
 
-Outgoing IPv4 UDP (`AF_INET`, `SOCK_DGRAM`) from dynamically linked
-applications is routed per destination with the same rules as TCP (`localnet`,
-`localname`, DNAT). Direct destinations are sent from a broker-owned UDP socket
-bound to the wildcard address, for any port, including port 53.
-
-Proxied UDP is DNS-only: a proxied datagram whose effective destination port
-is 53 is sent as DNS-over-TCP (2-byte big-endian length framing) over an
-ordinary TCP `CONNECT` through the chain, not as general UDP-over-TCP. This
-applies to every chain configuration (`socks5`, `socks4`, `http`, `raw`, single
-or multiple hops) and has no configuration switch. Proxied UDP to any other
-port is unsupported: the datagram is dropped with a logged error and the
-association stays alive.
-
-A minimal single-SOCKS5 configuration for TCP and UDP:
-
-```yaml
-proxies:
-  - type: socks5
-    host: 127.0.0.1
-    port: 1080
-    # username: user
-    # password: "secret with spaces or # characters"
-```
-
-With `dns.proxy: true`, names resolved through the broker are also usable as
-UDP destinations. These rules, local DNS behavior and the
-`bind`/event-loop/`fork`/`exec` limitations are detailed in **UDP routing and
-DNS** below.
-
-Launch UDP applications through the launcher like any TCP client — it starts
-the broker and preloads the shim itself, so setting `LD_PRELOAD` manually is
-not sufficient:
-
-```sh
-bin/pxy --file pxy.yaml dig @1.1.1.1 example.com
-bin/pxy -q -f pxy.yaml nc -u 1.1.1.1 53
-```
-
-The implemented MVP covers outgoing IPv4 `SOCK_DGRAM`: direct UDP for
-local-routed destinations and port-53 DNS-over-TCP for proxied destinations —
-connected and unconnected datagrams, including sockets that `bind()` a local
-port first and send later. IPv6 UDP, proxied UDP to ports other than 53, and
-bind-only receive sockets are outside it;
-[`docs/udp-design.md`](docs/udp-design.md) records the exact scope, exceptions
-and error behavior. This coverage is interception-based, not a sandbox: pxy
-proxies only the libc calls it hooks, so it does not guarantee isolation of
-all network traffic — see the first bullet of **General limitations**.
-
-### UDP routing and DNS
-
-UDP shares the broker's DNS mappings with TCP (see **DNS** above), and each
-datagram is routed per destination by the same rules as a TCP connect, in
-order: a synthetic address with a broker mapping is proxied as the original
-hostname; an address marked by `localname` routes direct before DNAT and
-`localnet`; at most one non-recursive DNAT rewrite is applied; `localnet` is
-matched against the rewritten address and port; everything else is proxied —
-port 53 as DNS-over-TCP, other ports dropped with a logged error (see **UDP**
-above). Direct and proxied destinations may alternate freely within one
-association.
+Each outgoing IPv4 TCP connection is routed by destination in this order: a
+synthetic address with a broker mapping is proxied as the original hostname; an
+address marked by `localname` routes direct before DNAT and `localnet`; at most
+one non-recursive DNAT rewrite is applied; `localnet` is matched against the
+rewritten address and port; everything else is proxied. A destination that no
+rule sends direct is never bypassed.
 
 - **Local DNS.** With `dns.proxy: true`, names resolved through the broker map
   to synthetic IPv4 addresses, and the proxied destination uses the original
-  hostname as a domain destination, never the synthetic address. With `dns.proxy: false`,
-  lookups are delegated to the application: the broker sees only literal IPv4
-  addresses and never forwards a UDP hostname, so no remote DNS is claimed.
-  `localname` patterns resolve through the system resolver and every returned
-  address is marked direct; `/etc/hosts` entries also resolve locally but,
-  unless `localname` marked them, still follow DNAT and `localnet` and
-  otherwise are proxied as literal IPv4. With `dns.proxy: true`, an unmapped address
-  inside the synthetic subnet is rejected before all other rules: the datagram
-  is dropped with a logged error and the association stays alive.
-- **`localnet` and DNAT.** A `localnet` match (or a `localname` mark) sends
-  the datagram from a broker-owned UDP socket bound to the wildcard address —
-  one per association, created lazily — and replies carry the responder's real
-  source address and port. DNAT is applied before `localnet`
-  and is not recursive, so the rewritten address is what `localnet` matches. A
-  destination that no rule sends direct is never bypassed: it is proxied, and
-  proxy failures are datagram losses, not direct fallbacks.
-- **DNS-over-TCP.** A proxied datagram whose effective destination port is 53
-  is sent as one DNS-over-TCP exchange (2-byte big-endian length prefix) over
-  an ordinary TCP `CONNECT` through the chain, for every chain configuration.
-  Direct port-53 destinations still use direct UDP. Each query owns its TCP
-  connection and is bounded by the configured timeouts; failures are logged
-  and drop that reply without closing the association, while association
-  teardown cancels any in-flight exchange. A literal IPv4 reply source goes
-  through reverse DNAT, and a hostname destination keeps its synthetic IPv4
-  source. Responses above the UDP payload limit (`65 507` bytes) are dropped
-  and logged. This is only a DNS exception, not general UDP-over-TCP:
-  proxied datagrams to other ports are dropped and logged while the
-  association stays alive.
-- **Proxy failures.** A failed proxied DNS-over-TCP exchange is logged and
-  drops that reply without closing the association; nothing retries or
-  reroutes on that socket. The observable errors are enumerated in **UDP
-  coverage and errors** below.
-- **`bind`.** Binding a covered socket is local: it reserves a real local port
-  on a hidden reservation socket, feeds `getsockname()`, and never affects
-  routing or proxy setup. Bind plus a later send is supported, while bind-only
-  receive sockets get no direct socket (see the `bind` row in **UDP coverage
-  and errors**).
-- **Event loops.** `poll`, `select` and `epoll` are not intercepted: readiness
-  is the kernel readiness of the endpoint descriptor, so broker failure
-  surfaces only as endpoint EOF/HUP (see the coverage table).
-- **`fork`/`exec`.** Shim state is per-process logical state. After `fork` the
-  endpoint and its broker association are shared and both processes can use
-  them: reads drain the same queue and sends interleave as whole frames. After
-  `exec` the shim state is lost, and a covered descriptor kept open is an
-  unrecognized Unix endpoint whose reads return raw framed records — recreate
-  UDP sockets in the executed image (see **UDP coverage and errors**).
+  hostname as a domain destination, never the synthetic address. With
+  `dns.proxy: false`, lookups are delegated to the application: the broker sees
+  only literal IPv4 addresses and never forwards a hostname, so no remote DNS
+  is claimed. `localname` patterns resolve through the system resolver and every
+  returned address is marked direct; `/etc/hosts` entries also resolve locally
+  but, unless `localname` marked them, still follow DNAT and `localnet` and
+  otherwise are proxied as literal IPv4. With `dns.proxy: true`, an unmapped
+  address inside the synthetic subnet is rejected before all other rules.
+- **`localnet` and DNAT.** A `localnet` match (or a `localname` mark) returns a
+  direct destination to the shim, which connects directly without the chain.
+  DNAT is applied before `localnet` and is not recursive, so the rewritten
+  address is what `localnet` matches.
+- **Proxy failures.** A failed proxy attempt is returned for that request; no
+  direct fallback is attempted.
 
 ## Architecture
 
@@ -485,28 +400,12 @@ exclusions, not necessarily leaks. Already-open/passed sockets, `io_uring` and
 other unobserved mechanisms need further analysis. The log does **not** give an
 automatic compatibility verdict, block connections or guarantee future behavior.
 
-For UDP the trace shows the shim-emulated calls of the application, never the
-network operations behind them. On a covered UDP descriptor `socket()` issues
-no `AF_INET` syscall: the visible lines are the shim's `AF_UNIX` control
-connection to `broker.sock` (the ConnectUDP request) and the endpoint setup
-around it (`dup3`, `fcntl`). `connect()` changes shadow state only and makes
-no `connect` syscall; `getsockname()`/`getpeername()` are answered from shadow
-state with no syscall either. `bind()` never touches the endpoint fd: it
-appears in the trace only through the hidden reservation socket's own decoded
-`socket`/`bind` lines (plus its `setsockopt` reuse options and, for a zero
-port, `getsockname`) — including the automatic bind a first `connect()` or
-destination send performs. Datagram `sendto`/`sendmsg`/`recvfrom`/`recvmsg`
-are raw hex calls on the Unix endpoint: no payload or destination is decoded,
-and a successful send records only that a frame was queued toward the broker,
-not that it was routed or delivered.
-
-Everything the broker does is invisible in the trace: association
-establishment, synthetic DNS reverse mapping, direct/proxy routing decisions,
-DNS-over-TCP exchanges, direct-route sends from broker-owned sockets,
-association loss and drop logging. Those failures surface as broker warnings
-on stderr (run without `--quiet`), e.g. `[pxy] datagram failed`, never in the
-strace log; the proxy's TCP traffic is the other place to observe it. A trace free of errors
-is therefore no evidence that any datagram reached its destination.
+Everything the broker does is invisible in the trace: synthetic DNS mapping,
+routing decisions, proxy negotiation and direct-route handling. Those failures
+surface as broker warnings on stderr (run without `--quiet`), e.g.
+`[pxy] request failed`, never in the strace log; the proxy's TCP traffic is the
+other place to observe it. A trace free of errors is therefore no evidence that
+any connection succeeded.
 
 Tracing adds overhead and can change timings, privilege handling and signal
 behavior. `strace -D` runs the tracer separately while the launcher process
@@ -518,18 +417,10 @@ Traced descendants can keep the tracer/log active after the initial target exits
 ### General limitations
 
 - **Not a network sandbox or a universal traffic/DNS leak prevention tool.**
-  Coverage is limited to intercepted libc calls: IPv4 TCP `connect`, the
-  intercepted resolver APIs and the IPv4 UDP operations described in this
-  document. Raw sockets, direct syscalls, unhooked resolver APIs and IPv6
-  connections are not proxied; IPv6 `connect` calls pass through unchanged.
-- **UDP MVP scope:** outgoing IPv4 `SOCK_DGRAM` datagrams — direct UDP for
-  local-routed destinations and DNS-over-TCP over ordinary `CONNECT` chains
-  for proxied port 53; the per-call coverage, supported modes and error
-  behavior are enumerated in **UDP coverage and errors** below. `bind()`
-  reserves a local port and feeds `getsockname()`, but bind-only receive
-  sockets — ones that never send — get no direct socket and receive nothing.
-  IPv6 UDP and proxied UDP to ports other than 53 remain outside the MVP. See
-  [`docs/udp-design.md`](docs/udp-design.md).
+  Coverage is limited to intercepted libc calls: IPv4 TCP `connect` and the
+  intercepted resolver APIs. Raw sockets, direct syscalls, unhooked resolver
+  APIs and IPv6 connections are not proxied; IPv6 `connect` calls pass through
+  unchanged.
 - Statically linked applications and binaries bypassing libc networking do not
   become proxied. The Go launcher being static does not change this restriction.
 - Setuid/secure-execution programs may ignore
@@ -549,64 +440,6 @@ Traced descendants can keep the tracer/log active after the initial target exits
   Debian 10–14 baselines), but a shim built for a newer glibc will not load on
   an older one. Non-glibc systems such as musl are not supported by `setup`.
   This rewrite intentionally targets Linux only.
-
-### UDP coverage and errors
-
-A covered UDP socket is one created through the shim as `AF_INET`/`SOCK_DGRAM`
-with protocol `0` or `IPPROTO_UDP`. Activation replaces the descriptor with a
-Unix `SOCK_SEQPACKET` endpoint, so every covered call is classified in the shim:
-
-| Call | Behavior on a covered descriptor |
-| --- | --- |
-| `socket` | Early activation through the broker; fails closed with no native UDP fd when the broker is unavailable (`ECONNREFUSED`, `ENOENT`, `ECONNRESET`, `EPROTO`). |
-| `connect` | Local state change only: IPv4 commits or replaces the default peer (`EINVAL` for port 0), `AF_UNSPEC` disconnects, non-IPv4 fails `EAFNOSUPPORT`. No broker RPC, so proxy problems surface on datagrams, not here. |
-| `send`, `sendto`, `sendmsg` | One framed datagram to the endpoint; `EDESTADDRREQ` without a committed peer, `EMSGSIZE` above 65 507 payload bytes, `EAGAIN` on a full nonblocking queue. |
-| `recv`, `recvfrom`, `recvmsg` | Frame decoding and source mapping; connected sockets admit only datagrams whose mapped source matches the committed peer address and port. |
-| `read`, `write`, `readv`, `writev` | Emulated as the calls above on covered fds; other descriptors untouched. |
-| `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD*)` | Copies share one socket object, state and endpoint; `FD_CLOEXEC` follows Linux. |
-| `close` | Drops one reference; the association ends with the last copy. |
-| `getsockname`, `getpeername` | Answered from shim state, never from the endpoint: `getsockname` reports the recorded `bind()` address — `0.0.0.0:0` before any bind or automatic bind, the bound or kernel-chosen port afterwards — and `getpeername` fails `ENOTCONN` while unconnected. |
-| `getsockopt`, `setsockopt` | Emulated `SO_TYPE`/`SO_DOMAIN`/`SO_PROTOCOL`/`SO_ERROR`, `SO_RCVTIMEO`/`SO_SNDTIMEO` (applied to the endpoint) and `SO_SNDBUF`/`SO_RCVBUF` (delegated to the endpoint); `SO_REUSEADDR`/`SO_REUSEPORT`/`SO_BROADCAST` are recorded in shadow state and applied by `bind()` to its hidden reservation socket. `SO_BROADCAST` is also required for sends to broadcast IPv4 destinations (`EACCES` without it), and the broker enables broadcast on its direct UDP socket. Unlisted options, including all `IP_*` and multicast ones, fail with `ENOPROTOOPT`. |
-| `poll`, `select`, `epoll` | Not intercepted: readiness is the kernel readiness of the endpoint; broker failures surface only as endpoint EOF/HUP. |
-| `bind` | Local only, no broker RPC: argument checks (`EFAULT`, `EINVAL`, `EAFNOSUPPORT`), `EINVAL` on any recorded bind including after connect and disconnect (a documented deviation), kernel `EADDRINUSE`/`EADDRNOTAVAIL` from a hidden reservation socket that holds the port until the last descriptor closes and carries the shadowed reuse options. `INADDR_ANY` stays `0.0.0.0`; a zero port reports the kernel-chosen port. Bind-only receive sockets get no direct socket. |
-| `ioctl` | Not intercepted: `FIONREAD` counts frame bytes including 8-byte IPC headers, not the next datagram's payload length. |
-| `sendmmsg`, `recvmmsg`, `splice`, `sendfile` | Explicit `ENOSYS` on a covered descriptor (either one for `splice`/`sendfile`); other descriptors keep the native calls. |
-| `shutdown` | Always `EOPNOTSUPP`; peer, filter and association stay unchanged. |
-
-Supported modes: connected and unconnected datagrams, explicit per-datagram
-`sendto`/`sendmsg` destinations on connected sockets, `SOCK_NONBLOCK`/
-`O_NONBLOCK` and `MSG_DONTWAIT` (both return `EAGAIN` when nothing is queued),
-`MSG_PEEK` and `MSG_TRUNC` with Linux conventions, `MSG_NOSIGNAL` on sends,
-zero-length datagrams, descriptor sharing across `dup` and `fork` (threads
-share the shim safely; each process keeps its own logical state), and
-`bind()` with a later `connect()` or send — the first connect or destination
-send on an unbound socket automatically records `0.0.0.0` with an ephemeral
-port, and a bound socket reports its reservation through `getsockname()`.
-Unsupported
-send/receive flags and `msg_control` ancillary data fail with `EOPNOTSUPP`; no
-cmsgs are ever produced. After `exec` the shim state is lost: a covered
-descriptor kept open without `FD_CLOEXEC` is an unrecognized Unix endpoint
-whose reads return raw framed records, so UDP sockets must be recreated in the
-executed image.
-
-Error behavior is fail-closed with no direct fallback. A successful send means
-only that the frame was queued toward the broker, not delivered: routing, proxy
-and delivery failures after that point are datagram losses logged by the broker
-(unless `--quiet`), and receive windows simply see no data (`EAGAIN` when
-nonblocking). A dead broker or broker shutdown tears the association down
-without recovery: receives return `ECONNRESET`, later sends fail with
-`EPIPE`/`ECONNRESET`, and no datagram is ever rerouted directly. Proxied UDP to
-a port other than 53 is dropped with a logged error while the association
-stays alive.
-
-Outside the MVP: IPv6 UDP (such sockets are created natively and pass through
-unproxied), proxied UDP to ports other than 53, receiving on a bound local port
-(bind-only receive sockets get a local reservation but no direct socket),
-`sendmmsg`/`recvmmsg`,
-`splice`/`sendfile`/`shutdown`, ancillary data (`IP_PKTINFO`,
-`IP_RECVORIGDSTADDR`, timestamps), statically linked binaries, `io_uring` and
-direct syscalls, and sockets inherited already open or passed between
-processes.
 
 ## Tests
 
@@ -632,18 +465,17 @@ task e2e-local # offline subset; no external SOCKS proxy or Internet needed
 `tests/smoke_e2e.py` against the configured SOCKS5 proxy (default
 `127.0.0.1:1080`).
 
-The offline stage starts a Python HTTP server and a UDP echo server on random
-IPv4 loopback ports, serving unique response tokens, and reserves a separate
-non-listening TCP port as a dead proxy:
+The offline stage starts Python servers on random IPv4 loopback ports, serving
+unique response tokens, and reserves a separate non-listening TCP port as a dead
+proxy:
 
-- Checks `localnet` for TCP and UDP: matching CIDR/dotted-mask rules bypass the
-  dead proxy; absent rules, wrong networks and wrong ports must fail without
-  reaching the local server.
+- Checks `localnet` for TCP: matching CIDR/dotted-mask rules bypass the dead
+  proxy; absent rules, wrong networks and wrong ports must fail without reaching
+  the local server.
 - Checks `localname` through Python's clients: TCP exact and normalized names
-  and an exact UDP hostname work, while absent/unrelated rules and a wildcard
-  for the bare parent must fail. Modern curl handles `localhost` internally,
-  and `--resolve` also skips libc DNS, so neither would test the actual
-  hostname rule.
+  work, while absent/unrelated rules and a wildcard for the bare parent must
+  fail. Modern curl handles `localhost` internally, and `--resolve` also skips
+  libc DNS, so neither would test the actual hostname rule.
 - Checks TCP `dnat` rewriting to a local server, including the required follow-up
   `localnet` match and a wrong-from-port negative control.
 - Verifies exact response bodies and hit counts, not just exit status. Local
@@ -660,15 +492,6 @@ with remote DNS enabled and checks all of the following through pxy:
   requests actually use the configured proxy chain.
 - `pxy --resolve example.com` returns real A records through DNS-over-TCP and
   the proxy chain, never synthetic broker addresses.
-- UDP DNS queries reach `1.1.1.1:53` as a literal destination and
-  `ns1.cloudflare.com:53` through synthetic remote DNS, using both connected
-  and unconnected sockets. DNS responses must have matching IDs, no error code,
-  and A records; hostname replies must report the real source IPv4 while
-  `getpeername()` keeps the synthetic committed peer.
-- A connected hostname query and an unconnected literal query to port 53
-  complete through ordinary CONNECT DNS-over-TCP; hostname
-  replies keep the synthetic source address and literal replies keep the
-  literal destination as source.
 
 The environment shortcut, curlrc and curl's own proxy settings are disabled so
 they cannot bypass the intended test path. Python 3 and curl are required; the

@@ -2,7 +2,6 @@ package broker
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"net"
 	"strings"
@@ -138,91 +137,5 @@ func TestLookupLocalNameSyntheticCollision(t *testing.T) {
 	}
 	if _, _, direct, err := s.destination([4]byte{198, 18, 0, 2}, 53); err == nil || direct {
 		t.Fatalf("unmapped synthetic collision: direct = %t, error = %v", direct, err)
-	}
-}
-
-func TestUDPLookupHostsLocalNameSharedIPv4(t *testing.T) {
-	p := udpDNSTestStart(t, "http", false)
-	sharedTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 2))
-	firstTarget := udpTestListenUDP(t, net.IPv4(127, 0, 0, 3))
-	sharedPort := sharedTarget.LocalAddr().(*net.UDPAddr).Port
-	firstPort := firstTarget.LocalAddr().(*net.UDPAddr).Port
-	c := p.config
-	c.ProxyDNS = true
-	c.LocalNames = []string{"local.example"}
-	c.LocalNets = nil
-	s := New(c, nil)
-	s.hosts = make(map[string][4]byte)
-	s.loadHosts(strings.NewReader("127.0.0.2 hosts.example alias.example\n127.0.0.4 other.example\n"))
-	s.lookupIP = func(_ context.Context, network, name string) ([]net.IP, error) {
-		if network != "ip4" || name != "local.example" {
-			t.Fatalf("unexpected resolver arguments %q, %q", network, name)
-		}
-		return []net.IP{net.IPv4(127, 0, 0, 3), net.IPv4(127, 0, 0, 2)}, nil
-	}
-	ctx := context.Background()
-	shared, status, err := s.Lookup(ctx, "hosts.example")
-	if err != nil || status != OK || shared != [4]byte{127, 0, 0, 2} {
-		t.Fatalf("hosts Lookup = %v, %d, %v", shared, status, err)
-	}
-	_, file, err := s.newUDPAssociation(ctx, [4]byte{}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		file.Close()
-		s.closeUDPAssociations()
-		udpTestWaitAssocWG(t, s)
-	})
-	app := udpTestAppConn(t, file)
-	send := func(ip [4]byte, port int, payload string) {
-		udpTestAppSend(t, app, protocolTestFrame(udpFlagDest, 0, uint16(port), ip, []byte(payload)))
-	}
-	// Before localname resolution marks 127.0.0.2 local, the host entry routes
-	// through the proxy as DNS-over-TCP on port 53.
-	send(shared, 53, "before")
-	if got := udpDNSTestWaitTarget(t, p); got != "127.0.0.2:53" {
-		t.Fatalf("HTTP CONNECT target = %q, want 127.0.0.2:53", got)
-	}
-	if got := udpDNSTestWaitQuery(t, p); string(got) != "before" {
-		t.Fatalf("DNS-over-TCP query = %q, want before", got)
-	}
-	protocolTestExpectNoUDP(t, sharedTarget)
-
-	first, status, err := s.Lookup(ctx, "local.example")
-	if err != nil || status != OK || first != [4]byte{127, 0, 0, 3} {
-		t.Fatalf("localname Lookup = %v, %d, %v", first, status, err)
-	}
-	alias, status, err := s.Lookup(ctx, "alias.example")
-	if err != nil || status != OK || alias != shared {
-		t.Fatalf("alias hosts Lookup = %v, %d, %v", alias, status, err)
-	}
-	send(shared, sharedPort, "shared direct")
-	send(first, firstPort, "first direct")
-	other, status, err := s.Lookup(ctx, "other.example")
-	if err != nil || status != OK || other != [4]byte{127, 0, 0, 4} {
-		t.Fatalf("other hosts Lookup = %v, %d, %v", other, status, err)
-	}
-	// 127.0.0.4 was not marked local, so port 53 still uses the proxy.
-	send(other, 53, "other proxy")
-	if got := udpDNSTestWaitTarget(t, p); got != "127.0.0.4:53" {
-		t.Fatalf("HTTP CONNECT target = %q, want 127.0.0.4:53", got)
-	}
-	if got := udpDNSTestWaitQuery(t, p); string(got) != "other proxy" {
-		t.Fatalf("DNS-over-TCP query = %q, want other proxy", got)
-	}
-	protocolTestRecvUDP(t, sharedTarget, []byte("shared direct"))
-	protocolTestRecvUDP(t, firstTarget, []byte("first direct"))
-	protocolTestExpectNoUDP(t, sharedTarget)
-	protocolTestExpectNoUDP(t, firstTarget)
-
-	req := make([]byte, MessageSize)
-	req[0], req[1] = Version, Connect
-	binary.BigEndian.PutUint16(req[2:4], uint16(sharedPort))
-	copy(req[4:8], shared[:])
-	reply, fds := protocolTestHandle(t, s, req)
-	if protocolTestStatus(t, reply) != Direct || len(fds) != 0 ||
-		[4]byte(reply[4:8]) != shared || int(binary.BigEndian.Uint16(reply[8:10])) != sharedPort {
-		t.Fatalf("TCP Connect reply = %v, fds = %d; want direct %v:%d", reply[:10], len(fds), shared, sharedPort)
 	}
 }

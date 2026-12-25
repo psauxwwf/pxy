@@ -33,8 +33,6 @@ func New() (*Trace, error) {
 	_, writeErr := io.WriteString(f, "# pxy target/child syscall trace (broker is not traced).\n"+
 		"# AF_UNIX connections to broker.sock are shim control requests.\n"+
 		"# Target AF_INET/AF_INET6 connects are direct, including intentional localnet/localname bypasses.\n"+
-		"# UDP: connect/getsockname are shadow state (no syscall); bind runs on a hidden reservation\n"+
-		"# socket; datagrams are raw send/receive on the Unix endpoint. Broker routing/relay is untraced.\n"+
 		"# No automatic leak verdict: inherited/passed sockets and io_uring require further analysis.\n"+
 		"# Payloads, exec arguments and environment are not decoded. Addresses and PIDs remain sensitive.\n")
 	if err := errors.Join(writeErr, f.Close()); err != nil {

@@ -99,15 +99,16 @@ func TestHelpAndVersionAliases(t *testing.T) {
 	}
 }
 
-func TestHelpDescribesTCPAndUDP(t *testing.T) {
+func TestHelpDescribesTCP(t *testing.T) {
 	root := rootCmd()
-	if root.Short != "Run a Linux TCP or UDP client through a chain of proxies" {
+	if root.Short != "Run a Linux TCP client through a chain of proxies" {
 		t.Errorf("Short = %q", root.Short)
 	}
 	for _, want := range []string{
-		"Run a Linux TCP or UDP client through a chain of proxies.",
-		"TCP is proxied through every chain type. UDP datagrams use direct sockets",
-		"for direct routes; proxied port 53 uses DNS-over-TCP through the chain.",
+		"Run a Linux TCP client through a chain of proxies.",
+		"TCP is proxied through every chain type; direct routes use localnet,",
+		"localname and DNAT rules. Use --resolve to look up real IPv4 addresses",
+		"through the chain.",
 	} {
 		if !strings.Contains(root.Long, want) {
 			t.Errorf("Long missing %q: %q", want, root.Long)
@@ -121,7 +122,7 @@ func TestHelpDescribesTCPAndUDP(t *testing.T) {
 	if err := fang.Execute(context.Background(), cmd, executeOptions()...); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"TCP", "UDP", "DNS-over-TCP"} {
+	for _, name := range []string{"TCP", "--resolve"} {
 		if !strings.Contains(out.String(), name) {
 			t.Errorf("rendered help missing %s: %s", name, out.String())
 		}

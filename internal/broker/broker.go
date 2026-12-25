@@ -1,13 +1,11 @@
 // Package broker owns configuration and DNS state outside the injected process.
-// Protocol v1 uses fixed 264-byte messages; only successful Connect and
-// ConnectUDP replies carry an SCM_RIGHTS descriptor. Integers use network byte
-// order.
+// Protocol v1 uses fixed 264-byte messages; only successful Connect replies
+// carry an SCM_RIGHTS descriptor. Integers use network byte order.
 package broker
 
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +13,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -26,19 +23,18 @@ import (
 )
 
 const (
-	// Version is the protocol version in byte 0 of every request. ConnectUDP
-	// was added without bumping it; other versions get Failed.
+	// Version is the protocol version in byte 0 of every request; other
+	// versions get Failed.
 	Version = 1
 
 	// MessageSize is the fixed size of protocol v1 requests and replies in bytes.
 	MessageSize = 264
 
-	// Request opcodes.
-	Connect    = 1
-	Resolve    = 2
-	Reverse    = 3
-	ConnectUDP = 4
-	Lifetime   = 5
+	// Request opcodes. Opcode 4 is reserved.
+	Connect  = 1
+	Resolve  = 2
+	Reverse  = 3
+	Lifetime = 5
 
 	// Reply status values.
 	OK     = 0
@@ -58,28 +54,8 @@ type Server struct {
 	local    map[[4]byte]bool
 	hosts    map[string][4]byte
 	// lookupIP optionally replaces the system resolver for this server.
-	lookupIP     func(context.Context, string, string) ([]net.IP, error)
-	token        string
-	nextID       uint64
-	associations map[uint64]*udpAssociation
-	assocWG      sync.WaitGroup
-	lifetime     *lifetimeRegistry
-}
-
-func randomToken() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		now := time.Now().UnixNano()
-		for i := range b {
-			b[i] = byte(now >> (8 * i))
-		}
-	}
-	const hex = "0123456789abcdef"
-	out := make([]byte, len(b)*2)
-	for i, v := range b {
-		out[i*2], out[i*2+1] = hex[v>>4], hex[v&15]
-	}
-	return string(out)
+	lookupIP func(context.Context, string, string) ([]net.IP, error)
+	lifetime *lifetimeRegistry
 }
 
 // New creates a broker server for c. logger receives request diagnostics;
@@ -90,8 +66,8 @@ func New(c config.Config, logger *slog.Logger) *Server {
 	}
 	s := &Server{config: c, logger: logger, printOut: os.Stderr,
 		names: make(map[string][4]byte), ips: make(map[[4]byte]string),
-		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte), token: randomToken(),
-		associations: make(map[uint64]*udpAssociation), lifetime: newLifetimeRegistry()}
+		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte),
+		lifetime: newLifetimeRegistry()}
 	if f, err := os.Open("/etc/hosts"); err == nil {
 		defer f.Close()
 		s.loadHosts(f)
@@ -205,30 +181,6 @@ func (s *Server) log(err error) {
 	}
 }
 
-// logDatagram records one asynchronous datagram failure. It logs the effective
-// destination, route and (for proxied routes) configured proxy addresses, never
-// payload bytes or credentials.
-func (s *Server) logDatagram(err error, host string, port int, route string) {
-	if err == nil || s.config.Quiet {
-		return
-	}
-	attrs := []any{"error", err, "destination", net.JoinHostPort(host, strconv.Itoa(port)), "route", route}
-	if route == "proxy" {
-		attrs = append(attrs, "proxy", s.proxyAddresses())
-	}
-	s.logger.Warn("[pxy] datagram failed", attrs...)
-}
-
-// proxyAddresses lists the configured proxy host:port values for diagnostics.
-// It never includes credentials.
-func (s *Server) proxyAddresses() string {
-	proxies := make([]string, 0, len(s.config.Proxies))
-	for _, p := range s.config.Proxies {
-		proxies = append(proxies, p.Address())
-	}
-	return strings.Join(proxies, ",")
-}
-
 // printProxyResult prints one proxy hop and whether connecting through it
 // succeeded, in the same [pxy] style as the launcher's config line. It never
 // includes credentials or traffic contents.
@@ -269,12 +221,8 @@ func (s *Server) ServeWithLifetime(ctx context.Context, listener *net.UnixListen
 
 func (s *Server) serve(ctx context.Context, listener *net.UnixListener, launcherGone <-chan struct{}, grace time.Duration) error {
 	var wg sync.WaitGroup
-	// Defers run in reverse: wait for handlers, then close their UDP
-	// associations, then wait for association read loops, then stop lifetime
-	// tracking.
+	// Defers run in reverse: wait for handlers, then stop lifetime tracking.
 	defer s.lifetime.close()
-	defer s.assocWG.Wait()
-	defer s.closeUDPAssociations()
 	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -410,7 +358,6 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 	}
 	var file *os.File
 	var err error
-	var association *udpAssociation
 	switch req[1] {
 	case Resolve:
 		var status uint32
@@ -456,20 +403,12 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 				reply[3] = OK
 			}
 		}
-	case ConnectUDP:
-		// port 0 = no initial default (IPv4 zero, ignored); non-zero port =
-		// optional initial destination. The name area req[8:] is unused.
-		association, file, err = s.newUDPAssociation(parent, ip, port)
-		if err == nil {
-			reply[3] = OK
-		}
 	default:
 		err = fmt.Errorf("unknown opcode %d", req[1])
 	}
 	s.log(err)
 	if file != nil {
 		// SCM_RIGHTS copies a reference; it does not close this sender's file.
-		// For UDP, close the broker end if any part of the reply fails.
 		defer file.Close()
 		n, _, err := conn.WriteMsgUnix(reply[:], syscall.UnixRights(int(file.Fd())), nil)
 		if err == nil && n == 0 {
@@ -480,9 +419,6 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 			if err == nil && written != len(reply)-n {
 				err = io.ErrShortWrite
 			}
-		}
-		if err != nil && association != nil {
-			association.close()
 		}
 		return
 	}

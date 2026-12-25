@@ -61,8 +61,8 @@ func TestTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"broker is not traced", "UDP: connect/getsockname are shadow state",
-		"bind runs on a hidden reservation", "Broker routing/relay is untraced"} {
+	for _, want := range []string{"broker is not traced",
+		"Target AF_INET/AF_INET6 connects are direct", "No automatic leak verdict"} {
 		if !strings.Contains(string(header), want) {
 			t.Fatalf("missing %q in trace header: %s", want, header)
 		}
