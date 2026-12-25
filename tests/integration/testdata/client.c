@@ -4153,7 +4153,38 @@ int main(int argc, char **argv) {
 	const char *control_socket = getenv("PXY_SOCKET");
 	printf("socket=%s\n", control_socket ? control_socket : "");
 	fflush(stdout);
-	if (!strcmp(mode, "dns")) {
+	if (!strcmp(mode, "detached")) {
+		/* Detach like a daemon: fork, close every inherited extra
+		 * descriptor (including pxy's lifetime pipe/connection), exec a
+		 * fresh shim image, and let the launcher process exit first. */
+		pid_t child = fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			CHECK(setsid() >= 0 || errno == EPERM);
+			CHECK(setenv("PXY_TEST_DETACHED_CHILD", "1", 1) == 0);
+#ifdef SYS_close_range
+			if (syscall(SYS_close_range, 3U, ~0U, 0U) < 0) {
+				CHECK(errno == ENOSYS);
+				long max = sysconf(_SC_OPEN_MAX);
+				for (int fd = 3; fd < max; fd++)
+					(void)syscall(SYS_close, fd);
+			}
+#else
+			long max = sysconf(_SC_OPEN_MAX);
+			for (int fd = 3; fd < max; fd++)
+				(void)syscall(SYS_close, fd);
+#endif
+			execl(argv[0], argv[0], "connect", host, port, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	} else if (!strcmp(mode, "connect") &&
+	           getenv("PXY_TEST_DETACHED_CHILD") != NULL) {
+		/* Give the parent and its broker lifetime pipe time to disappear
+		 * before the fresh shim image uses the network. */
+		usleep(200000);
+		exchange(address(host, port));
+	} else if (!strcmp(mode, "dns")) {
 		struct sockaddr_in addr = address(host, port);
 		char name[256], numeric[256];
 		CHECK(getnameinfo((struct sockaddr *)&addr, sizeof(addr), name, sizeof(name), NULL, 0, 0) == 0);

@@ -102,16 +102,21 @@ func daemon(parent context.Context, socket string) error {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	lifetimeDone := make(chan struct{})
 	go func() {
 		io.Copy(io.Discard, lifetime)
-		cancel()
+		close(lifetimeDone)
 	}()
 	if _, err := ready.Write([]byte{1}); err != nil {
 		return err
 	}
 	ready.Close()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	return broker.New(c, logger).Serve(ctx, listener)
+	// The inherited pipe covers the gap before the shim registers the target
+	// process. Shim-registered PIDs/lifetime connections then keep the broker
+	// alive across detached children that close inherited descriptors. A short
+	// grace absorbs fork/exec handoffs before the next process registers.
+	return broker.New(c, logger).ServeWithLifetime(ctx, listener, lifetimeDone, 100*time.Millisecond)
 }
 
 func launch(c config.Config, args []string, debug bool) error {

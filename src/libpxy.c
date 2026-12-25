@@ -39,7 +39,8 @@ enum {
   OP_CONNECT = 1,
   OP_RESOLVE = 2,
   OP_REVERSE = 3,
-  OP_CONNECT_UDP = 4
+  OP_CONNECT_UDP = 4,
+  OP_LIFETIME = 5
 };
 enum { STATUS_OK = 0, STATUS_DIRECT = 1, STATUS_FAILED = 2 };
 /* UDP association frame header on the Unix SOCK_SEQPACKET socketpair: 8 bytes
@@ -816,6 +817,90 @@ static void pxy_fork_parent(void) {
   pthread_mutex_unlock(&table.lock);
 }
 
+/* Shim process lifetime registration. The constructor connects to the broker
+ * and sends OP_LIFETIME with this PID; the broker then tracks the process by
+ * pidfd where available (and by this held-open fallback connection on older
+ * kernels). Fork children register their own PID, and the connection stays
+ * open so a child that closes inherited descriptors is still tracked until
+ * exit. Raw syscalls are used because the constructor runs before initialize()
+ * resolves the real libc symbols. */
+static char pxy_lifetime_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+static int pxy_lifetime_enabled;
+static int pxy_lifetime_fd = -1;
+
+static int pxy_lifetime_open(void) {
+  struct sockaddr_un addr;
+  unsigned char req[MESSAGE_SIZE];
+  uint32_t pid;
+  size_t done = 0;
+  int saved = errno;
+  int fd = (int)syscall(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    errno = saved;
+    return -1;
+  }
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, pxy_lifetime_path, strlen(pxy_lifetime_path) + 1);
+  if (syscall(SYS_connect, fd, (struct sockaddr *)&addr,
+              (socklen_t)sizeof(addr)) < 0) {
+    (void)syscall(SYS_close, fd);
+    errno = saved;
+    return -1;
+  }
+  memset(req, 0, sizeof(req));
+  req[0] = PROTOCOL_VERSION;
+  req[1] = OP_LIFETIME;
+  pid = (uint32_t)getpid();
+  req[4] = (unsigned char)(pid >> 24);
+  req[5] = (unsigned char)(pid >> 16);
+  req[6] = (unsigned char)(pid >> 8);
+  req[7] = (unsigned char)pid;
+  while (done < sizeof(req)) {
+    long n = syscall(SYS_sendto, fd, req + done, sizeof(req) - done,
+                     MSG_NOSIGNAL, NULL, (socklen_t)0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      (void)syscall(SYS_close, fd);
+      errno = saved;
+      return -1;
+    }
+    done += (size_t)n;
+  }
+  errno = saved;
+  return fd;
+}
+
+static void pxy_lifetime_init(void) {
+  const char *path = getenv("PXY_SOCKET");
+  size_t len;
+  if (!path || path[0] == '\0')
+    return;
+  len = strlen(path);
+  if (len >= sizeof(pxy_lifetime_path))
+    return;
+  memcpy(pxy_lifetime_path, path, len + 1);
+  pxy_lifetime_enabled = 1;
+  pxy_lifetime_fd = pxy_lifetime_open();
+}
+
+/* Register the fork child's own PID before it can close inherited descriptors
+ * or exec. On success replace the inherited parent connection in the child;
+ * the parent still owns its copy. */
+static void pxy_lifetime_after_fork(void) {
+  int old, fd;
+  if (!pxy_lifetime_enabled)
+    return;
+  old = pxy_lifetime_fd;
+  fd = pxy_lifetime_open();
+  if (fd >= 0) {
+    pxy_lifetime_fd = fd;
+    if (old >= 0 && old != fd)
+      (void)syscall(SYS_close, old);
+  }
+}
+
 /* Idempotent child-side rebuild, usable both from the eager atfork child
  * handler and lazily from pxy_enter() when another library's atfork handler
  * (or a raw fork bypassing pthread_atfork) calls an intercepted hook first.
@@ -861,6 +946,7 @@ static void pxy_after_fork(void) {
   table.nobjects = keep;
   pxy_internal_depth = 0;
   atomic_store_explicit(&owner_pid, self, memory_order_release);
+  pxy_lifetime_after_fork();
   errno = saved;
 }
 
@@ -3037,6 +3123,7 @@ static void pxy_udp_synthetic_dns_refresh(void) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void pxy_udp_synthetic_dns_init(void) {
   pxy_udp_synthetic_dns_refresh();
+  pxy_lifetime_init();
   /* Atfork handlers are registered by initialize() when the shim is first
    * used, not here at load time. Handler order across libraries is an
    * implementation detail, so correctness does not depend on being first:

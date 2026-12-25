@@ -38,6 +38,7 @@ const (
 	Resolve    = 2
 	Reverse    = 3
 	ConnectUDP = 4
+	Lifetime   = 5
 
 	// Reply status values.
 	OK     = 0
@@ -62,6 +63,7 @@ type Server struct {
 	nextID       uint64
 	associations map[uint64]*udpAssociation
 	assocWG      sync.WaitGroup
+	lifetime     *lifetimeRegistry
 }
 
 func randomToken() string {
@@ -89,7 +91,7 @@ func New(c config.Config, logger *slog.Logger) *Server {
 	s := &Server{config: c, logger: logger, printOut: os.Stderr,
 		names: make(map[string][4]byte), ips: make(map[[4]byte]string),
 		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte), token: randomToken(),
-		associations: make(map[uint64]*udpAssociation)}
+		associations: make(map[uint64]*udpAssociation), lifetime: newLifetimeRegistry()}
 	if f, err := os.Open("/etc/hosts"); err == nil {
 		defer f.Close()
 		s.loadHosts(f)
@@ -254,14 +256,31 @@ func (s *Server) logDialHop(hop chain.Hop) {
 // Serve handles requests concurrently. Closing the listener or canceling ctx
 // stops acceptance and cancels active requests and outgoing dials.
 func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
+	return s.serve(ctx, listener, nil, 0)
+}
+
+// ServeWithLifetime is Serve plus broker lifetime tracking. Once launcherGone
+// closes, the broker keeps serving while any shim process or lifetime
+// connection remains registered; when none remain, it waits grace for a
+// fork/exec handoff before shutting down.
+func (s *Server) ServeWithLifetime(ctx context.Context, listener *net.UnixListener, launcherGone <-chan struct{}, grace time.Duration) error {
+	return s.serve(ctx, listener, launcherGone, grace)
+}
+
+func (s *Server) serve(ctx context.Context, listener *net.UnixListener, launcherGone <-chan struct{}, grace time.Duration) error {
 	var wg sync.WaitGroup
 	// Defers run in reverse: wait for handlers, then close their UDP
-	// associations, then wait for association read loops.
+	// associations, then wait for association read loops, then stop lifetime
+	// tracking.
+	defer s.lifetime.close()
 	defer s.assocWG.Wait()
 	defer s.closeUDPAssociations()
 	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if launcherGone != nil {
+		go s.watchLifetime(ctx, cancel, launcherGone, grace)
+	}
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 	for {
@@ -278,6 +297,42 @@ func (s *Server) Serve(ctx context.Context, listener *net.UnixListener) error {
 			defer stop()
 			s.handle(ctx, conn)
 		})
+	}
+}
+
+func (s *Server) watchLifetime(ctx context.Context, cancel context.CancelFunc, launcherGone <-chan struct{}, grace time.Duration) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-launcherGone:
+	}
+	for {
+		if !s.lifetime.active() {
+			if grace <= 0 {
+				cancel()
+				return
+			}
+			timer := time.NewTimer(grace)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-s.lifetime.changes():
+				timer.Stop()
+				continue
+			case <-timer.C:
+				if !s.lifetime.active() {
+					cancel()
+					return
+				}
+				continue
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.lifetime.changes():
+		}
 	}
 }
 
@@ -330,6 +385,14 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 	if req[0] != Version {
 		s.log(fmt.Errorf("unsupported protocol version %d (want %d)", req[0], Version))
 		conn.Write(reply[:])
+		return
+	}
+	if req[1] == Lifetime {
+		pid := int(binary.BigEndian.Uint32(req[4:8]))
+		conn.SetDeadline(time.Time{})
+		s.lifetime.addConn(pid)
+		defer s.lifetime.removeConn()
+		_, _ = io.Copy(io.Discard, conn)
 		return
 	}
 	// Chain retries are bounded by the number of proxies. An overall timeout

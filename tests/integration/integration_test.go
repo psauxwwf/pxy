@@ -1139,6 +1139,43 @@ func TestDNSForkExecAndThreads(t *testing.T) {
 	}
 }
 
+func TestBrokerLifetimeDetachedCloseFds(t *testing.T) {
+	backend := echo(t)
+	p := mockProxy(t, "socks5", backend, "", "", false)
+	conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
+	path := filepath.Join(t.TempDir(), "pxy.yaml")
+	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resultPath := filepath.Join(t.TempDir(), "result")
+	result, err := os.Create(resultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launcher, "--quiet", "--file", path,
+		client, "detached", "detached.invalid", "80")
+	cmd.Env = cleanEnv()
+	cmd.Stdout, cmd.Stderr = result, result
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("detached launcher parent: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var got []byte
+	for {
+		got, _ = os.ReadFile(resultPath)
+		if strings.Contains(string(got), "OK") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("detached child never completed through broker:\n%s", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestDynamicAndStrict(t *testing.T) {
 	for _, mode := range []string{"dynamic", "strict"} {
 		t.Run(mode, func(t *testing.T) {

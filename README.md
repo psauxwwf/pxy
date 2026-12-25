@@ -457,11 +457,16 @@ inside a private `0700` directory and has mode `0600`. A dead or unavailable
 broker causes intercepted operations to fail closed, not bypass the proxy.
 After handoff, the broker closes its socket copies; **it does not relay payload**.
 
-An inherited pipe keeps the broker alive across `fork`/`exec`; it cleans up when
-all lifetime writers close. Programs that deliberately close inherited extra
-descriptors (e.g. daemonization or `close_fds`) can break this lifetime mechanism
-once no other process holds the pipe. Their future intercepted calls fail.
-The application must retain access to the broker socket (e.g. across `chroot`).
+An inherited pipe starts broker lifetime tracking across `fork`/`exec`. On
+load the shim also registers its PID with the broker and holds a lifetime
+control connection; fork children register their own PIDs. Where `pidfd_open`
+is available the broker tracks each registered process independently of its
+descriptors, so detached/daemonized children that close inherited descriptors
+(`close_fds`) keep working after the launcher exits. Older kernels fall back to
+the held lifetime connection. The broker cleans up when the
+launcher pipe is gone and all registered processes/connections are gone, after
+a short handoff grace period. The application must retain access to the broker
+socket (e.g. across `chroot`).
 
 Internal re-execution uses `PXY_INTERNAL_BROKER` (socket path) or
 `PXY_INTERNAL_COMPLETION` (`zsh` or `context`), not CLI flags. These
