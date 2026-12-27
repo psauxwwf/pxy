@@ -64,6 +64,29 @@ func TestParseGlibcVersion(t *testing.T) {
 	}
 }
 
+func TestWriteAtomicReplacesAndCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target")
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteAtomic(path, []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "new" {
+		t.Fatalf("content = %q, %v", got, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("permissions = %v, %v", info, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "target" {
+		t.Fatalf("leftover files = %v, %v", entries, err)
+	}
+}
+
 func TestInstallWritesSelectedShim(t *testing.T) {
 	libDir := filepath.Join(t.TempDir(), "usr", "local", "lib")
 	lib, path, err := Install(libDir, Version{2, 28})

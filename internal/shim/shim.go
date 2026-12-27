@@ -129,7 +129,9 @@ func Select(host Version) (Library, error) {
 	return Library{Distro: selected.distro, Glibc: selected.glibc, Data: data}, nil
 }
 
-func writeAtomic(path string, data []byte, mode os.FileMode) error {
+// WriteAtomic writes data to path through a temporary file in the same
+// directory and renames it into place, replacing any existing file.
+func WriteAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
 	if err != nil {
@@ -161,7 +163,7 @@ func Install(libDir string, host Version) (Library, string, error) {
 		return Library{}, "", fmt.Errorf("create shim directory %q: %w", libDir, err)
 	}
 	path := filepath.Join(libDir, "libpxy.so.4")
-	if err := writeAtomic(path, library.Data, 0644); err != nil {
+	if err := WriteAtomic(path, library.Data, 0644); err != nil {
 		return Library{}, "", fmt.Errorf("install shim %q: %w", path, err)
 	}
 	return library, path, nil

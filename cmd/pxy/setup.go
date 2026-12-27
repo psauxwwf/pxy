@@ -87,7 +87,7 @@ func setupWithVersion(prefix, libDir string, host shim.Version, stdout io.Writer
 		return fmt.Errorf("create completion directory %q: %w", completionDir, err)
 	}
 	completionPath := filepath.Join(completionDir, "_pxy")
-	if err := os.WriteFile(completionPath, completion.Bytes(), 0644); err != nil {
+	if err := shim.WriteAtomic(completionPath, completion.Bytes(), 0644); err != nil {
 		return fmt.Errorf("install completion %q: %w", completionPath, err)
 	}
 	_, err = fmt.Fprintln(stdout, "Installed zsh completion to", completionPath)
