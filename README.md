@@ -200,9 +200,14 @@ dnat:
 | `localname` | Empty; case-insensitive hostnames or quoted `"*.domain.com"` patterns |
 | `dnat` | Empty; list of `from`/`to` IPv4 addresses with optional `:port` |
 
-Omit optional settings to use defaults. Unknown fields, duplicate keys, null
-values, invalid values and multiple YAML documents are rejected. The maximum
-file size is 1 MiB. Durations must include units (`500ms`, `8s`, `1m`), not bare
+Omit optional settings to use the defaults in the table above. Note that these
+implicit defaults differ from the standard configuration written by
+`--write-config` and `pxy setup` (and the comments in `pxy.yaml`), which sets
+`chain.mode: strict`, `dns.proxy: true`, direct `localnet`/`localname`
+exclusions, `timeouts.connect: 8s` and `timeouts.read: 15s`. `pxy --help`
+prints both sets of values. Unknown fields, duplicate keys, null values,
+invalid values and multiple YAML documents are rejected. The maximum file size
+is 1 MiB. Durations must include units (`500ms`, `8s`, `1m`), not bare
 millisecond numbers. Quote wildcard patterns and passwords containing YAML
 special characters.
 

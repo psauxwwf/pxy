@@ -109,6 +109,10 @@ func TestHelpDescribesTCP(t *testing.T) {
 		"TCP is proxied through every chain type; direct routes use localnet,",
 		"localname and DNAT rules. Use --resolve to look up real IPv4 addresses",
 		"through the chain.",
+		"Omitted YAML sections use: chain.mode dynamic, chain.length 1,",
+		"dns.proxy false, timeouts connect 10s and read 4s.",
+		"from --write-config (and pxy.yaml) instead sets strict, dns.proxy true,",
+		"localnet/localname exclusions, connect 8s and read 15s.",
 	} {
 		if !strings.Contains(root.Long, want) {
 			t.Errorf("Long missing %q: %q", want, root.Long)

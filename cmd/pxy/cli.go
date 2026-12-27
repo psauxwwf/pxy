@@ -47,6 +47,10 @@ func rootCmd() *cobra.Command {
 			"TCP is proxied through every chain type; direct routes use localnet,\n" +
 			"localname and DNAT rules. Use --resolve to look up real IPv4 addresses\n" +
 			"through the chain.\n\n" +
+			"Omitted YAML sections use: chain.mode dynamic, chain.length 1,\n" +
+			"dns.proxy false, timeouts connect 10s and read 4s. The standard config\n" +
+			"from --write-config (and pxy.yaml) instead sets strict, dns.proxy true,\n" +
+			"localnet/localname exclusions, connect 8s and read 15s.\n\n" +
 			"pxy flags must come BEFORE the program name. All arguments after\n" +
 			"the program name are passed to that program unchanged.",
 		Example: "  pxy --write-config pxy.yaml\n" +
