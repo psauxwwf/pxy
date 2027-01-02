@@ -30,6 +30,9 @@ func completionContext(args []string) int {
 	if cmd.Flags().Changed("write-config") || cmd.Flags().Changed("resolve") {
 		return 0
 	}
+	if cmd.Flags().ArgsLenAtDash() != 0 && cmd.Flags().NArg() > 0 && cmd.Flags().Arg(0) == "check" {
+		return 0
+	}
 	if n := cmd.Flags().NArg(); n > 0 {
 		return n
 	}

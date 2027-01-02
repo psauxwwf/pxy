@@ -52,15 +52,18 @@ func rootCmd() *cobra.Command {
 			"from --write-config (and pxy.yaml) instead sets strict, dns.proxy true,\n" +
 			"localnet/localname exclusions, connect 8s and read 15s.\n\n" +
 			"pxy flags must come BEFORE the program name. All arguments after\n" +
-			"the program name are passed to that program unchanged.",
+			"the program name are passed to that program unchanged. The setup and\n" +
+			"check command names are reserved.",
 		Example: "  pxy --write-config pxy.yaml\n" +
 			"  pxy --file pxy.yaml curl --silent https://ident.me\n" +
 			"  pxy -q -f pxy.yaml ssh user@example.com\n" +
-			"  pxy --file pxy.yaml --resolve example.com",
+			"  pxy --file pxy.yaml --resolve example.com\n" +
+			"  pxy check --file pxy.yaml",
 		SilenceUsage:          true,
 		SilenceErrors:         true,
 		DisableFlagsInUseLine: true,
 		CompletionOptions:     cobra.CompletionOptions{DisableDefaultCmd: true},
+		TraverseChildren:      true,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("file") && opts.file == "" {
 				return fmt.Errorf("--file requires a non-empty path")
@@ -95,7 +98,7 @@ func rootCmd() *cobra.Command {
 	// that happen to also be recognized by pxy.
 	root.Flags().SetInterspersed(false)
 	configureCompletion(root)
-	root.AddCommand(setupCmd())
+	root.AddCommand(setupCmd(), checkCmd(&opts))
 	// A real subcommand makes Cobra install its default "help" command,
 	// which would shadow a wrapped program named help.
 	root.SetHelpCommand(&cobra.Command{Use: "__pxy_help", Hidden: true, Run: func(*cobra.Command, []string) {}})

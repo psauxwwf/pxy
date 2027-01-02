@@ -13,9 +13,13 @@ single entry point for build/check/test.
   cross-compile `GOOS`/`GOARCH` away from the host compiler.
 - **CLI completion:** Fang's generated `completion` and `man` commands are
   disabled deliberately because those names can be real programs launched
-  through the proxy. `setup` is the only reserved subcommand; keep Cobra's
+  through the proxy. `setup` and `check` are reserved subcommands; keep Cobra's
   default `help` command from shadowing a program named `help`. `_pxy` is
-  generated separately from Cobra metadata.
+  generated separately from Cobra metadata, and check flags stay with Cobra.
+  `check` tests each proxy separately against a public OVH 1 MiB endpoint unless
+  `--url` overrides it, then comments failures in the source YAML. Endpoint
+  failures can disable working proxies, and the result can be invalid if too few
+  proxies remain. Do not run it against a user's configuration in tests.
 - **Module name:** `pxy` matches the app, binary and repository name.
 - **Build tools:** `task build` requires binutils (`strip`, `objcopy`) and a C11
   compiler in addition to Go; `task libs` requires Docker. Docker builds use the

@@ -79,7 +79,7 @@ directly; both paths preserve an existing `pxy.yaml`. Task is the supported
 build interface. `task install` and `pxy setup` install the generated zsh
 completion for `pxy`; enable zsh's `compinit` to use it. Completion
 delegates program names and their arguments to zsh, without reserving a
-`completion` subcommand; `setup` is the one reserved subcommand name.
+`completion` subcommand; `setup` and `check` are reserved subcommand names.
 
 Docker Compose builds a glibc-based release archive into `bin/` with the same
 Task tasks, running the container as a non-root user:
@@ -104,9 +104,9 @@ bin/pxy -q -f my.yaml ssh user@example.com
 bin/pxy -v
 ```
 
-The CLI uses Cobra + Fang v2 (`charm.land/fang/v2`). All user-facing flags have
-long and short forms; `--version` is provided by Fang from the injected
-`main.version`/`main.commit` values:
+The CLI uses Cobra + Fang v2 (`charm.land/fang/v2`). Most user-facing flags have
+long and short forms; `check --url` has only a long form. `--version` is provided
+by Fang from the injected `main.version`/`main.commit` values:
 
 | Long | Short | Purpose |
 | --- | --- | --- |
@@ -125,6 +125,34 @@ The Go launcher replaces itself with the application using `exec`, preserving
 its PID, signals and exit status. Child processes inherit the preload settings.
 The old shell-only `on`/`off`/`show` commands are not supported; launch a shell
 with `pxy -f my.yaml sh` instead.
+
+### Checking proxies
+
+```sh
+pxy check -f ./pxy.local.yaml
+pxy -f ./pxy.local.yaml check --url https://example.com/1MiB.dat
+```
+
+`pxy check` checks each active proxy sequentially and independently of the
+configured chain, downloading 1 MiB (1,048,576 bytes) through each proxy.
+By default it uses the public OVH endpoint
+`https://lil1-rbx.speedtest.network.ovh.net/files/1Mb.dat`; `--url` selects
+an alternative HTTP(S) endpoint without URL credentials. It must return HTTP
+200 with at least that much uncompressed data; redirects are not followed.
+Each check uses the configured connection and read timeouts. Failure of the
+endpoint or its network can make working proxies appear broken, so use a
+reliable endpoint and review the result.
+
+After all checks finish, failed entries are commented out in the original YAML
+file; the update replaces the file atomically and refuses to overwrite changes
+made since it was loaded. Interrupted checks do not publish partial results.
+This can leave an invalid configuration if all proxies fail or if too few remain
+for `chain.length`: inspect and edit the file before using it again. Each proxy's
+address and result are reported without credentials; `-q` / `--quiet` suppresses
+progress, but not warnings. `check` uses the same file selection as the launcher,
+but cannot edit the `PXY_SOCKS5_PORT` environment shortcut. Unset it to use a
+YAML file. `--file` / `-f` and `--quiet` / `-q` can be placed before or after
+`check`; `--url` follows `check`.
 
 ### Configuration
 

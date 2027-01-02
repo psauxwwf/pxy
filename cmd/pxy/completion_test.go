@@ -30,6 +30,11 @@ func TestCompletionContext(t *testing.T) {
 		{[]string{"-qf", "test.yaml", "curl"}, 1},
 		{[]string{"curl", "--file", "out"}, 3},
 		{[]string{"completion", "--help"}, 2},
+		{[]string{"check"}, 0},
+		{[]string{"check", "--file"}, 0},
+		{[]string{"-f", "test.yaml", "check", "--url"}, 0},
+		{[]string{"curl", "check", "--file"}, 3},
+		{[]string{"--", "check", "--file"}, 2},
 	} {
 		if got := completionContext(tc.args); got != tc.want {
 			t.Errorf("%q: got %d, want %d", tc.args, got, tc.want)
@@ -68,7 +73,7 @@ func TestGeneratedZshCompletion(t *testing.T) {
 		strings.Contains(generated.String(), "compdef _pxy pxy pxy") {
 		t.Fatal("completion must register only pxy")
 	}
-	if err := os.WriteFile(script, generated.Bytes(), 0600); err != nil {
+	if err := os.WriteFile(script, generated.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// No interactive terminal required: observe which completion function runs.
