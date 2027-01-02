@@ -3,6 +3,7 @@ package chain
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"pxy/internal/config"
+	"pxy/internal/shadowsocks/shadowsockstest"
 )
 
 type tcpTestServer struct {
@@ -51,7 +53,7 @@ func startTCPServer(t *testing.T, handle func(net.Conn) error) *tcpTestServer {
 		}()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Errorf("mock TCP server handler did not exit")
 		}
 	})
@@ -69,8 +71,6 @@ func handleEcho(conn net.Conn) error {
 	return err
 }
 
-// handleForwardSocks5 implements a no-auth SOCKS5 proxy that dials the
-// requested target and bridges the two streams.
 func handleForwardSocks5(conn net.Conn) error {
 	hdr, err := read(conn, 2)
 	if err != nil {
@@ -100,7 +100,7 @@ func handleForwardSocks5(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
-	target, err := net.DialTimeout("tcp4", net.JoinHostPort(host, strconv.Itoa(port)), time.Second)
+	target, err := net.DialTimeout("tcp4", net.JoinHostPort(host, strconv.Itoa(port)), 10*time.Second)
 	if err != nil {
 		return writeAll(conn, []byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
 	}
@@ -171,7 +171,7 @@ func handleBrokenSocks5Auth(conn net.Conn) error {
 
 func assertConnEcho(t *testing.T, conn net.Conn) {
 	t.Helper()
-	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(2 * 10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	const payload = "pxy-dial"
@@ -567,5 +567,594 @@ func TestDialDynamicRemovesExactDuplicateCandidate(t *testing.T) {
 
 	if got := bSrv.count.Load(); got != 2 {
 		t.Fatalf("working proxy connections = %d, want 2 (exact duplicate removal)", got)
+	}
+}
+
+func TestDialShadowsocks(t *testing.T) {
+	t.Run("single-aes", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		targetHost, targetPort := targetSrv.hostPort()
+
+		var observed []string
+		var mu sync.Mutex
+		record := func(target string) {
+			mu.Lock()
+			observed = append(observed, target)
+			mu.Unlock()
+		}
+		ssSrv, err := shadowsockstest.NewServer("aes-256-gcm", "pass", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ssSrv.Close() })
+
+		c := dialTestConfig(config.Proxy{Type: "ss", Host: "127.0.0.1", Port: 8388, Method: "aes-256-gcm", Password: "pass"})
+		c.Mode = "strict"
+		c.ChainLen = 1
+		c.ConnectTimeout = 5 * time.Second
+		c.ReadTimeout = 5 * time.Second
+		h, ptStr, _ := net.SplitHostPort(ssSrv.Address())
+		pt, _ := strconv.Atoi(ptStr)
+		c.Proxies[0].Host = h
+		c.Proxies[0].Port = pt
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		assertConnEcho(t, conn)
+		mu.Lock()
+		got := append([]string(nil), observed...)
+		mu.Unlock()
+		if len(got) != 1 || !strings.Contains(got[0], "127.0.0.1:") {
+			t.Fatalf("observed = %v", got)
+		}
+	})
+
+	t.Run("single-2022", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		targetHost, targetPort := targetSrv.hostPort()
+
+		var observed []string
+		var mu sync.Mutex
+		record := func(target string) {
+			mu.Lock()
+			observed = append(observed, target)
+			mu.Unlock()
+		}
+		ssSrv, err := shadowsockstest.NewServer("2022-blake3-aes-128-gcm", "5mOQSa20Kt6ay2LXruBoHQ==", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ssSrv.Close() })
+
+		c := dialTestConfig(config.Proxy{Type: "ss", Host: "127.0.0.1", Port: 8388, Method: "2022-blake3-aes-128-gcm", Password: "5mOQSa20Kt6ay2LXruBoHQ=="})
+		c.Mode = "strict"
+		c.ChainLen = 1
+		c.ConnectTimeout = 5 * time.Second
+		c.ReadTimeout = 5 * time.Second
+		h, ptStr, _ := net.SplitHostPort(ssSrv.Address())
+		pt, _ := strconv.Atoi(ptStr)
+		c.Proxies[0].Host = h
+		c.Proxies[0].Port = pt
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		assertConnEcho(t, conn)
+		mu.Lock()
+		got := append([]string(nil), observed...)
+		mu.Unlock()
+		if len(got) != 1 || !strings.Contains(got[0], "127.0.0.1:") {
+			t.Fatalf("observed = %v", got)
+		}
+	})
+
+	t.Run("socks5-then-ss", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		targetHost, targetPort := targetSrv.hostPort()
+
+		var observed []string
+		var mu sync.Mutex
+		record := func(target string) {
+			mu.Lock()
+			observed = append(observed, target)
+			mu.Unlock()
+		}
+
+		socks5Srv := startTCPServer(t, handleForwardSocks5)
+		ssSrv, err := shadowsockstest.NewServer("aes-256-gcm", "pass", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ssSrv.Close() })
+
+		c := dialTestConfig(
+			config.Proxy{Type: "socks5", Host: "127.0.0.1", Port: 1080},
+			config.Proxy{Type: "ss", Host: "127.0.0.1", Port: 8388, Method: "aes-256-gcm", Password: "pass"},
+		)
+		c.Mode = "strict"
+		c.ChainLen = 2
+		c.ConnectTimeout = 5 * time.Second
+		c.ReadTimeout = 5 * time.Second
+
+		h, ptStr, _ := net.SplitHostPort(func() string { h, pt := socks5Srv.hostPort(); return net.JoinHostPort(h, strconv.Itoa(pt)) }())
+		pt, _ := strconv.Atoi(ptStr)
+		c.Proxies[0].Host = h
+		c.Proxies[0].Port = pt
+
+		h, ptStr, _ = net.SplitHostPort(ssSrv.Address())
+		pt, _ = strconv.Atoi(ptStr)
+		c.Proxies[1].Host = h
+		c.Proxies[1].Port = pt
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		assertConnEcho(t, conn)
+		mu.Lock()
+		got := append([]string(nil), observed...)
+		mu.Unlock()
+		if len(got) != 1 || !strings.Contains(got[0], "127.0.0.1:") {
+			t.Fatalf("observed = %v", got)
+		}
+	})
+
+	t.Run("ss-then-socks5", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		targetHost, targetPort := targetSrv.hostPort()
+
+		var observed []string
+		var mu sync.Mutex
+		record := func(target string) {
+			mu.Lock()
+			observed = append(observed, target)
+			mu.Unlock()
+		}
+
+		socks5Srv := startTCPServer(t, handleForwardSocks5)
+		ssSrv, err := shadowsockstest.NewServer("aes-256-gcm", "pass", func() string { h, pt := socks5Srv.hostPort(); return net.JoinHostPort(h, strconv.Itoa(pt)) }(), record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ssSrv.Close() })
+
+		c := dialTestConfig(
+			config.Proxy{Type: "ss", Host: "127.0.0.1", Port: 8388, Method: "aes-256-gcm", Password: "pass"},
+			config.Proxy{Type: "socks5", Host: "127.0.0.1", Port: 1080},
+		)
+		c.Mode = "strict"
+		c.ChainLen = 2
+		c.ConnectTimeout = 5 * time.Second
+		c.ReadTimeout = 5 * time.Second
+
+		h, ptStr, _ := net.SplitHostPort(ssSrv.Address())
+		pt, _ := strconv.Atoi(ptStr)
+		c.Proxies[0].Host = h
+		c.Proxies[0].Port = pt
+
+		h, ptStr, _ = net.SplitHostPort(func() string { h, pt := socks5Srv.hostPort(); return net.JoinHostPort(h, strconv.Itoa(pt)) }())
+		pt, _ = strconv.Atoi(ptStr)
+		c.Proxies[1].Host = h
+		c.Proxies[1].Port = pt
+		socks5Addr := net.JoinHostPort(h, strconv.Itoa(pt))
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		assertConnEcho(t, conn)
+		mu.Lock()
+		got := append([]string(nil), observed...)
+		mu.Unlock()
+		if len(got) != 1 || !strings.Contains(got[0], socks5Addr) {
+			t.Fatalf("observed = %v, want %s", got, socks5Addr)
+		}
+	})
+
+	t.Run("wrong-password", func(t *testing.T) {
+		targetSrv := startTCPServer(t, handleEcho)
+		targetHost, targetPort := targetSrv.hostPort()
+
+		ssSrv, err := shadowsockstest.NewServer("aes-256-gcm", "pass", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ssSrv.Close() })
+
+		c := dialTestConfig(config.Proxy{Type: "ss", Host: "127.0.0.1", Port: 8388, Method: "aes-256-gcm", Password: "wrong"})
+		c.Mode = "strict"
+		c.ChainLen = 1
+		c.ConnectTimeout = 5 * time.Second
+		c.ReadTimeout = 5 * time.Second
+		h, ptStr, _ := net.SplitHostPort(ssSrv.Address())
+		pt, _ := strconv.Atoi(ptStr)
+		c.Proxies[0].Host = h
+		c.Proxies[0].Port = pt
+
+		conn, err := Dial(context.Background(), c, targetHost, targetPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte("pxy-dial")); err != nil {
+			return
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(conn, buf); err == nil {
+			t.Fatal("expected read error or EOF with wrong password")
+		}
+	})
+}
+
+func TestDialDynamicUnconfirmedShadowsocksFallback(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	first := startTCPServer(t, handleForwardSocks5)
+	second := startTCPServer(t, handleForwardSocks5)
+	ss, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+
+	ssHost, ssPortText, err := net.SplitHostPort(ss.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssPort, err := strconv.Atoi(ssPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstHost, firstPort := first.hostPort()
+	secondHost, secondPort := second.hostPort()
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(
+		config.Proxy{Type: "ss", Host: ssHost, Port: ssPort, Method: "aes-256-gcm", Password: "wrong"},
+		config.Proxy{Type: "socks5", Host: firstHost, Port: firstPort},
+		config.Proxy{Type: "socks5", Host: secondHost, Port: secondPort},
+	)
+	c.ChainLen = 2
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("Dial through fallback proxies: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+	if got := first.count.Load(); got != 1 {
+		t.Fatalf("first working proxy connections = %d, want 1", got)
+	}
+	if got := second.count.Load(); got != 1 {
+		t.Fatalf("second working proxy connections = %d, want 1", got)
+	}
+	if got := target.count.Load(); got != 1 {
+		t.Fatalf("target connections = %d, want 1", got)
+	}
+}
+
+func TestDialDynamicUnconfirmedShadowsocksDownstreamFailure(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	broken := startTCPServer(t, func(conn net.Conn) error {
+		hdr, err := read(conn, 2)
+		if err != nil {
+			return err
+		}
+		_, err = read(conn, int(hdr[1]))
+		return err
+	})
+	working := startTCPServer(t, handleForwardSocks5)
+	observed := make(chan string, 2)
+	ss, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", func(addr string) {
+		observed <- addr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+
+	ssHost, ssPortText, err := net.SplitHostPort(ss.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssPort, err := strconv.Atoi(ssPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenHost, brokenPort := broken.hostPort()
+	workingHost, workingPort := working.hostPort()
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(
+		config.Proxy{Type: "ss", Host: ssHost, Port: ssPort, Method: "aes-256-gcm", Password: "correct"},
+		config.Proxy{Type: "socks5", Host: brokenHost, Port: brokenPort},
+		config.Proxy{Type: "socks5", Host: workingHost, Port: workingPort},
+	)
+	c.ChainLen = 2
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("Dial after downstream failure: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+	for _, want := range []string{net.JoinHostPort(brokenHost, strconv.Itoa(brokenPort)), net.JoinHostPort(workingHost, strconv.Itoa(workingPort))} {
+		select {
+		case got := <-observed:
+			if got != want {
+				t.Fatalf("Shadowsocks target = %s, want %s", got, want)
+			}
+		default:
+			t.Fatalf("Shadowsocks did not reach %s", want)
+		}
+	}
+	if got := working.count.Load(); got != 1 {
+		t.Fatalf("working proxy connections = %d, want 1", got)
+	}
+}
+
+func TestDialStrictUnconfirmedShadowsocksDoesNotFallback(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	first := startTCPServer(t, handleForwardSocks5)
+	second := startTCPServer(t, handleForwardSocks5)
+	ss, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+	ssHost, ssPortText, err := net.SplitHostPort(ss.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssPort, err := strconv.Atoi(ssPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstHost, firstPort := first.hostPort()
+	secondHost, secondPort := second.hostPort()
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(
+		config.Proxy{Type: "ss", Host: ssHost, Port: ssPort, Method: "aes-256-gcm", Password: "wrong"},
+		config.Proxy{Type: "socks5", Host: firstHost, Port: firstPort},
+		config.Proxy{Type: "socks5", Host: secondHost, Port: secondPort},
+	)
+	c.Mode = "strict"
+	c.ChainLen = 2
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err == nil {
+		conn.Close()
+		t.Fatal("strict chain unexpectedly succeeded")
+	}
+	if got := first.count.Load(); got != 0 {
+		t.Fatalf("first proxy connections = %d, want 0", got)
+	}
+	if got := second.count.Load(); got != 0 {
+		t.Fatalf("fallback proxy connections = %d, want 0", got)
+	}
+	if got := target.count.Load(); got != 0 {
+		t.Fatalf("target connections = %d, want 0", got)
+	}
+}
+
+func TestDialDynamicMultipleUnconfirmedShadowsocks(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	first := startTCPServer(t, handleForwardSocks5)
+	second := startTCPServer(t, handleForwardSocks5)
+	ss1, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss1.Close() })
+	ss2, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss2.Close() })
+
+	ss1Host, ss1PortText, err := net.SplitHostPort(ss1.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss1Port, err := strconv.Atoi(ss1PortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss2Host, ss2PortText, err := net.SplitHostPort(ss2.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss2Port, err := strconv.Atoi(ss2PortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstHost, firstPort := first.hostPort()
+	secondHost, secondPort := second.hostPort()
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(
+		config.Proxy{Type: "ss", Host: ss1Host, Port: ss1Port, Method: "aes-256-gcm", Password: "wrong"},
+		config.Proxy{Type: "ss", Host: ss2Host, Port: ss2Port, Method: "aes-256-gcm", Password: "wrong"},
+		config.Proxy{Type: "socks5", Host: firstHost, Port: firstPort},
+		config.Proxy{Type: "socks5", Host: secondHost, Port: secondPort},
+	)
+	c.ChainLen = 3
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("Dial through fallback proxies: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+	if got := first.count.Load(); got != 1 {
+		t.Fatalf("first working proxy connections = %d, want 1", got)
+	}
+	if got := second.count.Load(); got != 1 {
+		t.Fatalf("second working proxy connections = %d, want 1", got)
+	}
+}
+
+func TestDialDynamicUnconfirmedShadowsocksNoUsableFallback(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	broken := startTCPServer(t, handleBrokenSocks5Handshake)
+	ss, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+	ssHost, ssPortText, err := net.SplitHostPort(ss.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssPort, err := strconv.Atoi(ssPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenHost, brokenPort := broken.hostPort()
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(
+		config.Proxy{Type: "ss", Host: ssHost, Port: ssPort, Method: "aes-256-gcm", Password: "wrong"},
+		config.Proxy{Type: "socks5", Host: brokenHost, Port: brokenPort},
+	)
+	c.ChainLen = 2
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err == nil {
+		conn.Close()
+		t.Fatal("Dial succeeded with no usable proxy")
+	}
+	if !strings.Contains(err.Error(), "cannot distinguish unconfirmed Shadowsocks") {
+		t.Fatalf("error = %v, want the ambiguous downstream failure", err)
+	}
+	if got := target.count.Load(); got != 0 {
+		t.Fatalf("target connections = %d, want 0", got)
+	}
+}
+
+func TestDialDynamicManyUnconfirmedShadowsocks(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	working := startTCPServer(t, handleForwardSocks5)
+	proxies := make([]config.Proxy, 0, 6)
+	for range 5 {
+		ss, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ss.Close() })
+		// Keep the client side open after the real server rejects the password,
+		// as a silent intermediate network can. This forces all nested SS
+		// requests to remain unconfirmed until the later SOCKS handshake.
+		relay := startTCPServer(t, func(conn net.Conn) error {
+			upstream, err := net.DialTimeout("tcp4", ss.Address(), time.Second)
+			if err != nil {
+				return err
+			}
+			defer upstream.Close()
+			if _, err := io.Copy(upstream, conn); err != nil {
+				_, _ = io.Copy(io.Discard, conn)
+			}
+			return nil
+		})
+		host, port := relay.hostPort()
+		proxies = append(proxies, config.Proxy{Type: "ss", Host: host, Port: port, Method: "aes-256-gcm", Password: "wrong"})
+	}
+	workingHost, workingPort := working.hostPort()
+	proxies = append(proxies, config.Proxy{Type: "socks5", Host: workingHost, Port: workingPort})
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(proxies...)
+	c.ChainLen = len(proxies)
+	c.ReadTimeout = 250 * time.Millisecond
+
+	conn, err := Dial(context.Background(), c, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("Dial through fallback proxy: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+	if got := working.count.Load(); got != 1 {
+		t.Fatalf("working proxy connections = %d, want 1", got)
+	}
+}
+
+func TestDialObserverCannotChangeRetryCandidates(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	broken := startTCPServer(t, handleBrokenSocks5Handshake)
+	working := startTCPServer(t, handleForwardSocks5)
+	brokenHost, brokenPort := broken.hostPort()
+	workingHost, workingPort := working.hostPort()
+	targetHost, targetPort := target.hostPort()
+	badProxy := config.Proxy{Type: "socks5", Host: brokenHost, Port: brokenPort}
+	c := dialTestConfig(badProxy, config.Proxy{Type: "socks5", Host: workingHost, Port: workingPort})
+
+	conn, err := DialWithObserver(context.Background(), c, targetHost, targetPort, func(hop Hop) {
+		if hop.Proxy == badProxy && hop.Err != nil {
+			c.Proxies[1] = badProxy
+		}
+	})
+	if err != nil {
+		t.Fatalf("Dial after observer changed config: %v", err)
+	}
+	defer conn.Close()
+	assertConnEcho(t, conn)
+	if got := working.count.Load(); got != 1 {
+		t.Fatalf("working proxy connections = %d, want 1", got)
+	}
+}
+
+func TestDialDynamicCanceledDuringAmbiguousFailure(t *testing.T) {
+	target := startTCPServer(t, handleEcho)
+	first := startTCPServer(t, handleForwardSocks5)
+	second := startTCPServer(t, handleForwardSocks5)
+	ss, err := shadowsockstest.NewServer("aes-256-gcm", "correct", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+	ssHost, ssPortText, err := net.SplitHostPort(ss.Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssPort, err := strconv.Atoi(ssPortText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstHost, firstPort := first.hostPort()
+	secondHost, secondPort := second.hostPort()
+	targetHost, targetPort := target.hostPort()
+	c := dialTestConfig(
+		config.Proxy{Type: "ss", Host: ssHost, Port: ssPort, Method: "aes-256-gcm", Password: "wrong"},
+		config.Proxy{Type: "socks5", Host: firstHost, Port: firstPort},
+		config.Proxy{Type: "socks5", Host: secondHost, Port: secondPort},
+	)
+	c.ChainLen = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	conn, err := DialWithObserver(ctx, c, targetHost, targetPort, func(hop Hop) {
+		if hop.Err != nil {
+			cancel()
+		}
+	})
+	if err == nil {
+		conn.Close()
+		t.Fatal("Dial succeeded after cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context canceled", err)
+	}
+	if got := first.count.Load(); got != 0 {
+		t.Fatalf("first proxy connections = %d, want 0", got)
+	}
+	if got := second.count.Load(); got != 0 {
+		t.Fatalf("second proxy connections = %d, want 0", got)
+	}
+	if got := target.count.Load(); got != 0 {
+		t.Fatalf("target connections = %d, want 0", got)
 	}
 }

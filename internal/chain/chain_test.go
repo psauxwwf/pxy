@@ -286,7 +286,7 @@ func TestTunnelSOCKS5Negotiation(t *testing.T) {
 			if err := client.SetDeadline(time.Now().Add(time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			if err := Tunnel(client, tc.proxy, "127.0.0.1", 80, time.Second); err != nil {
+			if _, err := Tunnel(client, tc.proxy, "127.0.0.1", 80, time.Second); err != nil {
 				t.Fatal(err)
 			}
 			b, err := read(client, 3)
@@ -315,7 +315,7 @@ func TestHTTPDoesNotConsumePayload(t *testing.T) {
 		}
 		io.WriteString(server, "HTTP/1.1 200 OK\r\n\r\nPAYLOAD")
 	}()
-	if err := Tunnel(client, config.Proxy{Type: "http"}, "foo.invalid", 443, time.Second); err != nil {
+	if _, err := Tunnel(client, config.Proxy{Type: "http"}, "foo.invalid", 443, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	b, err := read(client, 7)
@@ -343,7 +343,7 @@ func TestMalformedReplies(t *testing.T) {
 				}
 				io.WriteString(server, reply)
 			}()
-			if err := Tunnel(client, config.Proxy{Type: "http"}, "foo.invalid", 80, time.Second); err == nil {
+			if _, err := Tunnel(client, config.Proxy{Type: "http"}, "foo.invalid", 80, time.Second); err == nil {
 				t.Fatal("accepted malformed reply")
 			}
 		})
@@ -354,7 +354,7 @@ func TestTimeout(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	if err := Tunnel(client, config.Proxy{Type: "socks5"}, "foo.invalid", 80, 10*time.Millisecond); err == nil {
+	if _, err := Tunnel(client, config.Proxy{Type: "socks5"}, "foo.invalid", 80, 10*time.Millisecond); err == nil {
 		t.Fatal("missing timeout")
 	}
 }
@@ -399,7 +399,7 @@ func TestMalformedSOCKS5(t *testing.T) {
 					server.Write(tc.reply)
 				}
 			}()
-			if err := Tunnel(client, config.Proxy{Type: "socks5"}, "127.0.0.1", 80, time.Second); err == nil {
+			if _, err := Tunnel(client, config.Proxy{Type: "socks5"}, "127.0.0.1", 80, time.Second); err == nil {
 				t.Fatal("accepted invalid SOCKS5 response")
 			}
 		})

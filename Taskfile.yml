@@ -32,7 +32,7 @@ vars:
   # Debian 14 (forky) has no debian:14 tag yet.
   DEBIAN14_IMAGE: debian:forky-slim
   LDFLAGS: "-extldflags '-static' -w -s -buildid="
-  GCFLAGS: "all=-dwarf=false -l"
+  GCFLAGS: "all=-dwarf=false"
 
 env:
   CGO_ENABLED: "0"

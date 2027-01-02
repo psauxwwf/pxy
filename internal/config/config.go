@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"pxy/internal/shadowsocks"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -34,6 +37,7 @@ type Proxy struct {
 	Port     int    `yaml:"port"`
 	User     string `yaml:"username,omitempty"`
 	Password string `yaml:"password,omitempty"`
+	Method   string `yaml:"method,omitempty"`
 }
 
 // Address returns the proxy endpoint as host:port.
@@ -103,7 +107,7 @@ func (p *Proxy) UnmarshalYAML(node *yaml.Node) error {
 				return fmt.Errorf("proxy key at line %d must be a string", key.Line)
 			}
 			switch key.Value {
-			case "type", "host", "port", "username", "password":
+			case "type", "host", "port", "username", "password", "method":
 			default:
 				return fmt.Errorf("unknown proxy field %q at line %d", key.Value, key.Line)
 			}
@@ -124,6 +128,9 @@ func (p *Proxy) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func parseProxyURL(text string) (Proxy, error) {
+	if strings.HasPrefix(strings.ToLower(text), "ss://") {
+		return parseSSURL(text)
+	}
 	u, err := url.Parse(text)
 	if err != nil {
 		return Proxy{}, fmt.Errorf("invalid proxy URL: %w", err)
@@ -149,6 +156,107 @@ func parseProxyURL(text string) (Proxy, error) {
 		}
 	}
 	return proxy, nil
+}
+
+// parseSSURL parses SIP002 ss:// URLs, both the base64url and plain
+// percent-encoded userinfo forms, and the legacy whole-URL base64 form.
+func parseSSURL(text string) (Proxy, error) {
+	if len(text) < len("ss://") || !strings.EqualFold(text[:len("ss://")], "ss://") {
+		return Proxy{}, fmt.Errorf("invalid Shadowsocks URL")
+	}
+	rest := text[len("ss://"):]
+	if label, _, found := strings.Cut(rest, "#"); found {
+		rest = label
+	}
+	legacy := !strings.Contains(rest, "@")
+	if legacy {
+		decoded, err := decodeBase64(rest)
+		if err != nil {
+			return Proxy{}, fmt.Errorf("invalid legacy Shadowsocks URL: %w", err)
+		}
+		rest = string(decoded)
+	}
+	var userinfo, after string
+	if legacy {
+		i := strings.LastIndexByte(rest, '@')
+		if i < 0 {
+			return Proxy{}, fmt.Errorf("Shadowsocks URL requires userinfo@host:port")
+		}
+		userinfo, after = rest[:i], rest[i+1:]
+	} else {
+		userinfo, after, _ = strings.Cut(rest, "@")
+	}
+	if i := strings.IndexAny(after, "/?"); i >= 0 {
+		if strings.Contains(after[i:], "?") {
+			return Proxy{}, fmt.Errorf("Shadowsocks URL must not contain a query; plugins are not supported")
+		}
+		after = after[:i]
+	}
+	u, err := url.Parse("ss://x@" + after)
+	if err != nil {
+		return Proxy{}, fmt.Errorf("invalid Shadowsocks URL: %w", err)
+	}
+	if u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery {
+		return Proxy{}, fmt.Errorf("invalid Shadowsocks URL")
+	}
+	if u.Port() == "" {
+		return Proxy{}, fmt.Errorf("Shadowsocks URL requires an explicit port")
+	}
+	p, err := port(u.Port())
+	if err != nil {
+		return Proxy{}, fmt.Errorf("Shadowsocks URL: %w", err)
+	}
+	var method, password string
+	if legacy {
+		var ok bool
+		method, password, ok = strings.Cut(userinfo, ":")
+		if !ok {
+			return Proxy{}, fmt.Errorf("Shadowsocks userinfo must be method:password")
+		}
+	} else {
+		method, password, err = parseSSUserInfo(userinfo)
+		if err != nil {
+			return Proxy{}, err
+		}
+	}
+	return Proxy{Type: "ss", Host: u.Hostname(), Port: p, Method: method, Password: password}, nil
+}
+
+// parseSSUserInfo splits SIP002 userinfo into method and password. The
+// plain form is recognized by a colon or percent-encoding; anything else
+// is base64 userinfo, which some encoders pad or emit with the standard alphabet.
+func parseSSUserInfo(userinfo string) (method, password string, err error) {
+	if strings.ContainsAny(userinfo, ":%") {
+		unescaped, err := url.PathUnescape(userinfo)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid Shadowsocks userinfo: %w", err)
+		}
+		m, p, ok := strings.Cut(unescaped, ":")
+		if !ok {
+			return "", "", fmt.Errorf("Shadowsocks userinfo must be method:password")
+		}
+		return m, p, nil
+	}
+	decoded, err := decodeBase64(userinfo)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid Shadowsocks userinfo: %w", err)
+	}
+	m, p, ok := strings.Cut(string(decoded), ":")
+	if !ok {
+		return "", "", fmt.Errorf("Shadowsocks userinfo must be method:password")
+	}
+	return m, p, nil
+}
+
+// decodeBase64 decodes unpadded or padded base64url, falling back to the
+// standard alphabet as produced by some encoders.
+func decodeBase64(s string) ([]byte, error) {
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64")
 }
 
 // LocalNet is a direct-connection rule. Port zero matches every port.
@@ -306,8 +414,10 @@ var defaultConfig = fileConfig{
 // Defaults returns the normalized fallback configuration used when fields are
 // omitted from a YAML document.
 func Defaults() Config {
-	return Config{Mode: "dynamic", ChainLen: 1, RemoteSubnet: defaultRemoteSubnet,
-		ReadTimeout: 4 * time.Second, ConnectTimeout: 10 * time.Second}
+	return Config{
+		Mode: "dynamic", ChainLen: 1, RemoteSubnet: defaultRemoteSubnet,
+		ReadTimeout: 4 * time.Second, ConnectTimeout: 10 * time.Second,
+	}
 }
 
 func port(s string) (int, error) {
@@ -397,15 +507,33 @@ func Parse(r io.Reader) (Config, error) {
 	}
 	for i, p := range doc.Proxies {
 		switch p.Type {
-		case "http", "socks4", "socks5", "raw":
+		case "http", "socks4", "socks5", "raw", "ss":
 		default:
-			return c, fmt.Errorf("proxies[%d].type must be http, socks4, socks5 or raw", i)
+			return c, fmt.Errorf("proxies[%d].type must be http, socks4, socks5, raw or ss", i)
 		}
 		if !validProxyHost(p.Host) {
 			return c, fmt.Errorf("proxies[%d].host must be an IPv4 address or hostname", i)
 		}
 		if p.Port < 1 || p.Port > 65535 {
 			return c, fmt.Errorf("proxies[%d].port must be between 1 and 65535", i)
+		}
+		if p.Type == "ss" {
+			if p.User != "" {
+				return c, fmt.Errorf("proxies[%d].username is not supported by ss", i)
+			}
+			if p.Method == "" {
+				return c, fmt.Errorf("proxies[%d].method is required for ss", i)
+			}
+			if p.Password == "" {
+				return c, fmt.Errorf("proxies[%d].password is required by ss", i)
+			}
+			if err := shadowsocks.Validate(p.Method, p.Password); err != nil {
+				return c, fmt.Errorf("proxies[%d]: %w", i, err)
+			}
+			continue
+		}
+		if p.Method != "" {
+			return c, fmt.Errorf("proxies[%d].method requires type ss", i)
 		}
 		if len(p.User) > 255 || len(p.Password) > 255 || strings.ContainsRune(p.User+p.Password, 0) {
 			return c, fmt.Errorf("proxies[%d] credentials must not contain NUL or exceed 255 bytes each", i)

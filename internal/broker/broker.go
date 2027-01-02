@@ -56,6 +56,7 @@ type Server struct {
 	// lookupIP optionally replaces the system resolver for this server.
 	lookupIP func(context.Context, string, string) ([]net.IP, error)
 	lifetime *lifetimeRegistry
+	relays   sync.WaitGroup
 }
 
 // New creates a broker server for c. logger receives request diagnostics;
@@ -64,10 +65,12 @@ func New(c config.Config, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{config: c, logger: logger, printOut: os.Stderr,
+	s := &Server{
+		config: c, logger: logger, printOut: os.Stderr,
 		names: make(map[string][4]byte), ips: make(map[[4]byte]string),
 		local: make(map[[4]byte]bool), hosts: make(map[string][4]byte),
-		lifetime: newLifetimeRegistry()}
+		lifetime: newLifetimeRegistry(),
+	}
 	if f, err := os.Open("/etc/hosts"); err == nil {
 		defer f.Close()
 		s.loadHosts(f)
@@ -175,10 +178,14 @@ func (s *Server) destination(ip [4]byte, port int) (host string, newPort int, di
 	return host, port, s.config.LocalIP(net.ParseIP(host), port), nil
 }
 
-func (s *Server) log(err error) {
+func (s *Server) logMessage(message string, err error) {
 	if err != nil && !s.config.Quiet {
-		s.logger.Warn("[pxy] request failed", "error", err)
+		s.logger.Warn(message, "error", err)
 	}
+}
+
+func (s *Server) log(err error) {
+	s.logMessage("[pxy] request failed", err)
 }
 
 // printProxyResult prints one proxy hop and whether connecting through it
@@ -221,9 +228,10 @@ func (s *Server) ServeWithLifetime(ctx context.Context, listener *net.UnixListen
 
 func (s *Server) serve(ctx context.Context, listener *net.UnixListener, launcherGone <-chan struct{}, grace time.Duration) error {
 	var wg sync.WaitGroup
-	// Defers run in reverse: wait for handlers, then stop lifetime tracking.
+	// Defers run in reverse: cancel requests, wait for handlers and relays,
+	// then stop lifetime tracking.
 	defer s.lifetime.close()
-	defer wg.Wait()
+	defer waitForHandlersAndRelays(&wg, &s.relays)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if launcherGone != nil {
@@ -246,6 +254,13 @@ func (s *Server) serve(ctx context.Context, listener *net.UnixListener, launcher
 			s.handle(ctx, conn)
 		})
 	}
+}
+
+// Handlers can start relays, so the relay group must not be waited on until
+// all handlers have returned.
+func waitForHandlersAndRelays(handlers, relays interface{ Wait() }) {
+	handlers.Wait()
+	relays.Wait()
 }
 
 func (s *Server) watchLifetime(ctx context.Context, cancel context.CancelFunc, launcherGone <-chan struct{}, grace time.Duration) {
@@ -395,10 +410,7 @@ func (s *Server) handle(parent context.Context, conn controlConn) {
 		var target net.Conn
 		target, err = chain.DialWithObserver(ctx, s.config, host, port, s.logDialHop)
 		if err == nil {
-			// File duplicates the connected socket. Closing both broker copies
-			// after sendmsg leaves the caller as the sole socket owner.
-			file, err = target.(*net.TCPConn).File()
-			target.Close()
+			file, err = s.handoff(parent, target)
 			if err == nil {
 				reply[3] = OK
 			}

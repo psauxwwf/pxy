@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"pxy/internal/config"
+	"pxy/internal/shadowsocks/shadowsockstest"
 )
 
 var launcher, client, directClient, shim, root string
@@ -47,10 +48,14 @@ func TestMain(m *testing.M) {
 	commands := [][]string{
 		{"go", "build", "-o", launcher, "./cmd/pxy"},
 		{"go", "build", "-o", directClient, "./tests/integration/testdata/direct.go"},
-		append([]string{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-pthread",
-			"src/libpxy.c", "-o", shim}, flags...),
-		{"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
-			"tests/integration/testdata/client.c", "-o", client},
+		append([]string{
+			"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-pthread",
+			"src/libpxy.c", "-o", shim,
+		}, flags...),
+		{
+			"cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+			"tests/integration/testdata/client.c", "-o", client,
+		},
 	}
 	for _, args := range commands {
 		cmd := exec.Command(args[0], args[1:]...)
@@ -409,6 +414,32 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 			if reject {
 				return
 			}
+		case "ss":
+			ssSrv, err := shadowsockstest.NewServer(user, password, backend, func(target string) {
+				p.mu.Lock()
+				p.targets = append(p.targets, target)
+				p.mu.Unlock()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ssSrv.Close() })
+			ssAddr := ssSrv.Address()
+			c2, err := net.Dial("tcp4", ssAddr)
+			if err != nil {
+				return
+			}
+			defer c2.Close()
+			done := make(chan struct{})
+			go func() {
+				io.Copy(io.MultiWriter(c2, tunnelRecorder{p}), r)
+				c2.(*net.TCPConn).CloseWrite()
+				close(done)
+			}()
+			io.Copy(c, c2)
+			c.(*net.TCPConn).CloseWrite()
+			<-done
+			return
 		}
 		p.mu.Lock()
 		p.targets = append(p.targets, target)
@@ -438,17 +469,23 @@ func mockProxy(t *testing.T, kind, backend, user, password string, reject bool) 
 func proxyLine(kind string, p *proxy, credentials string) string {
 	host, port, _ := net.SplitHostPort(p.address)
 	entry := fmt.Sprintf("  - type: %s\n    host: %s\n    port: %s\n", kind, host, port)
-	if fields := strings.Fields(credentials); len(fields) == 2 {
+	if kind == "ss" {
+		fields := strings.Fields(credentials)
+		if len(fields) == 2 {
+			entry += fmt.Sprintf("    method: %s\n    password: %s\n", strconv.Quote(fields[0]), strconv.Quote(fields[1]))
+		}
+	} else if fields := strings.Fields(credentials); len(fields) == 2 {
 		entry += fmt.Sprintf("    username: %s\n    password: %s\n", strconv.Quote(fields[0]), strconv.Quote(fields[1]))
 	}
 	return entry
 }
 
 func runClient(t *testing.T, conf, mode, host, port string, quiet bool,
-	extraEnv ...string) ([]byte, error) {
+	extraEnv ...string,
+) ([]byte, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "pxy.yaml")
-	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -490,12 +527,14 @@ func invokeLoud(t *testing.T, conf, mode, host, port string, extraEnv ...string)
 }
 
 func TestProtocols(t *testing.T) {
-	for _, kind := range []string{"socks4", "socks5", "http", "raw"} {
+	for _, kind := range []string{"socks4", "socks5", "http", "raw", "ss"} {
 		t.Run(kind, func(t *testing.T) {
 			backend := echo(t)
 			user, pass, creds := "user", "pass", "user pass"
 			if kind == "raw" {
 				user, pass, creds = "", "", ""
+			} else if kind == "ss" {
+				user, pass, creds = "aes-256-gcm", "pass", "aes-256-gcm pass"
 			}
 			p := mockProxy(t, kind, backend, user, pass, false)
 			conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" + proxyLine(kind, p, creds)
@@ -528,6 +567,36 @@ func TestProtocols(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestShadowsocksMixedChain(t *testing.T) {
+	backend := echo(t)
+	p1 := mockProxy(t, "socks5", backend, "", "", false)
+	// ss mock uses empty backend so shadowsockstest forwards to destination from metadata (p2.address)
+	ssSrv := mockProxy(t, "ss", "", "aes-256-gcm", "pass", false)
+	p2 := mockProxy(t, "http", backend, "user", "pass", false)
+	conf := "chain: {mode: strict, length: 3}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("socks5", p1, "") +
+		proxyLine("ss", ssSrv, "aes-256-gcm pass") +
+		proxyLine("http", p2, "user pass")
+	out, err := invoke(t, conf, "connect", "mixed.invalid", "80")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !p1.seen(ssSrv.address) || !ssSrv.seen(p2.address) || !p2.seen("mixed.invalid:80") {
+		t.Fatal("mixed chain hops were not visited")
+	}
+}
+
+func TestShadowsocksWrongPassword(t *testing.T) {
+	backend := echo(t)
+	ssSrv := mockProxy(t, "ss", backend, "aes-256-gcm", "pass", false)
+	conf := "chain: {mode: strict}\ndns: {proxy: true}\nproxies:\n" +
+		proxyLine("ss", ssSrv, "aes-256-gcm wrong")
+	_, err := invoke(t, conf, "connect", "badpass.invalid", "80")
+	if err == nil {
+		t.Fatal("expected failure with wrong password")
 	}
 }
 
@@ -667,7 +736,7 @@ func TestBrokerLifetimeDetachedCloseFds(t *testing.T) {
 	p := mockProxy(t, "socks5", backend, "", "", false)
 	conf := "dns: {proxy: true}\nproxies:\n" + proxyLine("socks5", p, "")
 	path := filepath.Join(t.TempDir(), "pxy.yaml")
-	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	resultPath := filepath.Join(t.TempDir(), "result")
@@ -874,7 +943,7 @@ func TestProxyResolv(t *testing.T) {
 	})
 	p := mockProxy(t, "socks5", dns, "", "", false)
 	conf := filepath.Join(t.TempDir(), "pxy.yaml")
-	if err := os.WriteFile(conf, []byte("proxies:\n"+proxyLine("socks5", p, "")), 0600); err != nil {
+	if err := os.WriteFile(conf, []byte("proxies:\n"+proxyLine("socks5", p, "")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, flag := range []string{"--resolve", "-r"} {
@@ -896,7 +965,7 @@ func TestProxyResolv(t *testing.T) {
 
 func TestExitStatusAndArguments(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "pxy.yaml")
-	if err := os.WriteFile(conf, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0600); err != nil {
+	if err := os.WriteFile(conf, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -909,8 +978,10 @@ func TestExitStatusAndArguments(t *testing.T) {
 		{[]string{"-unknown"}, 1},
 		{[]string{"-f", "/nonexistent/pxy.yaml", "true"}, 1},
 		{[]string{"-q", "-f", conf, "sh", "-c", "exit 42"}, 42},
-		{[]string{"-q", "-f", conf, "sh", "-c",
-			`test "$PXY_CONF_FILE" = "$1" && test "$PXY_QUIET_MODE" = 1`, "sh", conf}, 0},
+		{[]string{
+			"-q", "-f", conf, "sh", "-c",
+			`test "$PXY_CONF_FILE" = "$1" && test "$PXY_QUIET_MODE" = 1`, "sh", conf,
+		}, 0},
 		{[]string{"-q", "-f", conf, "sh", "-c", "kill -TERM $$"}, -1},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -943,7 +1014,7 @@ func TestStandaloneWriteConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(standalone, executable, 0755); err != nil {
+	if err := os.WriteFile(standalone, executable, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "generated.yaml")
@@ -974,7 +1045,7 @@ func TestStandaloneWriteConfig(t *testing.T) {
 	}
 	// A second invocation must not truncate a user's modified configuration.
 	sentinel := []byte("# preserve user configuration\n")
-	if err := os.WriteFile(path, sentinel, 0600); err != nil {
+	if err := os.WriteFile(path, sentinel, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cmd = exec.CommandContext(ctx, standalone, "-w", path)
@@ -1014,7 +1085,7 @@ func TestGeneratedConfigAutomaticallyDiscovered(t *testing.T) {
 func TestNoCompatibilityPreflight(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pxy.yaml")
-	if err := os.WriteFile(path, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("proxies:\n  - {type: socks5, host: 127.0.0.1, port: 1}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Static Go is allowed to launch again; this does not make its network
@@ -1035,7 +1106,7 @@ func diagnosticLog(t *testing.T, stderr string) string {
 			}
 			t.Cleanup(func() { os.Remove(path) })
 			info, err := os.Stat(path)
-			if err != nil || info.Mode().Perm()&0077 != 0 {
+			if err != nil || info.Mode().Perm()&0o077 != 0 {
 				t.Fatalf("log must be private: %v %v", info, err)
 			}
 			data, err := os.ReadFile(path)
@@ -1059,7 +1130,7 @@ func TestDebugTracing(t *testing.T) {
 			p := mockProxy(t, "socks5", backend, "secret-user", "secret-password", false)
 			path := filepath.Join(t.TempDir(), "pxy.yaml")
 			if err := os.WriteFile(path, []byte("dns: {proxy: true}\nproxies:\n"+
-				proxyLine("socks5", p, "secret-user secret-password")), 0600); err != nil {
+				proxyLine("socks5", p, "secret-user secret-password")), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -12,9 +12,11 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"pxy/internal/config"
+	"pxy/internal/shadowsocks"
 )
 
 func writeAll(w io.Writer, b []byte) error {
@@ -153,16 +155,16 @@ func isTargetFailure(err error) bool {
 }
 
 // Tunnel performs exactly one handshake without reading any payload bytes.
-func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.Duration) error {
+func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.Duration) (net.Conn, error) {
 	if len(host) == 0 || len(host) > 255 || strings.ContainsAny(host, "\x00\r\n") {
-		return targetFailure(fmt.Errorf("invalid destination hostname"))
+		return nil, targetFailure(fmt.Errorf("invalid destination hostname"))
 	}
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return err
+		return nil, err
 	}
 	switch p.Type {
 	case "raw":
-		return nil
+		return conn, nil
 	case "http":
 		address := net.JoinHostPort(host, strconv.Itoa(port))
 		request := "CONNECT " + address + " HTTP/1.0\r\nHost: " + address + "\r\n"
@@ -171,32 +173,30 @@ func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.D
 				base64.StdEncoding.EncodeToString([]byte(p.User+":"+p.Password)) + "\r\n"
 		}
 		if err := writeAll(conn, []byte(request+"\r\n")); err != nil {
-			return err
+			return nil, err
 		}
 		var header []byte
 		for len(header) < 8192 {
 			b, err := read(conn, 1)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			header = append(header, b[0])
 			if strings.HasSuffix(string(header), "\r\n\r\n") {
 				status := strings.Fields(strings.SplitN(string(header), "\r\n", 2)[0])
 				if len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/1.") {
-					return fmt.Errorf("HTTP CONNECT denied")
+					return nil, fmt.Errorf("HTTP CONNECT denied")
 				}
 				if status[1] != "200" {
-					// 407 is an authentication failure of this proxy; other
-					// non-200 statuses are failures to reach the target.
 					if status[1] == "407" {
-						return fmt.Errorf("HTTP CONNECT denied")
+						return nil, fmt.Errorf("HTTP CONNECT denied")
 					}
-					return targetFailure(fmt.Errorf("HTTP CONNECT denied"))
+					return nil, targetFailure(fmt.Errorf("HTTP CONNECT denied"))
 				}
-				return nil
+				return conn, nil
 			}
 		}
-		return fmt.Errorf("HTTP CONNECT headers exceed 8192 bytes")
+		return nil, fmt.Errorf("HTTP CONNECT headers exceed 8192 bytes")
 	case "socks4":
 		req := []byte{4, 1, byte(port >> 8), byte(port)}
 		ip := net.ParseIP(host).To4()
@@ -210,41 +210,58 @@ func Tunnel(conn net.Conn, p config.Proxy, host string, port int, timeout time.D
 			req = append(append(req, host...), 0)
 		}
 		if err := writeAll(conn, req); err != nil {
-			return err
+			return nil, err
 		}
 		reply, err := read(conn, 8)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if reply[0] != 0 {
-			return fmt.Errorf("SOCKS4 CONNECT denied")
+			return nil, fmt.Errorf("SOCKS4 CONNECT denied")
 		}
 		if reply[1] != 90 {
-			return targetFailure(fmt.Errorf("SOCKS4 CONNECT denied"))
+			return nil, targetFailure(fmt.Errorf("SOCKS4 CONNECT denied"))
 		}
-		return nil
+		return conn, nil
 	case "socks5":
 		if err := socks5Negotiate(conn, p); err != nil {
-			return err
+			return nil, err
 		}
 		if err := writeAll(conn, socks5Address(host, port)); err != nil {
-			return err
+			return nil, err
 		}
 		reply, err := read(conn, 4)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if reply[0] != 5 || reply[2] != 0 {
-			return fmt.Errorf("SOCKS5 CONNECT denied")
+			return nil, fmt.Errorf("SOCKS5 CONNECT denied")
 		}
 		if reply[1] != 0 {
-			return targetFailure(fmt.Errorf("SOCKS5 CONNECT denied"))
+			return nil, targetFailure(fmt.Errorf("SOCKS5 CONNECT denied"))
 		}
 		_, _, err = readSOCKS5Address(conn, reply[3])
-		return err
+		return conn, err
+	case "ss":
+		return shadowsocks.Wrap(conn, p.Method, p.Password, host, port)
 	default:
-		return fmt.Errorf("unknown proxy type %q", p.Type)
+		return nil, fmt.Errorf("unknown proxy type %q", p.Type)
 	}
+}
+
+// confirmedConn records whether an SS stream has yielded authenticated data.
+// A successful SS write alone does not confirm that the peer accepted it.
+type confirmedConn struct {
+	net.Conn
+	received atomic.Bool
+}
+
+func (c *confirmedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.received.Store(true)
+	}
+	return n, err
 }
 
 // Hop describes one proxy-chain hop for diagnostics. Err is nil when the hop
@@ -260,30 +277,59 @@ func Dial(ctx context.Context, c config.Config, host string, port int) (net.Conn
 }
 
 // DialWithObserver is Dial with an optional callback invoked as each proxy hop
-// is established, reporting that proxy and whether the hop succeeded. ChainLen
-// limits every attempt to that many hops: strict uses the first ChainLen
-// proxies in order, dynamic uses up to ChainLen available proxies and
+// is established, reporting that proxy and whether the hop succeeded. An SS
+// hop has no handshake response, so its reported success is provisional.
+// ChainLen limits every attempt to that many hops: strict uses the first
+// ChainLen proxies in order, dynamic uses up to ChainLen available proxies and
 // replenishes from the remaining list after dropping a failed hop, and random
 // picks ChainLen distinct proxies. A zero ChainLen means all configured proxies.
+// An SS hop with no subsequent response cannot be verified before application
+// data is sent. Ambiguous dynamic failures may require trying multiple subsets.
 // Each attempt gets a new socket, so a failed tunnel cannot contaminate retries.
 func DialWithObserver(ctx context.Context, c config.Config, host string, port int, observe func(Hop)) (net.Conn, error) {
 	chainLen := c.ChainLen
 	if chainLen == 0 {
 		chainLen = len(c.Proxies)
 	}
-	candidates := append([]config.Proxy(nil), c.Proxies...)
+	proxies := append([]config.Proxy(nil), c.Proxies...)
+	candidates := make([]int, len(proxies))
+	for i := range candidates {
+		candidates[i] = i
+	}
+	// An unanswered SS request and a silent downstream failure are
+	// indistinguishable. Try both exclusions without losing other candidates.
+	// Each candidate subset is tried at most once. Prefer larger subsets so an
+	// ambiguous failure cannot discard working hops before alternatives run.
+	var alternatives [][]int
+	var seen map[string]bool
+	var suspected []bool
 	var lastErr error
+	var ambiguity error
 loop:
-	for len(candidates) > 0 {
+	for {
+		if seen != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if len(candidates) == 0 {
+			if len(alternatives) == 0 {
+				break
+			}
+			candidates = alternatives[0]
+			alternatives[0] = nil
+			alternatives = alternatives[1:]
+		}
 		var path []config.Proxy
 		var pathIdx []int
 		switch c.Mode {
 		case "strict", "dynamic":
 			n := min(chainLen, len(candidates))
-			path = candidates[:n]
+			path = make([]config.Proxy, n)
 			pathIdx = make([]int, n)
 			for i := range pathIdx {
 				pathIdx[i] = i
+				path[i] = proxies[candidates[i]]
 			}
 		case "random":
 			if len(candidates) < chainLen {
@@ -294,18 +340,74 @@ loop:
 			pathIdx = make([]int, chainLen)
 			for i := range path {
 				pathIdx[i] = order[i]
-				path[i] = candidates[order[i]]
+				path[i] = proxies[candidates[order[i]]]
 			}
 		default:
 			return nil, fmt.Errorf("unknown chain mode %q", c.Mode)
 		}
-		conn, failed, err := attempt(ctx, c, path, host, port, observe)
+		conn, failed, unconfirmed, err := attempt(ctx, c, path, host, port, observe)
 		if err == nil {
+			// Do not return an SS-only remnant that previously failed without
+			// confirmation; doing so would disguise that failure as success.
+			if c.Mode == "dynamic" && suspected != nil {
+				for _, i := range unconfirmed {
+					if suspected[candidates[pathIdx[i]]] {
+						conn.Close()
+						lastErr = fmt.Errorf("Shadowsocks hop %s remains unconfirmed after downstream failure: %w", path[i].Address(), lastErr)
+						candidates = nil
+						continue loop
+					}
+				}
+			}
 			return conn, nil
 		}
 		lastErr = err
-		if c.Mode == "strict" || failed < 0 || ctx.Err() != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if c.Mode == "strict" || failed < 0 {
+			return nil, lastErr
+		}
+		if c.Mode == "dynamic" {
+			for _, hop := range unconfirmed {
+				if hop >= failed {
+					continue
+				}
+				if seen == nil {
+					seen = map[string]bool{fmt.Sprint(candidates): true}
+					suspected = make([]bool, len(proxies))
+				}
+				if ambiguity == nil {
+					ambiguity = fmt.Errorf("cannot distinguish unconfirmed Shadowsocks hop %s from downstream failure: %w", path[hop].Address(), err)
+				}
+				suspected[candidates[pathIdx[hop]]] = true
+			}
+			if seen != nil {
+				if path[failed].Type == "ss" {
+					suspected[candidates[pathIdx[failed]]] = true
+				}
+				enqueue := func(idx int) {
+					if len(candidates) == 1 {
+						return
+					}
+					alternative := make([]int, 0, len(candidates)-1)
+					alternative = append(alternative, candidates[:idx]...)
+					alternative = append(alternative, candidates[idx+1:]...)
+					key := fmt.Sprint(alternative)
+					if !seen[key] {
+						seen[key] = true
+						alternatives = append(alternatives, alternative)
+					}
+				}
+				enqueue(pathIdx[failed])
+				for _, hop := range unconfirmed {
+					if hop < failed {
+						enqueue(pathIdx[hop])
+					}
+				}
+				candidates = nil
+				continue
+			}
 		}
 		i := pathIdx[failed]
 		candidates = append(candidates[:i], candidates[i+1:]...)
@@ -313,42 +415,58 @@ loop:
 	if lastErr == nil {
 		lastErr = errors.New("not enough proxies")
 	}
+	if ambiguity != nil {
+		lastErr = errors.Join(lastErr, ambiguity)
+	}
 	return nil, fmt.Errorf("chain unavailable: %w", lastErr)
 }
 
-func attempt(ctx context.Context, c config.Config, path []config.Proxy, host string, port int, observe func(Hop)) (net.Conn, int, error) {
+func attempt(ctx context.Context, c config.Config, path []config.Proxy, host string, port int, observe func(Hop)) (net.Conn, int, []int, error) {
 	if len(path) == 0 {
-		return nil, -1, errors.New("empty proxy chain")
+		return nil, -1, nil, errors.New("empty proxy chain")
 	}
 	dialer := net.Dialer{Timeout: c.ConnectTimeout, KeepAlive: -1}
-	conn, err := dialer.DialContext(ctx, "tcp4", path[0].Address())
+	base, err := dialer.DialContext(ctx, "tcp4", path[0].Address())
 	if err != nil {
 		if observe != nil {
 			observe(Hop{Proxy: path[0], Err: err})
 		}
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	stop := context.AfterFunc(ctx, func() { base.Close() })
 	handedOff := false
+	conn := base
 	defer func() {
 		if !handedOff {
 			stop()
 			conn.Close()
 		}
 	}()
+	type trackedHop struct {
+		index int
+		conn  *confirmedConn
+	}
+	var tracked []trackedHop
+	unconfirmed := func() []int {
+		var hops []int
+		for _, hop := range tracked {
+			if !hop.conn.received.Load() {
+				hops = append(hops, hop.index)
+			}
+		}
+		return hops
+	}
 	for i, p := range path {
 		nextHost, nextPort := host, port
 		last := i+1 == len(path)
 		if !last {
 			nextHost, nextPort = path[i+1].Host, path[i+1].Port
 		}
-		if err := Tunnel(conn, p, nextHost, nextPort, c.ReadTimeout); err != nil {
+		next, err := Tunnel(conn, p, nextHost, nextPort, c.ReadTimeout)
+		if err != nil {
 			if observe != nil {
 				observe(Hop{Proxy: p, Err: err})
 			}
-			// A target failure is attributable to the next hop, or to the
-			// final destination for the last hop. Any other failure belongs to
-			// the current proxy's own handshake or connection.
 			failed := i
 			if isTargetFailure(err) {
 				if last {
@@ -357,19 +475,25 @@ func attempt(ctx context.Context, c config.Config, path []config.Proxy, host str
 					failed = i + 1
 				}
 			}
-			return nil, failed, fmt.Errorf("%s: %w", p.Address(), err)
+			return nil, failed, unconfirmed(), fmt.Errorf("%s: %w", p.Address(), err)
 		}
 		if observe != nil {
 			observe(Hop{Proxy: p})
 		}
+		conn = next
+		if c.Mode == "dynamic" && p.Type == "ss" {
+			tracker := &confirmedConn{Conn: conn}
+			tracked = append(tracked, trackedHop{index: i, conn: tracker})
+			conn = tracker
+		}
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, -1, err
+		return nil, -1, unconfirmed(), err
 	}
 	stop()
 	if err := ctx.Err(); err != nil {
-		return nil, -1, err
+		return nil, -1, unconfirmed(), err
 	}
 	handedOff = true
-	return conn, -1, nil
+	return conn, -1, unconfirmed(), nil
 }

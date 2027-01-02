@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/netip"
@@ -83,6 +85,10 @@ proxies:
     port: 1082
   - socks5://user:pass@proxy.example.com:1080
   - {type: http, host: proxy2.example.com, port: 8080}
+  - ss://YWVzLTI1Ni1nY206cGFzcw@192.0.2.70:8388
+  - ss://YWVzLTI1Ni1nY206cGFzcw==@192.0.2.73:8388/
+  - ss://2022-blake3-aes-128-gcm:5mOQSa20Kt6ay2LXruBoHQ%3D%3D@192.0.2.71:443/#name
+  - ss://YWVzLTI1Ni1nY206cGFzc0AxOTIuMC4yLjcyOjgzODg=
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +102,10 @@ proxies:
 		{Type: "socks5", Host: "192.0.2.60", Port: 1082},
 		{Type: "socks5", Host: "proxy.example.com", Port: 1080, User: "user", Password: "pass"},
 		{Type: "http", Host: "proxy2.example.com", Port: 8080},
+		{Type: "ss", Host: "192.0.2.70", Port: 8388, Method: "aes-256-gcm", Password: "pass"},
+		{Type: "ss", Host: "192.0.2.73", Port: 8388, Method: "aes-256-gcm", Password: "pass"},
+		{Type: "ss", Host: "192.0.2.71", Port: 443, Method: "2022-blake3-aes-128-gcm", Password: "5mOQSa20Kt6ay2LXruBoHQ=="},
+		{Type: "ss", Host: "192.0.2.72", Port: 8388, Method: "aes-256-gcm", Password: "pass"},
 	}
 	if len(c.Proxies) != len(want) {
 		t.Fatalf("got %d proxies, want %d: %+v", len(c.Proxies), len(want), c.Proxies)
@@ -104,6 +114,36 @@ proxies:
 		if c.Proxies[i] != want[i] {
 			t.Fatalf("proxies[%d] = %+v, want %+v", i, c.Proxies[i], want[i])
 		}
+	}
+}
+
+func TestShadowsocksURLCredentials(t *testing.T) {
+	legacy := func(password string) string {
+		return base64.StdEncoding.EncodeToString([]byte("aes-256-gcm:" + password + "@192.0.2.10:8388"))
+	}
+	tests := []struct {
+		name, url, password string
+	}{
+		{"legacy ordinary", "ss://" + legacy("secret"), "secret"},
+		{"legacy at signs", "ss://" + legacy("one@two@three"), "one@two@three"},
+		{"legacy literal escape", "ss://" + legacy("a%20b"), "a%20b"},
+		{"legacy invalid escape", "ss://" + legacy("a%2Zb%"), "a%2Zb%"},
+		{"legacy combined", "ss://" + legacy("one@two%20%ZZ"), "one@two%20%ZZ"},
+		{"uppercase legacy", "SS://" + legacy("secret"), "secret"},
+		{"uppercase SIP002", "SS://aes-256-gcm:one%40two%20three@192.0.2.10:8388", "one@two three"},
+		{"SIP002 encoded userinfo", "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:secret")) + "@192.0.2.10:8388", "secret"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Parse(strings.NewReader("proxies:\n  - " + tt.url + "\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := Proxy{Type: "ss", Host: "192.0.2.10", Port: 8388, Method: "aes-256-gcm", Password: tt.password}
+			if len(c.Proxies) != 1 || c.Proxies[0] != want {
+				t.Fatalf("proxies = %+v, want [%+v]", c.Proxies, want)
+			}
+		})
 	}
 }
 
@@ -125,6 +165,18 @@ func TestInvalidProxyURLs(t *testing.T) {
 		`"socks5://user:pass@192.0.2.10%3A1080"`,
 		`"socks5://user:pa%00ss@192.0.2.10:1080"`,
 		`123`,
+		`"ss://192.0.2.10:8388"`,
+		`"ss://YWVz@192.0.2.10:8388"`,
+		`"ss://aes-256-gcm:pass@192.0.2.10:8388?plugin=obfs-local"`,
+		`"ss://aes-256-gcm:bad%2Z@192.0.2.10:8388"`,
+		`"ss://aes-256-gcm:pass@192.0.2.10:8388/?plugin=v2ray-plugin"`,
+		`"ss://aes-256-gcm:pass@192.0.2.10"`,
+		`"ss://rc4-md5:pass@192.0.2.10:8388"`,
+		`"ss://none:x@192.0.2.10:8388"`,
+		`"ss://AES-256-GCM:pass@192.0.2.10:8388"`,
+		`"ss://2022-blake3-aes-128-gcm:c2hvcnQ@192.0.2.10:8388"`,
+		`"ss://2022-blake3-aes-128-gcm:not-base64!@192.0.2.10:8388"`,
+		`"ss://[::1]:8388"`,
 	} {
 		t.Run(proxy, func(t *testing.T) {
 			if _, err := Parse(strings.NewReader("proxies:\n  - " + proxy + "\n")); err == nil {
@@ -322,6 +374,15 @@ func TestInvalidDocumentsAndProxies(t *testing.T) {
 		"proxies: [{type: socks5, host: 127.0.0.1, port: 1080, password: secret}]",
 		"proxies: [{type: socks5, host: 127.0.0.1, port: 1080, username: \"a\\0b\"}]",
 		"proxies: [{type: socks5, host: 127.0.0.1, port: 1080, username: '" + strings.Repeat("a", 256) + "'}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388, method: aes-256-gcm}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388, method: aes-256-gcm, password: pass, username: user}]",
+		"proxies: [{type: socks5, host: 127.0.0.1, port: 1080, method: aes-256-gcm}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388, method: rc4-md5, password: pass}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388, method: 2022-blake3-aes-128-gcm, password: c2hvcnQ}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388, method: 2022-blake3-aes-128-gcm, password: not-base64!}]",
+		"proxies: [{type: ss, host: 127.0.0.1, port: 8388, method: AES-256-GCM, password: pass}]",
+		"proxies: [{type: shadowsocks, host: 127.0.0.1, port: 8388, method: aes-256-gcm, password: pass}]",
 		minimalYAML + "---\n" + minimalYAML,
 		minimalYAML + "---\nnull\n",
 		minimalYAML + "---\ninvalid: [\n",
@@ -400,10 +461,10 @@ func TestLoadPrecedence(t *testing.T) {
 		}
 	}
 	for _, path := range paths {
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(minimalYAML), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(minimalYAML), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -427,10 +488,10 @@ func TestInvalidDiscoveredConfigDoesNotFallback(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("HOME", filepath.Join(dir, "home"))
-	if err := os.WriteFile(Filename, []byte("unknown: true\n"+minimalYAML), 0600); err != nil {
+	if err := os.WriteFile(Filename, []byte("unknown: true\n"+minimalYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("pxy.yml", []byte(minimalYAML), 0600); err != nil {
+	if err := os.WriteFile("pxy.yml", []byte(minimalYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := Load("", dir); err == nil || !strings.Contains(err.Error(), Filename) {
@@ -445,12 +506,12 @@ func TestLegacyConfNotDiscovered(t *testing.T) {
 	home := filepath.Join(dir, "home")
 	t.Setenv("HOME", home)
 	configDir := filepath.Join(home, ".pxy")
-	if err := os.MkdirAll(configDir, 0700); err != nil {
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	legacy := "strict_chain\n[ProxyList]\nsocks5 127.0.0.1 1080\n"
 	for _, path := range []string{"pxy.conf", filepath.Join(configDir, "pxy.conf")} {
-		if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -460,7 +521,7 @@ func TestLegacyConfNotDiscovered(t *testing.T) {
 		}
 	}
 	path := filepath.Join(configDir, Filename)
-	if err := os.WriteFile(path, []byte(minimalYAML), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(minimalYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, source, err := Load("", dir); err != nil || source != path {
@@ -476,7 +537,7 @@ func TestLoadExplicitAndEnvironment(t *testing.T) {
 	clearShortcut(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, Filename)
-	if err := os.WriteFile(path, []byte(minimalYAML), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(minimalYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PXY_CONF_FILE", path)
@@ -488,7 +549,7 @@ func TestLoadExplicitAndEnvironment(t *testing.T) {
 	if _, _, err := Load(filepath.Join(dir, "missing.yaml"), dir); err == nil {
 		t.Fatal("explicit missing file fell back to environment")
 	}
-	if err := os.WriteFile(path, []byte("unknown: true\n"+minimalYAML), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("unknown: true\n"+minimalYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := Load("", dir); err == nil || !strings.Contains(err.Error(), path) {
@@ -504,5 +565,49 @@ func TestExampleConfiguration(t *testing.T) {
 	defer f.Close()
 	if _, err := Parse(f); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestShadowsocksProxy(t *testing.T) {
+	psk32 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	c, err := Parse(strings.NewReader(`
+proxies:
+  - type: ss
+    host: 127.0.0.1
+    port: 8388
+    method: chacha20-ietf-poly1305
+    password: secret
+  - type: ss
+    host: 127.0.0.1
+    port: 8389
+    method: 2022-blake3-aes-256-gcm
+    password: ` + psk32 + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Proxies) != 2 {
+		t.Fatalf("want 2 proxies, got %d", len(c.Proxies))
+	}
+	if c.Proxies[0].Method != "chacha20-ietf-poly1305" || c.Proxies[0].Password != "secret" {
+		t.Fatalf("proxy 0 = %+v", c.Proxies[0])
+	}
+	if c.Proxies[1].Method != "2022-blake3-aes-256-gcm" || c.Proxies[1].Password != psk32 {
+		t.Fatalf("proxy 1 = %+v", c.Proxies[1])
+	}
+	// JSON round-trip as the broker does.
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var brokerConfig Config
+	if err := json.Unmarshal(data, &brokerConfig); err != nil {
+		t.Fatal(err)
+	}
+	if brokerConfig.Proxies[0].Method != c.Proxies[0].Method {
+		t.Fatalf("Method lost in JSON round-trip: %v", brokerConfig.Proxies[0])
+	}
+	if brokerConfig.Proxies[1].Method != c.Proxies[1].Method {
+		t.Fatalf("Method lost in JSON round-trip: %v", brokerConfig.Proxies[1])
 	}
 }
